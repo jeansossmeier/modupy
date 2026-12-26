@@ -13,6 +13,7 @@ The child does everything that needs the modules imported:
 * the full bootstrap: discovery, plus the manifest and boundary checks that
   fail it;
 * the dev-time boundary warnings;
+* the configuration mistakes every worker would stop at, which fail it too;
 * the report of which modules serve HTTP;
 * which modules consume each event type (``_event_consumers``), from which the
   supervisor tells a worker hosting several modules what to send to the broker;
@@ -27,8 +28,9 @@ event to the broker.
 ``configured`` holds the ``configure()`` values this process ended up with, the
 application package's own included, which the supervisor needs and cannot see. A bootstrap failure
 exits with the CLI's own message and code. The arguments are the package, the
-log level, ``1`` to echo boundary warnings, the ``--isolate`` module (empty for
-none), the app the command names and the output file.
+log level, ``1`` to echo boundary warnings, ``1`` for a restart, which repeats
+warnings only, the ``--isolate`` module (empty for none), the app the command
+names and the output file.
 
 ``modulith k8s-manifest`` and ``modulith extract`` run the same workers without a
 supervisor, so they run it with ``--app``, the package, the extracted module (empty
@@ -447,21 +449,25 @@ def _check_app(package: str, module: str, app_module: str) -> int:
 def main(argv: list[str]) -> int:
     if argv[0] == "--app":
         return _check_app(*argv[1:])
-    package, log_level, verify_warn, isolate, app_module, out = argv
+    package, log_level, verify_warn, again, isolate, app_module, out = argv
 
     import typer
 
+    from ._worker import startup_problems
     from .cli import (
         _collect_violations,
         _configure_cli_logging,
         _echo_violation_warnings,
         _ensure_bootstrapped_or_exit,
     )
-    from .config import unknown_subscriptions
+    from .config import _mute_broker_default_announcements, unknown_subscriptions
     from .runtime import _runtime
     from .supervisor import _log_http_surface, discover_module_names
 
     try:
+        if again == "1":
+            _mute_broker_default_announcements()
+            log_level = "warning" if log_level == "info" else log_level
         _configure_cli_logging(log_level)
         _runtime.configure(package=package, topology="processes")
         rt = _ensure_bootstrapped_or_exit()
@@ -479,6 +485,11 @@ def main(argv: list[str]) -> int:
     for note in unknown_subscriptions(cfg, names):
         logger.warning("%s", note)
     started = [name for name in names if name == isolate or not isolate]
+    # Without discovery, a plugin's hook may still give each worker what this process lacks.
+    if cfg.auto_discover and (problems := list(startup_problems(rt, started))):
+        for problem in problems:
+            typer.echo(f"error: {problem}", err=True)
+        return 1
     _log_http_surface(package, started)
     # Before the app import below, so listeners it registers count for none.
     report = {

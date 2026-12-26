@@ -32,7 +32,9 @@ from typing import Any
 import pytest
 from fastapi import Request
 
+from modulith._worker import NONCE_HEADER
 from modulith.supervisor import (
+    Restart,
     Supervisor,
     WorkerSpec,
     _end_descendants,
@@ -568,7 +570,8 @@ async def test_proxy_reverifies_a_worker_port_as_soon_as_its_worker_exits(
 
     @backend.get("/health")
     async def health(request: Request) -> dict[str, str]:
-        hits.append(("/health", None, None))
+        if NONCE_HEADER in request.headers:  # the proxy's check, not the supervisor's poll
+            hits.append(("/health", None, None))
         return _health_answer(request, answering["token"])
 
     statuses: list[int] = []
@@ -658,6 +661,12 @@ class _FakeSupervisor:
     def failed_instances(self) -> frozenset[str]:
         return frozenset()
 
+    def starting_instances(self) -> frozenset[str]:
+        return frozenset()
+
+    async def announce_ready(self, url: str) -> None:
+        pass
+
     def add_spawn_listener(self, listener: Any) -> None:
         pass
 
@@ -717,6 +726,42 @@ async def test_run_supervised_restart_ends_the_server_unless_a_signal_already_di
     assert sup.events == ["start", "stop"]
     assert restart.is_set() is not signalled
     assert held == ["held"] * signalled
+
+
+@pytest.mark.real_process
+@pytest.mark.skipif(sys.platform == "win32", reason="the port is only kept open on POSIX")
+async def test_a_request_made_between_two_runs_waits_for_the_second() -> None:
+    import httpx
+
+    port, restart = _free_port(), Restart()
+    url = f"http://127.0.0.1:{port}/_modulith/live"
+
+    async def run(restart: Restart) -> None:
+        await run_supervised([], "127.0.0.1", port, supervisor=_FakeSupervisor(), restart=restart)
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        serving = asyncio.create_task(run(restart))
+        deadline = time.monotonic() + 30.0
+        while True:
+            try:
+                await client.get(url)
+                break
+            except httpx.TransportError:
+                assert time.monotonic() < deadline, "the proxy never became reachable"
+                await asyncio.sleep(0.05)
+        restart.set()
+        await asyncio.wait_for(serving, 30.0)
+
+        between = asyncio.create_task(client.get(url))
+        await asyncio.sleep(0.3)
+        assert not between.done()
+        restart = Restart(restart.sockets)
+        serving = asyncio.create_task(run(restart))
+        assert (await between).status_code == 200
+        restart.set()
+        await asyncio.wait_for(serving, 30.0)
+    for sock in restart.sockets:
+        sock.close()
 
 
 async def test_run_supervised_stops_even_when_serve_raises() -> None:
@@ -1016,7 +1061,7 @@ async def test_replica_logs_are_prefixed_with_the_instance_name(caplog) -> None:
         [WorkerSpec("orders", "fakeapp", 9001, worker_count=2)],
         command_builder=talkative_builder,
     )
-    with caplog.at_level(logging.INFO, logger="modulith.supervisor"):
+    with caplog.at_level(logging.DEBUG, logger="modulith.supervisor"):
         try:
             await sup.start()
             deadline = time.monotonic() + 60.0
@@ -2111,7 +2156,7 @@ async def test_a_raising_listener_is_logged_and_the_worker_is_still_restarted(ca
         if len(calls) > 1:  # every call after the first spawn, the exit included
             raise RuntimeError("metrics backend down")
 
-    caplog.set_level(logging.INFO, logger="modulith.supervisor")
+    caplog.set_level(logging.DEBUG, logger="modulith.supervisor")
     sup = Supervisor(
         [WorkerSpec("orders", "fakeapp", 9001)],
         command_builder=lambda s, p: _CRASH,
@@ -2436,19 +2481,21 @@ def no_httpx_filters() -> Iterator[None]:
 
 
 @pytest.mark.real_process
-async def test_proxy_process_httpx_lines_hide_the_query_string(
-    caplog, no_httpx_filters: None
+@pytest.mark.parametrize("level", [logging.INFO, logging.DEBUG])
+async def test_proxy_process_httpx_lines_are_for_debugging_and_hide_the_query_string(
+    caplog, no_httpx_filters: None, level: int
 ) -> None:
     """httpx logs every request it sends at INFO with the full URL, and the proxy
     forwards through it, so the process ``run_supervised`` serves the proxy from
-    must keep the query string out of those lines.
+    must keep the query string out of those lines, and show them only at DEBUG:
+    the proxy's access line already is the one line of the request.
 
     The requests come from a real httpx client in that process, so the record
     has whatever shape the installed httpx gives it, not one this test assumes.
     """
     import httpx
 
-    caplog.set_level(logging.INFO)
+    caplog.set_level(level)
     httpx_logger = logging.getLogger("httpx")
     seen = _LogLines()
     httpx_logger.addHandler(seen)
@@ -2471,7 +2518,7 @@ async def test_proxy_process_httpx_lines_hide_the_query_string(
 
         assert resp.status_code == 200
         line = f'HTTP Request: GET http://127.0.0.1:{port}/_modulith/health "HTTP/1.1 200 OK"'
-        assert seen.lines == [line, line]
+        assert seen.lines == ([line, line] if level == logging.DEBUG else [])
     finally:
         httpx_logger.removeHandler(seen)
         task.cancel()

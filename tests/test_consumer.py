@@ -919,6 +919,41 @@ async def test_repeated_dispatch_failure_eventually_dead_letters() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_failed_attempt_is_one_line_naming_the_listener_and_the_next_try(caplog) -> None:
+    async def boom(evt: CrossEvent) -> None:
+        raise ValueError("listener down")
+
+    configure(package="hooktest", auto_discover=False)
+    _runtime.ensure_bootstrapped()
+    bus = InMemoryEventBus()
+    bus.register(CrossEvent, boom)
+    consumer = _make_consumer(FakeConsumerBroker(), bus, targets=["t"], reclaim_min_idle_ms=30_000)
+    fqn = f"{CrossEvent.__module__}.{CrossEvent.__qualname__}"
+    fields = {
+        b"data": JsonEventSerializer().serialize(CrossEvent(value=1)),
+        b"h:event_type": fqn.encode(),
+    }
+
+    with caplog.at_level(logging.WARNING, logger="modulith.consumer"):
+        for _ in range(5):
+            await consumer._dispatch_one("t", b"7-0", fields)
+
+    name = "test_a_failed_attempt_is_one_line_naming_the_listener_and_the_next_try.<locals>.boom"
+    notes = [f"attempt {n} of 5, next try in 30 s" for n in range(1, 5)]
+    records = [r for r in caplog.records if r.name == "modulith.consumer"]
+    assert [(r.getMessage(), bool(r.exc_info)) for r in records[:5]] == [
+        (f"listener {__name__}.{name} failed for CrossEvent ({note}): ValueError: listener down", i)
+        for note, i in zip(
+            [*notes, "attempt 5 of 5, the last one"], [True] + [False] * 4, strict=True
+        )
+    ]
+    [dead_letter] = records[5:]
+    assert dead_letter.levelno == logging.ERROR
+    assert "delivery 7-0 of " in dead_letter.getMessage()
+    assert "dead-lettered after 5 attempt(s): ValueError: listener down" in dead_letter.getMessage()
+
+
+@pytest.mark.asyncio
 async def test_durable_delivery_attempts_survive_consumer_handoff() -> None:
     """Redis delivery metadata, not a worker-local counter, owns the retry budget."""
 

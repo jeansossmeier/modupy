@@ -243,8 +243,9 @@ With the outbox on, the event is `saved in the outbox for payments.charge`, and
 each delivery after the commit has a line of its own:
 `OrderPlaced from the outbox → payments.charge 14 ms (attempt 2)`. In separate
 processes it is `sent to the shm broker`, and the worker that receives it prints
-the rest. The lines name events, listeners and exception types, never the content
-of an event. `--no-events` turns them off, and `modulith run` never prints them.
+the rest. A delivery that fails prints a log line instead, which says which
+attempt it was and when the next one is. The `event:` lines name events,
+listeners and exception types, never the content of an event. `--no-events` turns them off, and `modulith run` never prints them.
 
 ---
 

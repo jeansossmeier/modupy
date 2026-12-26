@@ -586,16 +586,14 @@ If nothing is found at all, raise `ConfigurationError` with all three escape hat
 Logged at INFO via the `modulith` logger:
 
 ```
-modulith: detected application package 'myapp'
-modulith: discovered 3 module(s): orders, inventory, reports
-modulith: outbox=memory, broker=memory, topology=single
-modulith: outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
-modulith: ready
+modulith: discovered 3 module(s): inventory, orders, reports
+modulith: package=myapp, outbox=memory, broker=memory, topology=single
+modulith: outbox disabled: an event published just before a crash is lost. To store events, set outbox = 'postgres' and outbox_url, run `modulith migrate` and wire the session as the README's "Never lose an event" shows
 ```
 
 (The contracts subpackage, when present, is discovered and listed as a module too. [§7.2](#72-sqlalchemy-integration) details each step the outbox line names.)
 
-Five log lines that tell the user exactly what's active and how to change it. If they don't want any of it, the message tells them where to turn it off.
+Three log lines that tell the user exactly what's active and how to change it. A process that `modulith dev` or the supervisor started logs them at DEBUG instead, because the command has printed them already.
 
 The banner goes through the standard `modulith` logger at INFO level — it inherits the application's logging config and is **not** printed directly. Python's root logger surfaces only WARNING+ by default (and uvicorn configures only its own loggers), so the hosting application must enable INFO logging — e.g. `logging.basicConfig(level=logging.INFO)` at startup — for the banner to appear.
 
@@ -693,7 +691,7 @@ Under every strategy a process-per-module worker asks the store only for the rec
 
 A record belongs to the process that registers its listener, under the record's own listener id or the one `renamed_listeners` maps it to. A record whose listener nobody registers is charged and dead-lettered like a failure when one process hosts every module. A process-per-module worker cannot tell it from a sibling's, so it never charges it: it leaves the record incomplete, and logs one WARNING per listener when such records have waited `max_retry_backoff_seconds` plus ten retry intervals with no process claiming any.
 
-Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set to the error's type and message (at most 500 characters), and each logs a WARNING. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes). Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` (`modulith outbox failing` lists the records still being retried), and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
+Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set to the error's type and message (at most 500 characters), and each logs a WARNING that says when the next attempt is at the latest. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes). Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` (`modulith outbox failing` lists the records still being retried), and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
 
 ### 7.5 Maintenance Operations
 
@@ -1306,10 +1304,9 @@ With `--json`, stdout holds exactly one JSON document, or nothing when the comma
 ### `modulith dev` semantics
 
 `modulith dev` is *almost* `uvicorn --reload` with quality-of-life additions:
-- Prints the discovered module list at startup
 - Runs the boundary verifier at startup and echoes violations as **non-fatal warnings** on stderr — the "warnings in dev, hard checks via `modulith verify` in CI" promise of [§3.2](#32-defaults-so-good-you-dont-change-them). A dev server must start even when the project is half-configured, so a failing check downgrades to a note; it never blocks the launch
-- Shows a friendly banner with topology and detected adapters
-- Prints one line per published event once its last listener is done, with the events published meanwhile indented below it: the publishing module, each listener with its duration, and for a failed one the exception's type and the application's line that raised it. An event saved in the outbox or sent to a broker says so, and its delivery has a line of its own. The lines hold names only, never an event's content or an exception's text. They need `--log-level` info or debug; `--no-events`, `production = true` and `modulith run` print none
+- Prints the banner of [§6.5](#65-the-friendly-banner) once at startup, and not again on a reload
+- Prints one line per published event once its last listener is done, with the events published meanwhile indented below it: the publishing module, each listener with its duration, and for a failed one the exception's type and the application's line that raised it. An event saved in the outbox or sent to a broker says so, and its delivery has a line of its own, unless it fails: the log line of the failed attempt says what the next one is. The lines hold names only, never an event's content or an exception's text. They need `--log-level` info or debug; `--no-events`, `production = true` and `modulith run` print none
 - Under `--topology=processes`, restarts every worker when a Python file of the project changes (uvicorn's reloader watches one process only). Code that does not import stops the workers, prints the error, and waits for the next change
 
 **It is not a different way to run the app; it's a nicer way.** Users with muscle memory for `uvicorn` keep using `uvicorn`. The CLI is a progressive enhancement.

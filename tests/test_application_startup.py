@@ -233,7 +233,7 @@ app = FastAPI(lifespan=lifespan)
             **({"pyproject.toml": f'[project]\nname = "{project}"\n'} if project else {}),
         }
     )
-    assert "detected application package 'shop'" in output, output
+    assert "INFO package=shop," in output, output
     assert output.count("charged o1") == 1, output
 
 

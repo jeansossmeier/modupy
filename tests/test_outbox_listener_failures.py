@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import traceback
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from datetime import timedelta
@@ -253,9 +254,14 @@ async def test_every_failed_attempt_is_logged_and_only_the_first_with_a_tracebac
     for number, record in enumerate(attempts, start=1):
         message = record.getMessage()
         assert listener in message and "CardCharged" in message and row_id in message
-        assert f"attempt {number} of {ATTEMPTS}" in message
+        # Within the staleness threshold and one sweep interval, both 30 s here.
+        next_try = "the last one" if number == ATTEMPTS else "next try within 60 s"
+        assert f"attempt {number} of {ATTEMPTS}, {next_try}" in message
         assert message.endswith("TimeoutError")
         assert bool(record.exc_info) is (number == 1)
+    assert attempts[0].exc_info
+    frames = traceback.extract_tb(attempts[0].exc_info[2])
+    assert [frame.name for frame in frames] == ["send_receipt"]
 
     [dead] = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
     assert f"dead-lettered after {ATTEMPTS} attempt(s)" in dead

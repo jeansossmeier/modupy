@@ -40,6 +40,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -108,8 +109,39 @@ from .types import EventPublication, Violation, ViolationSeverity
 if TYPE_CHECKING:
     from .supervisor import WorkerSpec
 
+_START, _DEVELOP, _CHECK = "Start a project", "Develop", "Check"
+_DEPLOY, _OPERATE = "Deploy", "Operate"
+_PANELS = (_START, _DEVELOP, _CHECK, _DEPLOY, _OPERATE)
+
+
+class _RootGroup(TyperGroup):
+    """``modulith --help`` in the order a project needs the commands, rich or not."""
+
+    def list_commands(self, ctx: Any) -> list[str]:
+        panels = {name: _PANELS.index(self._panel(name)) for name in self.commands}
+        return sorted(super().list_commands(ctx), key=panels.__getitem__)
+
+    def _panel(self, name: str) -> str:
+        return str(getattr(self.commands[name], "rich_help_panel", _DEVELOP))
+
+    def format_commands(self, ctx: Any, formatter: Any) -> None:
+        """The help without rich, which knows no panels."""
+        names = self.list_commands(ctx)
+        width = max(map(len, names))
+        for panel in _PANELS:
+            with formatter.section(panel):
+                formatter.write_dl(
+                    [
+                        (name.ljust(width), self.commands[name].get_short_help_str(100))
+                        for name in names
+                        if self._panel(name) == panel
+                    ]
+                )
+
+
 app = typer.Typer(
     name="modulith",
+    cls=_RootGroup,
     help="Modular monolith pattern for Python.",
     no_args_is_help=True,
 )
@@ -529,7 +561,13 @@ def _warn_about_app(package: str, module: str = "") -> None:
 
 
 def _inspect_application(
-    package: str, *, app_module: str, log_level: str, verify_warn: bool, isolate: str | None
+    package: str,
+    *,
+    app_module: str,
+    log_level: str,
+    verify_warn: bool,
+    isolate: str | None,
+    again: bool = False,
 ) -> _Inspection:
     """Bootstrap the application in a subprocess and return what it found.
 
@@ -539,12 +577,19 @@ def _inspect_application(
     is relayed line by line as it arrives, so a slow import shows its progress
     and a failure keeps its message. It gets this process's ``sys.path``,
     which is how it finds the package the CLI made importable. A failed
-    bootstrap exits with the child's code.
+    bootstrap exits with the child's code. ``again`` is for a restart: what was
+    said about the configuration at the start is left out.
     """
     with tempfile.TemporaryDirectory() as scratch:
         out = Path(scratch) / "modules.json"
         code = _run_inspection(
-            package, log_level, "1" if verify_warn else "0", isolate or "", app_module, str(out)
+            package,
+            log_level,
+            "1" if verify_warn else "0",
+            "1" if again else "0",
+            isolate or "",
+            app_module,
+            str(out),
         )
         if code != 0:
             if code < 0:
@@ -909,8 +954,8 @@ def _echo_dev_verify_warnings(app_module: str) -> None:
 
     Implements SPEC §3.2's "warnings in dev, hard checks via `modulith
     verify` in CI": bootstrap the runtime (deriving the package from
-    ``app_module`` when nothing is configured), print the discovered module
-    list, and echo any boundary violations as warnings. Never fatal — a dev
+    ``app_module`` when nothing is configured), which logs the banner, and echo
+    any boundary violations as warnings. Never fatal — a dev
     server must start even when the project is half-configured, so every
     failure here downgrades to a note on stderr.
     """
@@ -920,7 +965,9 @@ def _echo_dev_verify_warnings(app_module: str) -> None:
         if not _runtime._bootstrapped:
             _runtime.configure(auto_discover=True)
         _runtime.ensure_bootstrapped()
-        modules = _runtime.modules
+        if logger.isEnabledFor(logging.INFO):
+            banner = "\n".join(text for _, text in _runtime._banner())
+            os.environ["MODULITH_DEV_BANNER"] = banner
         violations = _collect_violations(_runtime)
     except Exception as exc:  # dev-time signal only — never block the server
         if added_package:
@@ -929,8 +976,6 @@ def _echo_dev_verify_warnings(app_module: str) -> None:
         _runtime._config_overrides.pop("auto_discover", None)
         typer.echo(f"modulith: boundary check skipped ({exc})", err=True)
         return
-    names = ", ".join(sorted(m.name for m in modules)) or "(none discovered)"
-    typer.echo(f"modulith: discovered modules: {names}")
     _echo_violation_warnings(violations)
 
 
@@ -972,35 +1017,28 @@ def _require_outbox_store() -> None:
     if outbox._store is not None:
         return
     cfg = _runtime.config
-    configured = cfg.outbox if cfg is not None else "memory"
-    if configured == "memory":
+    if cfg is None or cfg.outbox == "memory":
+        cause = "the outbox is off, and the default 'memory' outbox persists nothing"
+        remedy = (
+            'To turn it on, set [tool.modulith].outbox to "postgres" and outbox_url to the URL '
+            "of your database."
+        )
+    elif not cfg.auto_discover:
         cause = (
-            "the default 'memory' outbox persists nothing, so there is nothing "
-            "to inspect — set [tool.modulith].outbox to a durable adapter "
-            "(e.g. 'postgres')"
+            "auto_discover is off, so bootstrap itself imports none of your modules and binds none"
+        )
+        remedy = (
+            "Run the command with MODULITH_AUTO_DISCOVER=true"
+            f"{'' if cfg.outbox_url else ' and MODULITH_OUTBOX_URL set'}, or bind the store from "
+            "an entry-point plugin's import."
         )
     else:
-        cause = f"[tool.modulith].outbox is {configured!r} but no store is bound in this process"
-    if cfg is not None and not cfg.auto_discover:
+        cause = f"outbox is {cfg.outbox!r}, but no store is bound in this process"
         remedy = (
-            "auto_discover is off, so bootstrap itself imports none of your modules "
-            "and binds no store here. Either run the command with auto_discover on "
-            "(env MODULITH_AUTO_DISCOVER=true) and outbox_url set (env "
-            "MODULITH_OUTBOX_URL), and bootstrap binds the store from outbox_url, "
-            "or bind the store from an entry-point plugin's import, which bootstrap "
-            "loads in every process."
+            "Set outbox_url (MODULITH_OUTBOX_URL), or call outbox.configure(...) where a module "
+            "is imported: main.py does not run here."
         )
-    else:
-        remedy = (
-            "Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) to the "
-            "outbox database's async SQLAlchemy URL and bootstrap binds a store in "
-            "every process, this one included. Otherwise a store is bound only by "
-            "calling modulith.builtin.outbox.configure(store=..., serializer=...) — "
-            "and the outbox commands run in their own process, seeing only what "
-            "bootstrap imports, so that call has to run at module import time "
-            "rather than solely in an ASGI lifespan/startup hook."
-        )
-    typer.echo(f"no outbox store: {cause}. {remedy}", err=True)
+    typer.echo(f"no outbox store: {cause}.\n{remedy}", err=True)
     raise typer.Exit(code=1)
 
 
@@ -1163,8 +1201,13 @@ async def _warn_about_retired_groups(rt: Runtime, scheme: str, derived: set[str]
             _RETIRED_CHECK_TIMEOUT_S,
         )
         return
-    except Exception:
-        logger.warning("could not read the %s broker's subscribed groups", scheme, exc_info=True)
+    except Exception as exc:
+        failure = store_failure(scheme, broker, exc)
+        logger.warning(
+            "%s; skipping the retired-group check",
+            failure or f"could not read the {scheme} broker's subscribed groups",
+            exc_info=failure is None,
+        )
         return
     hours = _LIVE_GROUP_WINDOW_S // 3600
     for group, pending in backlog.items():
@@ -1278,7 +1321,7 @@ def _run_process_topology(
     the caller) and the level forwarded to every worker subprocess, so one
     flag governs the whole deployment's verbosity.
     """
-    from .supervisor import derive_specs_from_config, run_supervised
+    from .supervisor import Restart, derive_specs_from_config, run_supervised
 
     # Argument validation precedes environment preconditions (bootstrap).
     workers_map: dict[str, Any] | None = None
@@ -1368,14 +1411,11 @@ def _run_process_topology(
         )
         if warn_default_state_dir and _shm_store_is_defaulted(cfg.package, sqlite_path):
             logger.warning(
-                "SHM broker state_dir is not set: the SQLite store %s lives in the "
-                "default state directory, which is keyed on the package's install "
-                "path, so a redeploy to a different path (a new release directory, "
-                "venv or checkout) opens an empty store and strands undelivered events "
-                "in the old one. Production deploys must set "
-                "[tool.modulith.broker_options].state_dir or MODULITH_BROKER_STATE_DIR, "
-                "or an absolute sqlite_path.",
-                sqlite_path,
+                "SHM broker state_dir is not set: the default location depends on the "
+                "package's install path, so a deploy to another path starts with an empty "
+                "store and strands undelivered events in this one. Production deploys must "
+                "set [tool.modulith.broker_options].state_dir or MODULITH_BROKER_STATE_DIR, "
+                "or an absolute sqlite_path."
             )
         for env_key, path in (
             ("MODULITH_BROKER_STATE_DIR", state_dir),
@@ -1439,15 +1479,19 @@ def _run_process_topology(
     # this run (see _derived_consumer_groups).
     derived: set[str] | None = {consumer_group(name) for name in names}
 
+    listening: list[socket.socket] = []
+
     async def supervise() -> bool:
         """Serve until a shutdown signal, or until a source file changes: then True."""
+        nonlocal listening
         if derived is not None:
             await _warn_about_retired_groups(rt, cfg.broker, derived)
-        changed = asyncio.Event() if sources is not None else None
+        changed = Restart(listening) if sources is not None else None
 
         async def watch(sources: _SourceFiles, changed: asyncio.Event) -> None:
             while not await asyncio.to_thread(sources.changed):
                 await asyncio.sleep(_RELOAD_POLL_SECONDS)
+            typer.echo(f"modulith dev: {sources.last_change}; restarting the workers")
             changed.set()
 
         watching = asyncio.create_task(watch(sources, changed)) if sources and changed else None
@@ -1464,23 +1508,28 @@ def _run_process_topology(
         finally:
             if watching is not None:
                 watching.cancel()
+            if changed is not None:
+                listening = changed.sockets
         return changed is not None and changed.is_set()
 
     if sources is not None:
         typer.echo(
             f"modulith dev: a change to a Python file under {sources.root} restarts the workers"
         )
+    announced = ""
     while True:
         layout = ", ".join(
             f"{s.module_name}:{s.port}"
             + (f"-{s.port + s.worker_count - 1}" if s.worker_count > 1 else "")
             for s in specs
         )
-        typer.echo(
-            f"modulith → process topology: {sum(max(1, s.worker_count) for s in specs)} "
-            f"worker(s) [{layout}], "
-            f"reverse proxy on http://{host}:{port}"
-        )
+        if layout != announced:
+            announced = layout
+            typer.echo(
+                f"modulith → process topology: {sum(max(1, s.worker_count) for s in specs)} "
+                f"worker(s) [{layout}], "
+                f"reverse proxy on http://{host}:{port}"
+            )
         try:
             if not asyncio.run(supervise()):
                 return
@@ -1494,17 +1543,20 @@ def _run_process_topology(
         assert sources is not None  # nothing else asks for another round
         derived = None  # the retired groups were reported on the first
         while True:
-            typer.echo(f"modulith dev: {sources.last_change}; restarting the workers")
             sources.accept()
             try:
-                latest = inspect()
+                latest = inspect(again=True)
                 config["modules"], config["consumers"] = latest.modules, latest.consumers
                 specs = specs_or_exit()
                 break
             except typer.Exit:
+                for waiting in listening:
+                    waiting.close()
+                listening = []
                 typer.echo("modulith dev: not started; waiting for the next change", err=True)
                 while not sources.changed():
                     time.sleep(_RELOAD_POLL_SECONDS)
+                typer.echo(f"modulith dev: {sources.last_change}; restarting the workers")
         if latest.configured != found.configured:
             typer.echo(
                 "warning: the configure() values changed, and the supervisor still runs with "
@@ -1518,7 +1570,7 @@ def _run_process_topology(
 # ---------------------------------------------------------------------------
 
 
-@app.command()
+@app.command(rich_help_panel=_START)
 def init(
     name: str = typer.Argument(..., help="Package name"),
     directory: Path | None = typer.Argument(
@@ -1544,7 +1596,9 @@ def init(
         "of the repository, also when the project is a directory in it.",
     ),
 ) -> None:
-    """Write a runnable starter project into ./NAME, or into DIRECTORY.
+    """Write a project that runs: three modules, an app and tests.
+
+    It goes into ./NAME, or into DIRECTORY.
 
     The project is the quickstart example under your package name: three
     modules that talk through two events, a FastAPI app and its tests, with no
@@ -1731,8 +1785,8 @@ class _AddGroup(TyperGroup):
         return super().resolve_command(ctx, args)
 
 
-add_app = typer.Typer(cls=_AddGroup, help="Add code to a modupy project.")
-app.add_typer(add_app, name="add")
+add_app = typer.Typer(cls=_AddGroup, help="Add a module to your project, with its router and test.")
+app.add_typer(add_app, name="add", rich_help_panel=_START)
 
 
 @add_app.command("module")
@@ -1803,8 +1857,8 @@ def add_module(name: str = typer.Argument(..., help="Module name")) -> None:
 # modulith skill — the Agent Skill that teaches AI coding assistants modupy
 # ---------------------------------------------------------------------------
 
-skill_app = typer.Typer(help="The modupy skill for AI coding assistants.")
-app.add_typer(skill_app, name="skill")
+skill_app = typer.Typer(help="Teach your AI coding assistant modupy: install its skill.")
+app.add_typer(skill_app, name="skill", rich_help_panel=_START)
 
 
 @skill_app.command("install")
@@ -1850,7 +1904,7 @@ def skill_install(
 # ---------------------------------------------------------------------------
 
 
-@app.command()
+@app.command(rich_help_panel=_DEVELOP)
 def dev(
     app_module: str = typer.Argument(..., help="ASGI app, e.g. 'myapp.main:app'"),
     topology: str | None = typer.Option(
@@ -1880,7 +1934,7 @@ def dev(
         "what failed (at --log-level info and debug). Never the event's content",
     ),
 ) -> None:
-    """Run the application in development mode.
+    """Serve your app, reload it on a change and log every event.
 
     Startup runs the boundary verifier and echoes violations as *non-fatal*
     warnings — the dev-time signal promised by SPEC §3.2 (`modulith verify`
@@ -1920,6 +1974,7 @@ def dev(
     _exit_if_above_the_project(app_module)
     level = _configure_cli_logging(log_level)
     os.environ.pop("MODULITH_DEV_EVENTS", None)
+    os.environ.pop("MODULITH_DEV_BANNER", None)
     events = events and level in ("debug", "info")
     if topology == "processes" or isolate is not None:
         os.environ.pop("MODULITH_DEV_WARN_ONLY", None)
@@ -1967,7 +2022,7 @@ def _event_log_style(stream: TextIO) -> str:
 # ---------------------------------------------------------------------------
 
 
-@app.command()
+@app.command(rich_help_panel=_DEPLOY)
 def run(
     app_module: str = typer.Argument(..., help="ASGI app, e.g. 'myapp.main:app'"),
     topology: str | None = typer.Option(
@@ -1995,7 +2050,7 @@ def run(
         "worker_port_base, else 9001); replicas take the following ports",
     ),
 ) -> None:
-    r"""Run the application in production mode.
+    r"""Serve your app in production: one process, or one per module.
 
     Like `dev` minus reload (and minus the dev-time verifier warnings).
     Per-module worker counts (`--workers`) apply to the process-per-module
@@ -2021,6 +2076,7 @@ def run(
     level = _configure_cli_logging(log_level)
     os.environ.pop("MODULITH_DEV_WARN_ONLY", None)
     os.environ.pop("MODULITH_DEV_EVENTS", None)
+    os.environ.pop("MODULITH_DEV_BANNER", None)
     if topology == "processes":
         _run_process_topology(
             app_module=app_module,
@@ -2053,7 +2109,7 @@ def run(
 # ---------------------------------------------------------------------------
 
 
-@app.command()
+@app.command(rich_help_panel=_CHECK)
 def verify(
     mode: str = typer.Option("strict", help="strict | ratchet"),
     baseline: Path | None = typer.Option(
@@ -2079,7 +2135,7 @@ def verify(
         '"file", "line"}]}.',
     ),
 ) -> None:
-    """Run boundary verification.
+    """List the imports and events that break a module boundary.
 
     Exit code 0 when no ERROR-severity violations are reported (strict) or
     none are new relative to the baseline (ratchet) — WARNING-severity
@@ -2190,7 +2246,7 @@ def _against_baseline(baseline: Path, violations: list[Violation]) -> tuple[list
 # ---------------------------------------------------------------------------
 
 
-@app.command()
+@app.command(rich_help_panel=_DEVELOP)
 def events(
     name: str | None = typer.Argument(
         None, help="Show only this event, or only the events this module publishes or receives"
@@ -2210,7 +2266,7 @@ def events(
         "cannot survive",
     ),
 ) -> None:
-    """Show who publishes each event, who listens to it, and what is not connected.
+    """Show who publishes each event, and who listens to it.
 
     A publisher is a place that builds the event. A listener is marked when it
     never runs because nothing imports its file. Reads the source and the
@@ -2299,11 +2355,11 @@ def _update_schemas_or_exit(rt: Runtime) -> None:
 # ---------------------------------------------------------------------------
 
 
-@app.command()
+@app.command(rich_help_panel=_DEVELOP)
 def docs(
     output_dir: Path = typer.Option(Path("docs/modulith")),
 ) -> None:
-    """Generate Mermaid diagrams and module canvases.
+    """Write diagrams of your modules, and one page about each.
 
     The diagrams draw the events and imports found in the code, and what the
     manifests declare. The page of a module that no longer exists is removed,
@@ -2366,7 +2422,7 @@ def docs(
 # ---------------------------------------------------------------------------
 
 
-@app.command()
+@app.command(rich_help_panel=_DEPLOY)
 def extract(
     module: str = typer.Argument(..., help="Module to extract into its own service"),
     output: Path | None = typer.Option(
@@ -2383,7 +2439,7 @@ def extract(
         ),
     ),
 ) -> None:
-    """Scaffold a standalone service (pyproject, Dockerfile, README) from one module.
+    """Turn one module into its own service, with a Dockerfile.
 
     Copies the module, its contracts and the package-level helpers they
     import into --output and generates the files needed to run it as its own
@@ -2501,7 +2557,7 @@ def _exit_output_exists(output: Path) -> NoReturn:
     raise typer.Exit(code=1)
 
 
-@app.command()
+@app.command(rich_help_panel=_CHECK)
 def audit(
     path: Path | None = typer.Argument(
         None,
@@ -2513,7 +2569,7 @@ def audit(
     ),
     force: bool = typer.Option(False, "--force", help="Overwrite an existing --output file"),
 ) -> None:
-    """Analyze an existing codebase for modulith readiness.
+    """Report how an existing codebase could split into modules.
 
     Non-destructive — only reads files (parsed via `ast`, never imported).
     Produces a Markdown report with the proposed module structure, the
@@ -2599,7 +2655,7 @@ def audit(
 # ---------------------------------------------------------------------------
 
 
-@app.command("k8s-manifest")
+@app.command("k8s-manifest", rich_help_panel=_DEPLOY)
 def k8s_manifest(
     output: Path = typer.Option(Path("modulith-k8s.yaml"), help="Output path, or '-' for stdout"),
     image: str | None = typer.Option(None, help="Container image (default: '<package>:latest')"),
@@ -2607,7 +2663,7 @@ def k8s_manifest(
     port: int = typer.Option(8000, help="Container port every worker listens on"),
     host: str | None = typer.Option(None, help="Ingress host"),
 ) -> None:
-    """Generate Kubernetes Deployment/Service/Ingress manifests.
+    """Write the Kubernetes Deployments, Services and Ingress.
 
     One Deployment + Service per module discovered in the process-per-module
     topology, plus a single Ingress fanning out `/<module>` paths to each
@@ -2685,7 +2741,7 @@ def k8s_manifest(
 # ---------------------------------------------------------------------------
 
 
-@app.command()
+@app.command(rich_help_panel=_CHECK)
 def doctor(
     baseline: Path | None = typer.Option(
         None,
@@ -2699,7 +2755,7 @@ def doctor(
         "details, fix, applies}]}",
     ),
 ) -> None:
-    """Say what is wrong with the application, and what to type about it.
+    """Say what is wrong with your setup, and how to fix it.
 
     Checks the configuration, that `modulith run` could start with it, that
     the broker and the outbox database answer (giving up after 5 seconds
@@ -2753,7 +2809,7 @@ def _project_version() -> str | None:
     return str(version) if version else None
 
 
-@app.command()
+@app.command(rich_help_panel=_DEPLOY)
 def openapi(
     output: Path = typer.Option(Path("openapi.json"), help="Output path, or '-' for stdout"),
     title: str | None = typer.Option(None, help="Spec title (default: the app package name)"),
@@ -2761,7 +2817,7 @@ def openapi(
         None, help="Spec version (default: [project].version, else 0.0.0)"
     ),
 ) -> None:
-    """Aggregate every module's OpenAPI document into one build-time spec.
+    """Write one OpenAPI document for the routes of every module.
 
     Each worker process (see `modulith._worker.create_app`) only ever
     serves its own module's document — there is no single running process
@@ -2846,16 +2902,16 @@ def openapi(
 # modulith outbox — operational commands for the transactional outbox
 # ---------------------------------------------------------------------------
 
-outbox_app = typer.Typer(help="Outbox operational commands.")
-app.add_typer(outbox_app, name="outbox")
+outbox_app = typer.Typer(help="See, retry and purge the events saved in your database.")
+app.add_typer(outbox_app, name="outbox", rich_help_panel=_OPERATE)
 
 
 # ---------------------------------------------------------------------------
 # modulith broker — operational commands for the cross-process broker
 # ---------------------------------------------------------------------------
 
-broker_app = typer.Typer(help="Broker operational commands.")
-app.add_typer(broker_app, name="broker")
+broker_app = typer.Typer(help="See and retry what the broker could not deliver.")
+app.add_typer(broker_app, name="broker", rich_help_panel=_OPERATE)
 
 
 def _exit_unless_local_store_exists(outcome: str = "nothing was removed") -> None:
@@ -3517,7 +3573,7 @@ def outbox_failing(
 # ---------------------------------------------------------------------------
 
 
-@app.command()
+@app.command(rich_help_panel=_DEVELOP)
 def info(
     as_json: bool = typer.Option(
         False,
@@ -3527,7 +3583,7 @@ def info(
         '"brokers": [...]}.',
     ),
 ) -> None:
-    """Print detected configuration, modules, and active plugins.
+    """Print the configuration, modules and plugins modupy found.
 
     Useful for debugging "why isn't my plugin loading" / "what package
     did modulith detect" questions.
@@ -3618,7 +3674,7 @@ def _configured_outbox_url() -> str | None:
     return settings.get("outbox_url")
 
 
-@app.command()
+@app.command(rich_help_panel=_DEPLOY)
 def migrate(
     revision: str = typer.Argument("head", help="Target revision (default: head)"),
     url: str | None = typer.Option(
@@ -3628,7 +3684,7 @@ def migrate(
     ),
     schema: str | None = typer.Option(None, "--schema", help="Target schema (PostgreSQL only)"),
 ) -> None:
-    r"""Apply the packaged outbox and broker migrations.
+    r"""Create or upgrade the tables of the outbox and the broker.
 
     Reads configuration only and never bootstraps the application, so it runs
     before any table exists and under `strict_boundaries`. Without `--url`

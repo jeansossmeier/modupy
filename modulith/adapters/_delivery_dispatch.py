@@ -8,6 +8,7 @@ import logging
 import math
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, cast, runtime_checkable
 
@@ -19,6 +20,7 @@ from ._consumer_protocol import (
     OutageLog,
     PollingBroker,
     log_dead_letter,
+    log_failed_attempt,
 )
 
 _MAX_LEASE_EXTENSION_FACTOR = 10.0
@@ -473,6 +475,21 @@ class DeliveryDispatch:
             await self._dead_letter(row_id, f"deserialize failed: {error_text(exc)}", target)
             return
         dispatched_at = time.monotonic()
+        attempt = cast(int, row.get("attempts", 0)) + 1
+        failures: list[tuple[Callable[..., Any], BaseException]] = []
+
+        def log_attempt(error: BaseException) -> None:
+            log_failed_attempt(
+                self._logger,
+                event=event,
+                failures=failures,
+                error=error,
+                row_id=row_id,
+                attempt=attempt,
+                max_attempts=self._max_attempts,
+                retry_in_s=self._retry_delay_s(attempt),
+            )
+
         try:
             # Runtime.dispatch_local, not bus.publish: a message consumed from
             # another process must fire the same per-listener lifecycle hooks
@@ -490,32 +507,28 @@ class DeliveryDispatch:
                 traceparent=headers.get("traceparent"),
                 tracestate=headers.get("tracestate"),
                 publisher_module=headers.get(_PUBLISHER_MODULE_HEADER),
+                failures=failures,
             )
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             task = asyncio.current_task()
             if self._should_stop() or (task is not None and task.cancelling() > 0):
                 await self._release_interrupted(row_id, time.monotonic() - dispatched_at)
                 raise
-            self._logger.warning("listener cancelled delivery for %s", row_id)
+            log_attempt(exc)
             if await self._fail(row_id, "listener cancelled", target):
                 self._log_if_last_attempt(row, event_type, target, "listener cancelled")
             return
         except Exception as exc:
-            attempts = cast(int, row.get("attempts", 0))
             error = error_text(exc)
-            self._logger.warning(
-                "dispatch failed for %s (attempt %d of %d) -- %s",
-                row_id,
-                attempts + 1,
-                self._max_attempts,
-                error,
-                # A retry fails at the same place; its line is enough.
-                exc_info=exc if attempts == 0 else None,
-            )
+            log_attempt(exc)
             if await self._fail(row_id, error, target):
                 self._log_if_last_attempt(row, event_type, target, error)
             return
         await self._ack(row_id, target)
+
+    def _retry_delay_s(self, attempt: int) -> float | None:
+        """How long the broker holds a delivery back after ``attempt`` failed, when known."""
+        return None
 
     def _log_if_last_attempt(
         self, row: dict[str, Any], event_type: str, target: str, error: str

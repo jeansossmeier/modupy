@@ -180,7 +180,7 @@ More rules that follow from this:
 - After the commit, each listener's row is delivered at once, in a background task. The publishing request does not wait for it.
 - A listener that raises costs its row one attempt. The row is due again 1 s after the first failure, then 2 s, 4 s and so on, doubling up to `max_retry_backoff_seconds` (300), and the next sweep picks it up. The sweep runs every `retry_interval_seconds` (30), and again at once while it keeps finding full batches (`claim_batch_size`), so a backlog does not wait for the interval.
 - After `dead_letter_after_attempts` (10) failed attempts the row becomes a **dead letter**: it is kept, never retried again on its own, and one ERROR is logged: `publication <id> dead-lettered after 10 attempt(s): <last error> (event ..., listener ...)`, with the command that retries it.
-- Each failed attempt before that logs one WARNING: `listener <id> failed on <event> (publication <id>, attempt 1 of 10): <error type>: <message>`, with the traceback on the first attempt. `modulith outbox failing` lists the rows.
+- Each failed attempt before that logs one WARNING: `listener <id> failed on <event> (publication <id>, attempt 1 of 10, next try within 60 s): <error type>: <message>`, with the traceback on the first attempt. `modulith outbox failing` lists the rows.
 - A listener that raises `asyncio.CancelledError` (a client library closed under it, say) has failed like any other.
 - A process that dies mid-delivery holds its row until its claim lease ends (`claim_lease_seconds`, 60); the next sweep then delivers it again.
 - Each row is one (event, listener) pair, so one failing listener never blocks or repeats the others.
@@ -237,7 +237,7 @@ What to know before running them:
 - The commands that change something first print `outbox database: ...`. Check that it is the one you mean.
 - `log` finds an order only when the events carry its id. It does not print the stored data unless you add `--payload`, because that may be personal. A row marked `sent` went to the broker; failures in the workers behind it are in `modulith broker dead-letter`.
 - In a script, add `--json` to `status`, `log`, `failing` or `dead-letter`.
-- With no store bound the commands exit 1 with a message that starts `no outbox store:`. The usual cause is a missing `outbox_url`.
+- With no store bound the commands exit 1 with a message that starts `no outbox store:` and names the setting to add.
 - `completed` stays 0 under `completion_mode = "delete"`, and `log` then shows only undelivered events.
 
 ## Listeners must be safe to run twice
@@ -271,7 +271,7 @@ Check by a key the event carries (here the order id), or record processed ids in
 Under `--topology processes` no worker runs `main.py`, so the lifespan above never runs there. What takes its place:
 
 - Each worker binds the store from `outbox_url` and starts the retry loop itself. `outbox_url` (or `MODULITH_OUTBOX_URL`) is therefore mandatory.
-- A worker whose `outbox` is not `memory` and that has no store **refuses to start**: `outbox is 'postgres' but no outbox store is bound in this worker: ...`. The proxy stays up and answers 502 while the workers crash-loop; see [troubleshooting.md](troubleshooting.md).
+- With an `outbox` that is not `memory` and no store, `modulith run --topology processes` exits 1 before it starts a worker: `error: outbox is 'postgres' and no outbox_url is set, so no worker starts: ...`. `modulith doctor` reports the same. A worker started without the supervisor, in a pod, refuses with `outbox is 'postgres' but no outbox store is bound in this worker: ...`.
 - The session wiring in your module code is unchanged. For an event that other modules listen to, what is saved in your transaction is the send to the broker: it happens after the commit and is retried like a listener. See [processes-and-brokers.md](processes-and-brokers.md).
 
 ## Tuning and claim strategies

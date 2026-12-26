@@ -8,6 +8,7 @@ All start real processes, hence ``@pytest.mark.integration``.
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -70,12 +71,25 @@ _INVENTORY = """
 """
 
 
+_MAIN = """
+from fastapi import FastAPI
+
+from shop.inventory import router as inventory
+from shop.orders import router as orders
+
+app = FastAPI()
+app.include_router(inventory, prefix="/inventory")
+app.include_router(orders, prefix="/orders")
+"""
+
+
 class _Command:
     """One ``modulith`` command serving the shop from ``root``."""
 
-    def __init__(self, root: Path, command: str) -> None:
+    def __init__(self, root: Path, command: str, log_level: str) -> None:
         self.root = root
         self.port, workers = _free_port(), _free_port_block(2)
+        self.first_worker_port = workers
         self.log = root / "output.log"
         env = {k: v for k, v in os.environ.items() if not k.startswith("MODULITH_")}
         env |= {
@@ -87,6 +101,7 @@ class _Command:
         }
         argv = [command, "shop.main:app", "--topology", "processes", "--host", "127.0.0.1"]
         argv += ["--port", str(self.port), "--worker-port-base", str(workers)]
+        argv += ["--log-level", log_level]
         self.process = subprocess.Popen(
             [sys.executable, "-m", "modulith", *argv],
             cwd=root,
@@ -107,6 +122,7 @@ class _Command:
         os.killpg(self.process.pid, signal.SIGINT)
 
     def workers(self) -> list[int]:
+        """The pid of every worker started so far, which the log names at debug level."""
         lines = [line for line in self.log.read_text().splitlines() if "spawned worker" in line]
         return [int(line.rpartition("(pid ")[2].rstrip(")")) for line in lines]
 
@@ -130,17 +146,17 @@ def _until(predicate: Callable[[], object], timeout: float = 300.0) -> None:
 
 
 @pytest.fixture
-def start(tmp_path: Path) -> Iterator[Callable[[str], _Command]]:
+def start(tmp_path: Path) -> Iterator[Callable[..., _Command]]:
     for name, source in {"": "", "orders": _ORDERS, "inventory": _INVENTORY}.items():
         package = tmp_path / "shop" / name
         package.mkdir(parents=True, exist_ok=True)
         (package / "__init__.py").write_text(source and dedent(source))
-    (tmp_path / "shop" / "main.py").write_text("")
+    (tmp_path / "shop" / "main.py").write_text(dedent(_MAIN))
     (tmp_path / "pyproject.toml").write_text('[tool.modulith]\npackage = "shop"\n')
     running: list[_Command] = []
 
-    def start(command: str) -> _Command:
-        running.append(_Command(tmp_path, command))
+    def start(command: str, log_level: str = "debug") -> _Command:
+        running.append(_Command(tmp_path, command, log_level))
         _until(lambda: running[-1].get("/inventory/price") == "9.90")
         _until(lambda: running[-1].get("/orders/nothing") == 404)
         return running[-1]
@@ -156,7 +172,7 @@ def start(tmp_path: Path) -> Iterator[Callable[[str], _Command]]:
 
 
 def test_ctrl_c_stops_no_worker_before_the_requests_in_flight_have_finished(
-    start: Callable[[str], _Command], tmp_path: Path
+    start: Callable[..., _Command], tmp_path: Path
 ) -> None:
     shop = start("run")
     workers = shop.workers()
@@ -180,7 +196,7 @@ def test_ctrl_c_stops_no_worker_before_the_requests_in_flight_have_finished(
 
 
 def test_a_second_ctrl_c_ends_everything_at_once(
-    start: Callable[[str], _Command], tmp_path: Path
+    start: Callable[..., _Command], tmp_path: Path
 ) -> None:
     shop = start("run")
     request = threading.Thread(target=lambda: shop.get("/orders/block", timeout=120.0))
@@ -200,7 +216,7 @@ def test_a_second_ctrl_c_ends_everything_at_once(
 
 
 def test_dev_serves_an_edited_module_and_survives_a_broken_one(
-    start: Callable[[str], _Command], tmp_path: Path
+    start: Callable[..., _Command], tmp_path: Path
 ) -> None:
     shop = start("dev")
     first = shop.workers()
@@ -221,3 +237,43 @@ def test_dev_serves_an_edited_module_and_survives_a_broken_one(
     shop.ctrl_c()
     assert shop.process.wait(60.0) == 0
     assert not any(map(_alive, shop.workers()))
+
+
+def test_a_session_prints_one_line_for_each_thing_that_happens(
+    start: Callable[..., _Command], tmp_path: Path
+) -> None:
+    shop = start("run", "info")
+    already = shop.log.read_text().count(" HTTP/1.1")
+    for _ in range(3):
+        assert shop.get("/inventory/price?token=hunter2") == "9.90"
+
+    listing = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True, check=True)
+    [worker] = [x for x in listing.stdout.splitlines() if f"--port {shop.first_worker_port}" in x]
+    os.kill(int(worker.split()[0]), signal.SIGKILL)
+    _until(lambda: "answers again" in shop.log.read_text())
+    assert shop.get("/inventory/price") == "9.90"
+    shop.ctrl_c()
+    assert shop.process.wait(60.0) == 0
+
+    lines = shop.log.read_text().splitlines()
+    requests = [line for line in lines if " HTTP/1.1" in line]
+    assert len(requests) == already + 4
+    price = r'INFO: +127\.0\.0\.1:\d+ - "GET /inventory/price HTTP/1\.1" 200 OK \(inventory\)'
+    assert [line for line in requests[already:] if not re.fullmatch(price, line)] == []
+    assert "hunter2" not in shop.log.read_text()
+
+    expected = [
+        r"INFO:  shm broker SQLite store: .+",
+        r"INFO:  discovered 2 module\(s\): inventory, orders",
+        r"INFO:  package=shop, outbox=memory, broker=shm, topology=processes",
+        r"INFO:  outbox disabled: .+",
+        rf"modulith → process topology: 2 worker\(s\) .+ http://127\.0\.0\.1:{shop.port}",
+        rf"INFO:  ready on http://127\.0\.0\.1:{shop.port} after [\d.]+s: every worker answers",
+        r"WARNING:  worker inventory exited with code -9; restarting in .+",
+        r"INFO:  worker inventory answers again, [\d.]+s after it exited",
+        r"INFO:  supervisor stopped",
+    ]
+    rest = [line for line in lines if line not in requests and "still starting after" not in line]
+    assert len(rest) == len(expected), "\n".join(rest)
+    for line, pattern in zip(rest, expected, strict=True):
+        assert re.fullmatch(pattern, line), line

@@ -104,6 +104,14 @@ _POD_SETTINGS = (
     "strict_boundaries",
 )
 
+# A pod that is told to stop still gets requests until every node has taken it off
+# its list, which takes a few seconds, so it goes on serving for that long first. With
+# Python, the one program the image surely has: a minimal image has no `sleep`, and
+# Kubernetes knows a `sleep` of its own only from 1.30 on.
+_PRE_STOP_S = 5
+# That wait, the open requests' time, and 10 s for the consumer and the outbox.
+_GRACE_PERIOD_S = _PRE_STOP_S + int(CONTAINER_ENV["UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN"]) + 10
+
 _RFC1123_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _K8S_NAME_MAX_LENGTH = 63
 _K8S_HASH_LENGTH = 10
@@ -457,6 +465,7 @@ spec:
       labels:
         app: {_yaml_str(name)}
     spec:
+      terminationGracePeriodSeconds: {_GRACE_PERIOD_S}
       containers:
         - name: {_yaml_str(name)}
           image: {_yaml_str(image)}
@@ -478,6 +487,10 @@ spec:
             - secretRef:
                 name: {_yaml_str(env_secret_name)}
                 optional: true
+          lifecycle:
+            preStop:
+              exec:
+                command: ["python", "-c", "import time; time.sleep({_PRE_STOP_S})"]
           readinessProbe:
             httpGet:
               path: /health

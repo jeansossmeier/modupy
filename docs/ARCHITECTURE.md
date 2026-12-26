@@ -636,7 +636,8 @@ A background retry loop drives redelivery:
   Rows already over a lowered `dead_letter_after_attempts` are dead-lettered at
   the next sweep.
 - Each failed attempt logs a WARNING naming the listener, the event, the
-  attempt and the error, with the traceback on the first one. `last_error` keeps
+  attempt, when the next one is at the latest and the error, with the traceback
+  on the first one. `last_error` keeps
   the error's type and message, with characters a text column cannot store
   written as escapes, so any failure can be recorded and counts.
 - The retry loop is exception-shielded end to end: an ack/observe/error-hook
@@ -1387,7 +1388,7 @@ every worker to aggregate readiness. Four problems keep it out:
   puts an N-worker round trip on a public endpoint; caching serves a schema that
   silently lags a rolling deploy.
 - **Rollouts have no good answer.** While a worker is respawning, its schema is
-  unavailable. A per-module URL returns 502 for that one module, while a merged
+  unavailable. A per-module URL returns 503 for that one module, while a merged
   document must either omit a whole module's API without saying so or fail as a
   whole.
 

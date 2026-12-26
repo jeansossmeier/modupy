@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import logging
 import os
 import random
 import re
@@ -133,6 +134,20 @@ def _fresh_runtime() -> Iterator[None]:
     _runtime._reset_for_testing()
     if (sql_outbox := sys.modules.get("modulith.adapters.postgres_outbox")) is not None:
         sql_outbox._reset_for_testing()
+
+
+@pytest.fixture(autouse=True)
+def _restore_root_log_level() -> Iterator[None]:
+    """Undo the root-logger level ``dev``/``run`` install.
+
+    Owning the root logger is deliberate in those two commands (they are
+    process entry points), but in-process ``CliRunner`` invocations would
+    otherwise leak that level into every later test.
+    """
+    root = logging.getLogger()
+    level = root.level
+    yield
+    root.setLevel(level)
 
 
 @pytest.fixture(autouse=True)

@@ -7,7 +7,9 @@
     event:    OrderCancelled from orders → nobody listens
 
 A line is printed when the last listener is done, with the events published
-meanwhile indented below it. It names events, listeners and exception types,
+meanwhile indented below it. A delivery from the outbox or a broker that fails
+has none of its own: whoever delivers it logs the failure, with the attempt and
+the next one. It names events, listeners and exception types,
 never the content of an event or the text of an exception, which may hold
 personal data or a password.
 
@@ -134,6 +136,10 @@ def modulith_on_listener_complete(listener_name: str, exception: BaseException |
     took = time.perf_counter() - run.started
     text = f"{_short(listener_name)} {_duration(took)}"
     if exception is not None:
+        if run.is_delivery and not run.entry.below:
+            run.entry.done = True
+            _current.set(run.entry.parent)
+            return
         name, duration = _short(listener_name), _duration(took)
         text = _style(f"{name} FAILED after {duration}: {_describe(exception)}", "red")
     elif took >= _SLOW_SECONDS:

@@ -216,6 +216,131 @@ def test_inspection_that_ends_early_is_an_error(make_fake_app, capsys) -> None:
     assert "error: inspecting package 'fakeapp' ended without a report" in capsys.readouterr().err
 
 
+_HEARD = """
+from dataclasses import dataclass
+from modulith import event, listener
+
+@event
+@dataclass(frozen=True)
+class OrderPlaced:
+    order_id: str
+
+@listener
+async def on_placed(event: OrderPlaced) -> None: ...
+"""
+_STORE = """
+from modulith.serializers import JsonEventSerializer
+from modulith.builtin import outbox
+outbox.configure(object(), JsonEventSerializer(), start_loop=False)
+"""
+
+
+@pytest.mark.parametrize(
+    ("settings", "refusal"),
+    [
+        (
+            'outbox = "postgres"\n',
+            "error: outbox is 'postgres' and no outbox_url is set, so no worker starts",
+        ),
+        (
+            'broker = "kafka"\n',
+            "error: nothing installed delivers broker = 'kafka', so no worker with a listener "
+            "starts (orders). modupy ships 'shm', 'database' and 'redis-streams'.",
+        ),
+        (
+            'subscription_source = "config"\n[tool.modulith.subscriptions]\norders = ["a::b"]\n',
+            "error: the worker of 'orders' cannot start: ",
+        ),
+    ],
+)
+def test_a_deployment_whose_workers_cannot_start_is_refused_before_any_does(
+    make_fake_app, tmp_path, monkeypatch, settings: str, refusal: str
+) -> None:
+    """Each worker would exit as it starts, and be started again until the supervisor gives up."""
+    from typer.testing import CliRunner
+
+    from modulith import cli
+    from modulith.runtime import _runtime
+
+    pkg = make_fake_app({"orders": _HEARD, "stock": ""}, extra_files={"main.py": ""})
+    project = tmp_path / "pyproject.toml"
+    project.write_text(f'[tool.modulith]\npackage = "{pkg}"\ntopology = "processes"\n{settings}')
+    monkeypatch.setattr(
+        "modulith.supervisor.run_supervised", lambda *a, **k: pytest.fail("the workers started")
+    )
+    runner = CliRunner()
+
+    started = runner.invoke(cli.app, ["run", f"{pkg}.main:app"])
+    _runtime._reset_for_testing()
+    diagnosed = runner.invoke(cli.app, ["doctor"])
+
+    assert (started.exit_code, diagnosed.exit_code) == (1, 1), started.output + diagnosed.output
+    assert refusal in started.stderr
+    assert "Traceback" not in started.output
+
+
+@pytest.mark.parametrize("auto_discover", ["true", "false"])
+def test_a_store_bound_while_a_module_is_imported_is_no_reason_to_refuse(
+    make_fake_app, tmp_path, monkeypatch, auto_discover: str
+) -> None:
+    from typer.testing import CliRunner
+
+    from modulith import cli
+
+    pkg = make_fake_app({"orders": _HEARD + _STORE}, extra_files={"main.py": ""})
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.modulith]\npackage = "{pkg}"\ntopology = "processes"\nbroker = "shm"\n'
+        f'outbox = "postgres"\nauto_discover = {auto_discover}\n'
+    )
+    started: list[object] = []
+
+    async def run_supervised(specs, *args, **kwargs):
+        started.extend(specs)
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", run_supervised)
+
+    result = CliRunner().invoke(cli.app, ["run", f"{pkg}.main:app"])
+
+    assert result.exit_code == 0, result.output
+    assert len(started) == 1
+
+
+def test_modules_that_only_have_a_manifest_start_without_an_installed_broker(
+    make_fake_app, tmp_path, monkeypatch
+) -> None:
+    """Their workers consume nothing, so they serve HTTP whatever ``broker`` says."""
+    from typer.testing import CliRunner
+
+    from modulith import cli
+
+    event_only = _HEARD.partition("@listener")[0]
+    pkg = make_fake_app(
+        {"contracts": event_only, "orders": "from fakeapp.contracts import OrderPlaced\n"},
+        extra_files={
+            "main.py": "",
+            "orders/_manifest.py": """
+                from modulith import declare_module
+
+                declare_module(publishes=("OrderPlaced",))
+            """,
+        },
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.modulith]\npackage = "{pkg}"\ntopology = "processes"\nbroker = "kafka"\n'
+    )
+    started: list[object] = []
+
+    async def run_supervised(specs, *args, **kwargs):
+        started.extend(specs)
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", run_supervised)
+
+    result = CliRunner().invoke(cli.app, ["run", f"{pkg}.main:app"])
+
+    assert result.exit_code == 0, result.output
+    assert len(started) == 1
+
+
 # ---------------------------------------------------------------------------
 # Commands that report on the modules see them with auto_discover off
 # ---------------------------------------------------------------------------

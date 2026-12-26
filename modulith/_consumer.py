@@ -76,9 +76,10 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from ._error_text import error_text
 from ._health_failures import HealthFailures
 from ._shutdown import DEFAULT_STOP_TIMEOUT_S, cancel_and_wait
-from .adapters._consumer_protocol import OutageLog, log_dead_letter
+from .adapters._consumer_protocol import OutageLog, log_dead_letter, log_failed_attempt
 from .brokers import _split_broker_target
 from .config import (
     DEFAULT_RETRY_BACKOFF_BASE_SECONDS,
@@ -943,6 +944,7 @@ class BrokerConsumer:
             await self._dead_letter(target, mid, fields)
             return
 
+        failures: list[tuple[Callable[..., Any], BaseException]] = []
         try:
             await _runtime.dispatch_local(
                 event,
@@ -952,6 +954,7 @@ class BrokerConsumer:
                 publisher_module=_optional_str(
                     fields.get(b"h:" + _PUBLISHER_MODULE_HEADER.encode())
                 ),
+                failures=failures,
             )
         except (Exception, asyncio.CancelledError) as exc:
             task = asyncio.current_task()
@@ -960,25 +963,32 @@ class BrokerConsumer:
             ):
                 raise
             attempts = await self._failed_delivery_attempts(target, mid, key)
+            log_failed_attempt(
+                logger,
+                event=event,
+                failures=failures,
+                error=exc,
+                row_id=f"{mid} on {target}",
+                attempt=attempts,
+                max_attempts=self._max_delivery_attempts,
+                retry_in_s=(self._reclaim_min_idle_ms + self._retry_backoff_ms(attempts or 0))
+                / 1000,
+            )
             if attempts is None:
                 return
             if attempts >= self._max_delivery_attempts:
-                logger.exception(
-                    "message %s on %s failed %d dispatch attempts — dead-lettering",
-                    mid,
-                    target,
-                    attempts,
+                log_dead_letter(
+                    logger,
+                    row_id=mid,
+                    event_type=type_name,
+                    target=target,
+                    group=self._group,
+                    attempts=attempts,
+                    reason=error_text(exc),
                 )
                 await self._dead_letter(target, mid, fields)
             else:
                 # Leave unacked: it stays pending and is retried via reclaim.
-                logger.warning(
-                    "dispatch failed for %s on %s (attempt %d/%d) — will retry on redelivery",
-                    mid,
-                    target,
-                    attempts,
-                    self._max_delivery_attempts,
-                )
                 await self._hand_back(target, mid)
             return
 

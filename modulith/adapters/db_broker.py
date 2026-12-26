@@ -3195,6 +3195,10 @@ class DatabaseConsumer(PollingConsumer):
             # the first message after an idle stretch.
             idle_backoff=True,
         )
+        self._database = broker
+
+    def _retry_delay_s(self, attempt: int) -> float | None:
+        return self._database._retry_delay(attempt)
 
 
 # ---------------------------------------------------------------------------
@@ -3319,7 +3323,7 @@ def modulith_register_brokers(registry: BrokerRegistry) -> None:
         ),
     )
     registry.register(_DB_SCHEME, broker)
-    logger.info("registered database broker (completion_mode=%s)", completion_mode)
+    logger.debug("registered database broker (completion_mode=%s)", completion_mode)
 
 
 def _broker_opt(opts: dict[str, Any], key: str, env_suffix: str) -> Any:

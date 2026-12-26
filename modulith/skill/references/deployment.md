@@ -166,7 +166,7 @@ pip install 'modupy[otel]'
 - A dispatch span is a child of its publish span, also after an outbox commit, on a retry and across processes. Spans your listener starts are children of the dispatch span.
 - `observability` under `[tool.modulith]` (or `MODULITH_OBSERVABILITY`): unset means on when OpenTelemetry is installed; `false` creates no spans; `true` makes startup fail when OpenTelemetry is missing: `observability = true needs OpenTelemetry, which is not installed.`
 - Under the process topology, a provider set up only in `main.py` does not exist in the workers. Set it up in code every module imports.
-- The proxy and the workers write uvicorn access lines without query strings. `--log-level warning` on `modulith run` silences INFO lines in every process.
+- Under the process topology the proxy writes one access line per request, without the query string and with the worker that answered: `"GET /orders/ord-1 HTTP/1.1" 200 OK (orders)`. The workers' own access lines come with `--log-level debug`; `--log-level warning` silences INFO lines in every process.
 
 ## `modulith k8s-manifest`
 
@@ -179,7 +179,7 @@ It writes, into one YAML file:
 
 - one **Deployment** and one **Service** per module (`myapp-orders`, `myapp-payments`, ...), with `replicas` from `[tool.modulith.workers]`. `own_process` is ignored: every module gets its own Deployment;
 - one **Ingress** (`myapp-ingress`) routing `/<module>` to each Service;
-- each container keeps idle connections open for 620 s (`UVICORN_TIMEOUT_KEEP_ALIVE`), which must be longer than the ingress does or some requests get a 502, and gives open requests 20 s to finish when it stops (`UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN`; raise it together with `terminationGracePeriodSeconds`);
+- each container keeps idle connections open for 620 s (`UVICORN_TIMEOUT_KEEP_ALIVE`), which must be longer than the ingress does or some requests get a 502, and when it stops goes on serving for 5 s (a `preStop` hook, while the ingress and the nodes take the pod off their lists), then gives open requests 20 s to finish (`UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN`; raise it together with `terminationGracePeriodSeconds`, which is 35). The hook runs `python`, so it must be on the image's `PATH`;
 - each container runs `python -m uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE`, `MODULITH_APP_PACKAGE`, `MODULITH_TOPOLOGY`, `MODULITH_BROKER`, `MODULITH_CONTRACTS_MODULE`, the non-secret broker options and, when `pyproject.toml` sets them to something other than their default, `MODULITH_OUTBOX` and the other settings a pod reads as environment variables. These win over the same variable in the `myapp-env` Secret. A setting that only your shell holds is left out, with a note on stderr: put it in `pyproject.toml` or in that Secret;
 - probes on each pod: readiness `GET /health`, liveness a TCP check. There is no supervisor, no proxy and no `/_modulith/*` in this layout.
 

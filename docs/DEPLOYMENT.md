@@ -395,7 +395,9 @@ same database the server writes to, as they do in the durable stages of
 imports via `[tool.modulith]` — calls `outbox.configure()` at import time. An
 app that wires the outbox only inside a FastAPI lifespan gets "no outbox store"
 from the CLI even while the server is up, and the message names the remedy;
-inspect that outbox through the running app, or set `outbox_url`.
+inspect that outbox through the running app, or set `outbox_url`. With the
+default `memory` outbox there is nothing to inspect, and the message names the
+two settings that turn the outbox on.
 
 ### Renaming or moving a listener
 
@@ -676,7 +678,18 @@ other redirect target is passed on unchanged.
 
 **Request targets.** The proxy forwards the path to the matched module's worker without decoding it, so an encoded `%2F` stays one segment. httpx percent-encodes a few characters on the way out (`"`, `<`, `>`, `` ` ``, `{`, `}`), which leaves the decoded path unchanged. The proxy answers `400` for a request-target, as the server's HTTP parser presented it, that does not start with `/` or that contains a `.` or `..` path segment, literal or percent-encoded, and contacts no worker for it. It connects to each worker's loopback port directly and ignores `HTTP_PROXY`, `ALL_PROXY` and related proxy variables in its environment.
 
-**Query strings in logs.** The `modulith.proxy` logger never logs query strings, and neither do the other lines that name a request target. On the proxy and on every worker, each uvicorn access line (`INFO`) keeps the client, method, path, HTTP version and status and drops the request target from its first `?` on, so a token passed as a query parameter does not reach the logs. A WebSocket handshake line (`"WebSocket …" [accepted]`, `403` or a rejection status) loses its query string the same way. The proxy forwards through httpx, whose `HTTP Request: GET <url> "HTTP/1.1 200 OK"` line (`INFO`, one per forwarded request and per readiness probe) also loses its query string, in the process that runs the proxy. A worker the generated Kubernetes manifests or the Dockerfile from `modulith extract` start gets the same filters, because the worker app installs them itself. Without `--topology processes`, `modulith run` and `modulith dev` start plain uvicorn on your own application and leave its logs as they are. `modulith run --log-level warning` switches all of these lines off, together with every other `INFO` line.
+**While a worker starts.** The proxy listens before the workers answer. A request for a module whose worker is still starting waits for it, up to 10 seconds, and then gets `503` with `Retry-After: 2` and `{"detail": "module 'orders' is still starting; try again in a moment"}`. A worker that crashed once is waited for in the same way. One that crashes again without a healthy run of 60 seconds in between is not, so a crash loop never holds requests up: they get `502` `{"detail": "backend unreachable"}` at once, until the worker answers again. `modulith dev --topology processes` keeps the port open while it restarts the workers after a change (on Linux and macOS), so a request made at that moment waits too, and for longer than 10 seconds when the workers need long to stop and start: the 10 seconds count from the moment the new proxy takes the request.
+
+**What the terminal shows.** At the default `--log-level info`, `modulith run --topology processes` prints one line for each thing that happens. All of them are `INFO` unless noted:
+
+- `ready on http://127.0.0.1:8000 after 2.4s: every worker answers` ends the start. While it takes longer than 10 seconds, `still starting after 10s: orders` names the workers it waits for, and again after 20, 40 and so on. When some worker was given up, the line is a `WARNING`, `http://127.0.0.1:8000 is up without orders, which did not start`.
+- One line per request, from the proxy: `127.0.0.1:40524 - "GET /orders/ord-1 HTTP/1.1" 200 OK (orders)`. The name at the end is the worker that answered (`orders-1` for a second replica), and `(orders is starting)` or `(orders did not answer)` goes with a 503 or 502 of the proxy's own.
+- `worker orders exited with code 1; restarting in 1.0s` (`WARNING`), then `worker orders answers again, 3.1s after it exited`.
+- `supervisor stopped` ends the stop. `still waiting for orders to stop, 30s at most` names a worker that takes longer than 5 seconds.
+
+`--log-level debug` adds what each process does: the `spawned worker` line with its port and pid, uvicorn's start and stop lines and access lines of every worker, and httpx's `HTTP Request:` line for each forwarded request and readiness probe. A worker without a supervisor, in a generated pod or an extracted service, is the only one to log its requests, so it prints its access and lifecycle lines at `INFO`.
+
+**Query strings in logs.** The `modulith.proxy` logger never logs query strings, and neither do the other lines that name a request target, at any level. On the proxy and on every worker, each uvicorn access line keeps the client, method, path, HTTP version and status and drops the request target from its first `?` on, so a token passed as a query parameter does not reach the logs. A WebSocket handshake line (`"WebSocket …" [accepted]`, `403` or a rejection status) loses its query string the same way, and so does httpx's `HTTP Request: GET <url> "HTTP/1.1 200 OK"` line in the process that runs the proxy. A worker the generated Kubernetes manifests or the Dockerfile from `modulith extract` start gets the same filters, because the worker app installs them itself. Without `--topology processes`, `modulith run` and `modulith dev` start plain uvicorn on your own application and leave its logs as they are. `modulith run --log-level warning` switches all of these lines off, together with every other `INFO` line.
 
 **Connection pool.** The proxy holds one upstream connection per in-flight request until the response has finished streaming, so long-polls, server-sent events and slow downloads each occupy one for their whole duration. Each worker replica has a pool of its own, bounded by `MODULITH_PROXY_MAX_CONNECTIONS` (default `1000`), so a worker that stops answering fills only its own pool and requests to the other workers still go through. A client that disconnects before the response starts frees its connection at once, without waiting for the worker. A request that finds every connection to its worker busy for 5 seconds gets `503` `{"detail": "proxy connection pool exhausted"}`; the worker is not marked down, and `/_modulith/health` and identity probes use a separate pool, so a full request pool cannot fail readiness. That probe pool holds 100 connections, or one per worker replica when the deployment runs more than 100, so a readiness poll never queues behind it; polls that overlap share one probe per worker, so a stalled worker holds one probe connection however often the orchestrator polls. The warning it logs names the pool that ran out, `request` or `health-probe`. Raise the bound for many concurrent long-lived requests to one worker, keeping the proxy's open-file limit (`ulimit -n`) above it times the number of worker replicas. The proxy keeps up to 20 idle connections per worker replica for reuse and closes the rest as their responses end. `modulith run` starts each worker with a 30-second keep-alive, longer than the 5 seconds the proxy keeps an idle connection, so a worker does not close a connection the proxy is about to reuse.
 
@@ -705,11 +718,11 @@ state_dir = "/var/lib/myapp/modulith"   # or MODULITH_BROKER_STATE_DIR
 ```
 
 An absolute `sqlite_path` (or a filesystem `url`) also pins the store. At
-startup, the `modulith run` process logs the SQLite store path and the state
-directory at INFO, marked as explicit or as the default location. Worker
-processes log the same line only when the application configures logging at
-INFO. `modulith run --topology processes` also logs a warning while the store
-sits in the default state directory.
+startup, the `modulith run` process logs the SQLite store path at INFO, marked
+as explicit or as the default location. Worker processes log the same line only
+when the application configures logging at INFO. `modulith run --topology
+processes` also logs a warning while the store sits in the default state
+directory.
 
 ### A. SQLite Database Broker (Zero Infrastructure)
 
@@ -1329,9 +1342,10 @@ Each Deployment's `replicas` comes from that module's
 `[tool.modulith.workers]` count. Containers run
 `python -m uvicorn modulith._worker:create_app --factory --host 0.0.0.0
 --port <port>`. `UVICORN_TIMEOUT_KEEP_ALIVE=620` keeps idle connections open
-longer than the ingress does, and `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN=20` ends
-the requests still open 20 s after the signal to stop (see
-[Graceful Shutdown](#graceful-shutdown)).
+longer than the ingress does. When a pod stops, a `preStop` hook lets it serve
+5 s longer, `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN=20` then ends the requests still
+open after 20 s, and `terminationGracePeriodSeconds: 35` leaves the rest to the
+consumer and the outbox (see [Graceful Shutdown](#graceful-shutdown)).
 The manifest sets module, package, topology, broker, and
 `MODULITH_CONTRACTS_MODULE` explicitly, and `MODULITH_OUTBOX`,
 `MODULITH_SUBSCRIPTION_SOURCE`, `MODULITH_PRODUCTION`, `MODULITH_OBSERVABILITY`,
@@ -2075,6 +2089,7 @@ other targets, then names the target and its groups in an error and exits 1.
 
 **Consuming (every broker):**
 - Events arrive in no fixed order, and listeners overlap: see [Event order](ARCHITECTURE.md#event-order)
+- A listener that fails logs one ERROR per attempt, with the traceback on the first: `listener myapp.inventory.reserve failed for OrderPlaced (attempt 1 of 5, next try in 50 ms): KeyError: 'sku'`. The last attempt says `the last one`, and a second ERROR names the dead letter
 - A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again
 - A consumer logs an outage of its broker once in full: an ERROR with the traceback when the first call fails, one WARNING line when another call starts failing for a different reason, then one line a minute with the error and the number of failures, and one line at the end (`the broker answers again after 42s (17 calls failed)`)
 - A worker that cannot reach its broker when it starts exits with one line naming the broker's address, and the supervisor restarts it as after a crash. Set `--log-level debug` to see the traceback
@@ -2087,14 +2102,30 @@ other targets, then names the target and its groups in an error and exits 1.
 
 ### Graceful Shutdown
 
-In Kubernetes:
+In Kubernetes, a pod that is told to stop keeps getting new requests for a few
+seconds, until the ingress and every node have taken it off their lists. Let it
+go on serving for that long before the signal reaches it, or those requests
+fail:
 
 ```yaml
-lifecycle:
-  preStop:
-    exec:
-      command: ["/bin/sh", "-c", "sleep 5"]  # wait for in-flight requests
+spec:
+  terminationGracePeriodSeconds: 35  # 5 to go on serving, 20 for open requests, 10 to stop
+  containers:
+    - name: app
+      lifecycle:
+        preStop:
+          exec:
+            command: ["python", "-c", "import time; time.sleep(5)"]
 ```
+
+The manifests from `modulith k8s-manifest` contain this; add it to a Deployment
+you write yourself. The hook runs in the container, and `python` is the one
+program every image that runs modupy has on its `PATH`, the `python:*-slim`
+images above and the one `modulith extract` writes included. An image that has
+it elsewhere, in a virtual environment say, needs the full path there: a hook
+that cannot run is skipped with a `FailedPreStopHook` event, and the pod stops at
+once as it did without one. From Kubernetes 1.30 on, `preStop: {sleep: {seconds:
+5}}` does the same without a program.
 
 Consumer shutdown is bounded: a poll task whose cancellation is absorbed (a
 driver that never finishes closing a cancelled connection) is cancelled again
@@ -2138,7 +2169,7 @@ A single process started with `modulith run` or `modulith dev` is uvicorn: after
 
 A database or SHM consumer's worst-case stop (41 s) is longer than that 30 s window, so SIGKILL can cut a slow stop short. The messages the consumer still held then come back through the reclaim described under [Recovering from Broker Failure](#recovering-from-broker-failure): after `reclaim_stale_seconds` on the database and SHM brokers, after `reclaim_min_idle_ms` on Redis.
 
-In Kubernetes the pod's `terminationGracePeriodSeconds` takes the place of the supervisor's 30 s window. The generated manifests leave it at Kubernetes's default of 30 s, and that window also covers a `preStop` hook such as the one above. Raise it above the `preStop` sleep plus the longest your in-flight requests, after-commit deliveries and consumer stop (up to 20 s on Redis, 41 s on the database broker) need, if you want stops to finish instead of relying on that reclaim. For requests longer than 20 s, raise `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` in the manifest as well.
+In Kubernetes the pod's `terminationGracePeriodSeconds` takes the place of the supervisor's 30 s window. It starts with the `preStop` hook, so the 35 s of the generated manifests are 5 s of the hook, up to 20 s for open requests and 10 s for the consumer and the outbox, and Kubernetes's own default of 30 s leaves 5 s less. Raise it above the `preStop` sleep plus the longest your in-flight requests, after-commit deliveries and consumer stop (up to 20 s on Redis, 41 s on the database broker) need, if you want stops to finish instead of relying on that reclaim. For requests longer than 20 s, raise `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` in the manifest by the same number of seconds.
 
 Windows has no signal delivery on `subprocess.Popen` (`terminate()`
 is an immediate `TerminateProcess`, with no softer step for a worker's
@@ -2239,6 +2270,7 @@ stateDiagram-v2
 
 On Linux and macOS, what a dead worker started ends with it, a fork-started pool child for instance: the supervisor sends SIGTERM to the worker's process group, and SIGKILL a second later. A process the worker started in a session of its own (`start_new_session=True`) is left alone, and can keep the worker's port. If the port is still held after the wait, the respawn fails to bind and the give-up message says that port was still held by another process instead of telling you to fix the module. Stop that process, or move the workers with `--worker-port-base`, then restart the supervisor.
 A port that is already taken when the supervisor starts gets a WARNING at once, `worker orders: port 9002 is already in use, by another program or by a worker of an earlier run that is still stopping`. The other modules start normally, and this one answers when the port is free, or never if the program keeps it: `--worker-port-base` moves the whole range.
+A mistake in the configuration that would stop every worker never gets as far as a crash loop. `modulith run` prints `error: ...` with the fix and exits 1 before it starts one, for the same mistakes `modulith doctor` reports: an outbox other than `memory` without `outbox_url`, a broker that nothing installed delivers, or a subscription written for another broker.
 
 1. Read the supervisor's output (the terminal running `modulith run`, or the container logs): it prefixes every worker line with the worker's name, such as `[orders]`
 2. Test the broker itself: run `modulith doctor` with the environment of the deployment and read its `broker connection` line, which names the URL it tried and what it answered. A worker's `/health` answers 503 while its broker consumer is not ready
@@ -2272,6 +2304,7 @@ sync-driver URL the raw Alembic command reads, and `modulith migrate` reads
 | `UVICORN_TIMEOUT_KEEP_ALIVE` | `75`; `620` in generated manifests and extracted images | uvicorn's own variable. Seconds an idle connection from a client or load balancer stays open: `modulith run`, `modulith dev` in one process, and the proxy read it. Must be longer than the load balancer's idle timeout. |
 | `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` | `30` for `modulith run` in one process, `3` for `modulith dev` in one process; `20` in generated manifests and extracted images | uvicorn's own variable. Seconds open requests get to finish after the signal to stop. The proxy always gives them 30. |
 | `MODULITH_CONTAINER_RUNTIME` | detected | `kubernetes` (or `k8s`), or `docker` (or `podman`, `containerd`). Read by `modulith doctor` only: tells its `single-host broker` check where the application runs when it detects nothing (rootless and cgroup-v2 containers can leave no trace) or detects the wrong one. |
+| `MODULITH_DEV_BANNER` | unset | Set by single-process `modulith dev` only: the startup banner it printed, which the process that serves then logs at `DEBUG`, not a second time. `modulith run` clears it. Do not set it in a deployment. |
 | `MODULITH_DEV_EVENTS` | unset | Set by `modulith dev` only, for the process that serves and for each worker: one line per published event is then printed (`color` or `plain`). `modulith run` clears it and `production = true` ignores it. Do not set it in a deployment. |
 | `MODULITH_DEV_WARN_ONLY` | unset | Set to `1` by single-process `modulith dev` only. Under `strict_boundaries = true`, boundary violations then log a warning instead of aborting the boot, keeping interactive development usable. Process topology and `modulith run` ignore the marker. It is an environment variable rather than an in-process flag because it has to survive uvicorn's `--reload` fork. Do not set it in a deployment. |
 

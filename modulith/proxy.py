@@ -29,6 +29,7 @@ import secrets
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import cycle
 from typing import Any, TypeVar
@@ -52,6 +53,10 @@ logger = logging.getLogger("modulith.proxy")
 DEFAULT_MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024
 DEFAULT_MAX_CONNECTIONS = 1000
 _DOWN_RETRY_SECONDS = 5.0
+# Longest a request waits for a worker that is starting.
+_STARTING_WAIT_SECONDS = 10.0
+# What the access line of the current request says about the worker behind it.
+answered_by: ContextVar[str] = ContextVar("answered_by", default="")
 DEFAULT_IDENTITY_PROBE_TIMEOUT = 30.0
 _MAX_HEALTH_BODY_BYTES = 64 * 1024
 _PROBE_MAX_CONNECTIONS = 100
@@ -115,6 +120,7 @@ class RoutingRule:
     _down: dict[str, float] = field(default_factory=dict, repr=False, compare=False)
     _foreign: dict[str, float] = field(default_factory=dict, repr=False, compare=False)
     _verified: set[str] = field(default_factory=set, repr=False, compare=False)
+    _outage_logged: set[str] = field(default_factory=set, repr=False, compare=False)
     _identity_epoch: dict[str, int] = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -166,6 +172,14 @@ class RoutingRule:
 
     def mark_up(self, url: str) -> None:
         self._down.pop(url, None)
+        self._outage_logged.discard(url)
+
+    def outage_level(self, url: str) -> int:
+        """The level for a request ``url`` did not take: a warning for the first one
+        of an outage. The access line tells of every request that failed."""
+        level = logging.DEBUG if url in self._outage_logged else logging.WARNING
+        self._outage_logged.add(url)
+        return level
 
     def mark_foreign(self, url: str) -> None:
         self._foreign[url] = time.monotonic()
@@ -226,6 +240,7 @@ def create_proxy_app(
     connect_retry_attempts: int = 5,
     connect_retry_backoff: float = 0.2,
     failed_instances: Callable[[], frozenset[str]] | None = None,
+    starting_instances: Callable[[], frozenset[str]] | None = None,
     deployment_token: str | None = None,
     max_connections: int = DEFAULT_MAX_CONNECTIONS,
     identity_probe_timeout: float = DEFAULT_IDENTITY_PROBE_TIMEOUT,
@@ -297,6 +312,12 @@ def create_proxy_app(
     (e.g. ``Supervisor.failed_instances``) — ``/_modulith/health`` uses it to
     report such a module as ``"failed (given up)"`` instead of the generic
     ``"unreachable"`` a worker mid-restart-backoff also produces.
+
+    ``starting_instances`` (optional) returns the instance names whose worker
+    is on its way up (``Supervisor.starting_instances``). A request that no
+    replica of its module accepted waits while one of them is, 10 seconds at
+    most, and then gets 503 with ``Retry-After`` and ``"module 'orders' is
+    still starting; ..."`` instead of the 502.
 
     ``deployment_token`` (set by ``run_supervised``) is the secret this
     deployment's workers hold; no worker response contains it. Each identity
@@ -534,6 +555,19 @@ def create_proxy_app(
         )
         return JSONResponse({"detail": "worker identity check timed out"}, status_code=504)
 
+    def is_starting(rule: RoutingRule) -> bool:
+        return starting_instances is not None and _has_instance_in(
+            rule.worker_name, starting_instances()
+        )
+
+    def still_starting(module: str) -> JSONResponse:
+        answered_by.set(f" ({module} is starting)")
+        return JSONResponse(
+            {"detail": f"module {module!r} is still starting; try again in a moment"},
+            status_code=503,
+            headers={"retry-after": "2"},
+        )
+
     def no_worker(rule: RoutingRule) -> JSONResponse:
         return JSONResponse(
             {"detail": f"no worker of this deployment serves {rule.prefix}"}, status_code=503
@@ -632,7 +666,7 @@ def create_proxy_app(
                     return rule.prefix, "foreign deployment"
                 if "unhealthy" in statuses:
                     return rule.prefix, "unhealthy"
-                if failed_instances is not None and _module_has_given_up(
+                if failed_instances is not None and _has_instance_in(
                     rule.worker_name, failed_instances()
                 ):
                     return rule.prefix, "failed (given up)"
@@ -681,6 +715,8 @@ def create_proxy_app(
         if rule is None or target == "/health":
             return JSONResponse({"detail": f"no worker route for {target!r}"}, status_code=404)
 
+        module = rule.prefix.strip("/")
+        answered_by.set(f" ({module} did not answer)")
         # Replicas are taken round-robin (skipping any marked down by a failed
         # health check or a prior connect failure — see
         # RoutingRule.next_backend()), each at most once per request.
@@ -778,6 +814,7 @@ def create_proxy_app(
             ]
         )
         attempts = max(1, connect_retry_attempts)
+        waits_until = time.monotonic() + _STARTING_WAIT_SECONDS
         while True:
             # Log-only rendering; never parsed. The request itself is built from
             # components by _upstream_url.
@@ -806,6 +843,7 @@ def create_proxy_app(
             # Answer given when this replica fails before it can have received
             # the request and no other replica is left.
             failover = JSONResponse({"detail": "backend unreachable"}, status_code=502)
+            starting = False
             for attempt in range(attempts):
                 probing = True
                 try:
@@ -826,10 +864,15 @@ def create_proxy_app(
                     # Worker port not bound yet (initial start or crash-respawn
                     # window). The TCP connection never completed, so no request
                     # bytes were sent — safe to retry any method. Bounded budget,
-                    # then the next replica, then 502.
+                    # then the next replica, then 502, or another round while
+                    # the supervisor still expects a replica to come up.
                     if attempt + 1 >= attempts:
                         rule.mark_down(backend)
-                        logger.warning(
+                        starting = is_starting(rule)
+                        if starting:
+                            break
+                        logger.log(
+                            rule.outage_level(backend),
                             "backend %s unreachable after %d connect attempts for %s: %r",
                             backend,
                             attempts,
@@ -847,7 +890,13 @@ def create_proxy_app(
                     # The connection was never established, so no request bytes
                     # were sent: another replica may take any method.
                     rule.mark_down(backend)
-                    logger.warning("backend %s unreachable for %s: %r", backend, upstream, exc)
+                    logger.log(
+                        rule.outage_level(backend),
+                        "backend %s unreachable for %s: %r",
+                        backend,
+                        upstream,
+                        exc,
+                    )
                     break
                 except httpx.TransportError as exc:
                     # The rest of the transport tree — ReadError/ReadTimeout/
@@ -880,6 +929,10 @@ def create_proxy_app(
                     return JSONResponse({"detail": "backend error"}, status_code=502)
                 # success: this backend answered — clear any prior down-marking.
                 rule.mark_up(backend)
+                replica = (
+                    f"-{rule.backend_urls.index(backend)}" if len(rule.backend_urls) > 1 else ""
+                )
+                answered_by.set(f" ({module}{replica})")
                 response = StreamingResponse(
                     _safe_stream(upstream_resp, upstream),
                     status_code=upstream_resp.status_code,
@@ -899,6 +952,12 @@ def create_proxy_app(
                 return response
             tried.add(backend)
             following = _next_untried(rule, tried)
+            if following is None and starting:
+                if time.monotonic() >= waits_until:
+                    return still_starting(module)
+                await asyncio.sleep(connect_retry_backoff)
+                tried.clear()
+                following = _next_untried(rule, tried)
             if following is None:
                 return failover
             backend = following
@@ -1201,16 +1260,13 @@ def _answers_for(
     )
 
 
-def _module_has_given_up(worker: str, failed: frozenset[str]) -> bool:
-    """Whether any instance of ``worker`` is in the breaker's give-up set.
+def _has_instance_in(worker: str, instances: frozenset[str]) -> bool:
+    """Whether any instance of ``worker`` is among ``instances``, a set the supervisor gave.
 
-    Only consulted once every replica has already failed its live ``/health``
-    probe (see ``check_one``), so this only ever upgrades an already-total
-    ``"unreachable"`` into the more informative ``"failed (given up)"`` — it
-    never masks a module that still has a healthy or merely-restarting
-    replica.
+    Only consulted once the live probe or connection to every replica has
+    failed, so an abandoned or starting instance never masks a healthy one.
     """
-    return any(name == worker or name.startswith(f"{worker}-") for name in failed)
+    return any(name == worker or name.startswith(f"{worker}-") for name in instances)
 
 
 async def _safe_stream(resp: Any, upstream: str) -> AsyncIterator[bytes]:
