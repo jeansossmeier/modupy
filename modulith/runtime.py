@@ -1109,9 +1109,10 @@ class Runtime:
         defeat those use cases. In-memory dispatch must not *require*
         serializability (only the durable outbox does), so failures degrade
         back to ``b""``
-        with a debug log instead of failing the publish. Serialization uses
-        the default JSON serializer; these publications are observational
-        only — they are never persisted or redelivered.
+        with a debug log instead of failing the publish. The bytes are those of
+        the default JSON serializer, without its check that a listener can
+        rebuild the event: these publications are observational only — they are
+        never persisted or redelivered.
 
         Skipped — back to ``b""`` — when no hookimpl outside modulith is
         registered for any publication-carrying hook: a full recursive
@@ -1121,10 +1122,10 @@ class Runtime:
         if not self._payload_is_observed():
             return b""
 
-        from .serializers import JsonEventSerializer
+        from .serializers import _Walk
 
         try:
-            return JsonEventSerializer()._encode(event)
+            return _Walk().write_event(event)
         except Exception:
             logger.debug(
                 "could not serialize %s for hook publications; hooks receive "

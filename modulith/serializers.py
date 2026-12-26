@@ -240,8 +240,12 @@ class _Shape:
             self.kind, self.cls = "choice", self.named
         elif not isinstance(cls, type):
             pass
-        elif cls in _SCALARS:
-            self.kind, self.cls = "scalar", cls
+        elif scalar := next(
+            # Each a subclass of the other: the class itself, or freezegun's in its place.
+            (s for s in _SCALARS if issubclass(cls, s) and issubclass(s, cls)),
+            None,
+        ):
+            self.kind, self.cls = "scalar", scalar
         elif cls in _CONTAINERS:
             self.kind, self.cls = "dict" if issubclass(cls, abc.Mapping) else "list", cls
             self.late = cls not in (list, tuple, set, frozenset, dict)
@@ -1066,18 +1070,6 @@ class JsonEventSerializer:
         as something other than what was published. Raises ``TypeError`` too for
         a class defined inside a function, which ``deserialize`` cannot import.
         """
-        data = self._encode(event)
-        cls = type(event)
-        if "<locals>" in cls.__qualname__:
-            raise TypeError(
-                f"cannot JSON-serialize {cls.__name__}: the class is defined inside a function "
-                f"({_event_type_name(cls)}), so nothing can import it to read the event back. "
-                "Move it to the top level of a module, such as the contracts package"
-            )
-        return data
-
-    def _encode(self, event: Any) -> bytes:
-        """``serialize``, also for a class that no reader could import."""
         cls = type(event)
         walk = _Walk()
         try:
@@ -1094,6 +1086,12 @@ class JsonEventSerializer:
                 "its own __init__ must accept every stored field by name; a dataclass does"
             ) from exc
         _warn_changes(_event_type_name(cls), walk.changes + _recomputed(event, rebuilt, data))
+        if "<locals>" in cls.__qualname__:
+            raise TypeError(
+                f"cannot JSON-serialize {cls.__name__}: the class is defined inside a function "
+                f"({_event_type_name(cls)}), so nothing can import it to read the event back. "
+                "Move it to the top level of a module, such as the contracts package"
+            )
         return data
 
     def check_payload_size(self, data: bytes, operation: str) -> None:
