@@ -4,13 +4,17 @@ Looks for code of the application itself, in priority order:
   1. The nearest caller outside modulith and the stdlib, when it is in a
      package of the project: not installed in site-packages, not a test file,
      not a single file.
-  2. [project].name from pyproject.toml in cwd or parents, when a package of
+  2. The nearest caller, when it is an installed package that imports modulith.
+     It is the application or a library the application publishes through, so
+     when its source has no listener, a package of the next two that has one
+     goes first.
+  3. [project].name from pyproject.toml in cwd or parents, when a package of
      that name can be imported. The nearest caller is then a web framework
      (a background task, a new task on uvicorn's loop), a start file beside
      the package, or a test.
-  3. The package that registered the first listener, or that defines the
+  4. The package that registered the first listener, or that defines the
      event being published.
-  4. What is left: a single-file application, an installed one, a test file,
+  5. What is left: a single-file application, an installed one, a test file,
      and last [project].name although nothing of that name was found.
 
 Detection runs once during bootstrap and is best-effort: embedded or installed
@@ -22,6 +26,7 @@ manually — the error itself documents the API.
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import re
 import sys
@@ -29,7 +34,7 @@ import tomllib
 from collections.abc import Iterable
 from importlib.machinery import ModuleSpec
 from pathlib import Path
-from types import FrameType
+from types import FrameType, FunctionType, ModuleType
 from typing import Any, NamedTuple
 
 from .config import ConfigurationError, _directories_to_search
@@ -49,6 +54,7 @@ class _Code(NamedTuple):
     is_package: bool
     is_test: bool
     is_installed: bool
+    uses_modulith: bool = False
 
     @classmethod
     def of(cls, namespace: dict[str, Any], file: str) -> _Code | None:
@@ -84,17 +90,21 @@ def detect_application_package(seen_modules: Iterable[str] = ()) -> str:
         return caller.name
 
     project = _detect_from_pyproject_name()
-    if project is not None and project not in sys.stdlib_module_names:
-        spec = find_module_spec(project)
-        if spec is not None and spec.submodule_search_locations is not None:
-            return project
-
     seen = [
         code
         for name in seen_modules
         if (module := sys.modules.get(name)) is not None
         and (code := _Code.of(vars(module), getattr(module, "__file__", None) or "")) is not None
     ]
+    if caller is not None and caller.is_package and caller.uses_modulith and not caller.is_test:
+        named = [caller.name, project, *(c.name for c in reversed(seen) if not c.is_test)]
+        return next((name for name in named if name and _has_a_listener(name)), caller.name)
+
+    if project is not None and project not in sys.stdlib_module_names:
+        spec = find_module_spec(project)
+        if spec is not None and spec.submodule_search_locations is not None:
+            return project
+
     own = [code for code in (caller, *seen) if code is not None and code.is_own]
     for code in (
         *(code for code in own if code.is_package),
@@ -107,14 +117,31 @@ def detect_application_package(seen_modules: Iterable[str] = ()) -> str:
     if project is not None:
         return project
 
-    # Every strategy failed. The error message IS the API documentation:
-    # users should be able to fix this without leaving the terminal.
-    raise ConfigurationError(
-        "Could not auto-detect the application package. Set it explicitly "
+    raise package_not_detected()
+
+
+def package_not_detected(reason: str = "") -> ConfigurationError:
+    """The error when no package can be named, or the only one named cannot be it."""
+    # The error message IS the API documentation: users should be able to fix
+    # this without leaving the terminal.
+    return ConfigurationError(
+        f"Could not auto-detect the application package{reason}. Set it explicitly "
         "via one of:\n"
         "  - configure(package='myapp') before any @listener or publish() call\n"
         "  - [tool.modulith].package = 'myapp' in pyproject.toml\n"
         "  - MODULITH_PACKAGE environment variable"
+    )
+
+
+def rests_on_the_event(package: str) -> bool:
+    """Whether ``package`` was detected with nothing of the project to confirm it.
+
+    No code of the project made the call, and the project has another name, so
+    a module that registered a listener or defines the event is all there was.
+    """
+    caller = _detect_from_caller_stack()
+    return package != _detect_from_pyproject_name() and (
+        caller is None or (caller.is_installed and caller.name != package)
     )
 
 
@@ -150,10 +177,45 @@ def _detect_from_caller_stack() -> _Code | None:
         if not _is_inside(frame_file, _MODULITH_ROOT):
             code = _Code.of(frame.f_globals, str(frame_file))
             if code is not None:
-                return code
+                return code._replace(uses_modulith=_uses_modulith(frame))
         frame = frame.f_back
 
     return None
+
+
+def _uses_modulith(frame: FrameType) -> bool:
+    """Whether the frame's module, or the function running in it, imports modulith."""
+    names = [
+        *frame.f_code.co_names,
+        *(
+            value.__name__ if isinstance(value, ModuleType) else value.__module__
+            for value in list(frame.f_globals.values())
+            if type(value) in (FunctionType, ModuleType, type)
+        ),
+    ]
+    return any(str(name).partition(".")[0] == "modulith" for name in names)
+
+
+def _has_a_listener(package: str) -> bool:
+    """Whether a source file of ``package`` imports ``listener`` from modulith."""
+    from .builtin._source import _package_portions, parsed_sources
+
+    return any(
+        (
+            isinstance(node, ast.ImportFrom)
+            and (node.module or "").partition(".")[0] == "modulith"
+            and any(alias.name == "listener" for alias in node.names)
+        )
+        or (
+            isinstance(node, ast.Attribute)
+            and node.attr == "listener"
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "modulith"
+        )
+        for directory in _package_portions(package)
+        for _, tree in parsed_sources(directory)
+        for node in ast.walk(tree)
+    )
 
 
 def _detect_from_pyproject_name() -> str | None:

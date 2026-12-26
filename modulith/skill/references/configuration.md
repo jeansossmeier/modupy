@@ -73,9 +73,10 @@ configure(production=os.environ.get("DEPLOY_ENV") == "prod")
 Detection takes the first of these that it finds:
 
 1. the package of the code that calls `publish()` or `bootstrap()`, when that is a package of your project. A test file, a single file such as a `main.py` beside the package, and an installed library (the caller of a background task is `starlette`) do not count;
-2. `[project] name` with `-` turned into `_`, when a package of that name can be imported;
-3. the package that registered the first listener, or that defines the event being published;
-4. what is left: the single file or the installed package that made the call, then a test file, then `[project] name` although no such package was found.
+2. the installed package that calls `publish()` or `bootstrap()`, when it imports modupy itself, as an application installed in a container does. If it has no listener, a package from the next two steps that has one goes first;
+3. `[project] name` with `-` turned into `_`, when a package of that name can be imported;
+4. the package that registered the first listener, or that defines the event being published;
+5. what is left: the single file or the installed package that made the call, then a test file, then `[project] name` although no such package was found.
 
 Set `package` in every project anyway. It is needed when the import package is not `[project] name` and `main.py` sits beside the package, or when a test publishes an event it defines itself:
 
@@ -84,7 +85,7 @@ Set `package` in every project anyway. It is needed when the import package is n
 package = "myapp"
 ```
 
-A detected package without a single listener is logged as `WARNING no @listener was found in 'main', the application package modupy detected, so every event reaches nobody.`
+A detected package without a single listener is logged as `WARNING no @listener was found in 'main', the application package modupy detected, so every event reaches nobody.` When only the published event pointed at that package, the first `publish()` raises `ConfigurationError: Could not auto-detect the application package` instead: set `package`.
 
 `modulith info` prints the package the CLI uses (`package: myapp`); the app logs `detected application package 'myapp'` at INFO.
 

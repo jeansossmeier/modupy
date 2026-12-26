@@ -422,8 +422,8 @@ the loop's own thread raises `RuntimeError` — use `await publish(event)`
 there.
 
 `publish_sync()` detects context:
-- **No event loop running on the calling thread** (a plain script, or a sync FastAPI view in Starlette's threadpool while the app's loop runs on another thread) → dispatches on modupy's own persistent daemon-thread loop and blocks until done. It never runs on the app's loop, so an async resource tied to the app's loop, such as an `AsyncEngine` the app also uses, raises "attached to a different loop"; recipe 4 in [docs/COOKBOOK.md](docs/COOKBOOK.md) covers the caveat
-- **Called from inside a dispatch** (a sync listener, or sync code an async listener runs with `asyncio.to_thread`) → dispatches on a fresh thread with its own loop, so a nested publish does not compete for the executor that is running its caller. The thread ends when the last task the listeners started there does
+- **No event loop running on the calling thread** (a plain script, a sync FastAPI view in Starlette's threadpool while the app's loop runs on another thread, or sync code an async listener runs with `asyncio.to_thread`) → dispatches on modupy's own persistent daemon-thread loop and blocks until done. All async listeners reached this way share that loop, so they can share an async client. It never runs on the app's loop, so an async resource tied to the app's loop, such as an `AsyncEngine` the app also uses, raises "attached to a different loop"; recipe 4 in [docs/COOKBOOK.md](docs/COOKBOOK.md) covers the caveat
+- **Called from inside a sync listener** → dispatches on a fresh thread with its own loop, so a nested publish does not compete for the executor that is running its caller. The thread ends when the last task the listeners started there does
 
 Sync listeners are accepted:
 ```python
@@ -431,7 +431,7 @@ Sync listeners are accepted:
 def reserve_stock(event: OrderCreated) -> None:  # sync def, not async def
     ...
 ```
-Sync listeners run in the event loop's executor; async listeners run directly.
+Sync listeners run in the event loop's executor, or in one of their own on the persistent loop of `publish_sync()`, where `asyncio.to_thread` calls cannot take their threads; async listeners run directly.
 
 Whatever a listener raises is that listener's failure and nothing else's. `SystemExit` (a `sys.exit()`, or a command-line parser that rejects its arguments) becomes a `RuntimeError` naming the listener, because asyncio would let it end the event loop, and with it the server, the worker or the thread behind `publish_sync()`. A sync listener's `StopIteration`, which a future cannot carry on Python 3.11, becomes one too.
 
@@ -573,13 +573,15 @@ In `modulith/discovery.py`. Used only when no source names the package. The firs
 
 1. **The nearest caller** (`_detect_from_caller_stack`): use `sys._getframe()` to walk back from the modupy bootstrap call, skipping frames inside the `modulith` package, the stdlib and `__main__`. The first frame left names the application, by its top-level package, when it is in a package of the project: not a single file, not a test file (`test_*.py`, `*_test.py`, `conftest.py`, or anything under a top-level `tests` or `*_tests`), and not installed in site-packages. A framework that runs the publish itself, such as starlette for a background task, is therefore never taken for the application.
 
-2. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.) It counts here only when a package of that name can be imported. While tests run, the pytest plugin makes this lookup, and the one for `[tool.modulith]`, start at the test file instead when pytest was started above the project, as in a monorepo.
+2. **The nearest caller, installed** in site-packages, when its module, or the function running in it, imports modulith. No web framework does, so it is the application or a library the application publishes through. Its source tells them apart: when no file of it imports `listener`, the first of the next two packages that has one goes before it.
 
-3. **The code already seen**: the module that registered the first queued listener, then the one defining the event being published, with the same conditions as the caller.
+3. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.) It counts here only when a package of that name can be imported. While tests run, the pytest plugin makes this lookup, and the one for `[tool.modulith]`, start at the test file instead when pytest was started above the project, as in a monorepo.
 
-4. **What is left**: a single-file application, an installed one, a test file, and last the `[project].name` for which no package was found, so the import error names it.
+4. **The code already seen**: the module that registered the first queued listener, then the one defining the event being published, with the same conditions as the caller.
 
-If nothing is found at all, raise `ConfigurationError` with all three escape hatches in the message. A detected package in which no listener was found is logged at WARNING under `topology = "single"`, because every event would then reach nobody.
+5. **What is left**: a single-file application, an installed one, a test file, and last the `[project].name` for which no package was found, so the import error names it.
+
+If nothing is found at all, raise `ConfigurationError` with all three escape hatches in the message. A detected package in which no listener was found is logged at WARNING under `topology = "single"`, because every event would then reach nobody. The publish that starts modupy raises the same `ConfigurationError` instead when nothing but its event led to that package: no code of the project made the call, and the project has another name. That is a package of shared event classes, with the modules somewhere else.
 
 ### 6.5 The Friendly Banner
 

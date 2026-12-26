@@ -40,7 +40,12 @@ from .config import (
     broker_name_advice,
     load_configuration,
 )
-from .discovery import detect_application_package, find_module_spec
+from .discovery import (
+    detect_application_package,
+    find_module_spec,
+    package_not_detected,
+    rests_on_the_event,
+)
 from .event_bus import (
     InMemoryEventBus,
     _require_async_handler,
@@ -1801,6 +1806,23 @@ class Runtime:
             # 6's listeners.
             flushed = self._flush_pending_listeners(event_bus, flushed)
 
+            # 6.75. Refuse a detected package that only the event being
+            # published led to and that has no listener: a package of shared
+            # event classes, while the modules are elsewhere.
+            if (
+                detected
+                and config.auto_discover
+                and config.topology == "single"
+                and self._first_event_type is not None
+                and not event_bus.listeners_for(self._first_event_type)
+                and not self._has_registered_listeners(package)
+                and rests_on_the_event(package)
+            ):
+                raise package_not_detected(
+                    f": nothing but the event being published points at {package!r}, "
+                    "and no @listener was found there"
+                )
+
             # 6.8. Bind the configured outbox store, the last step that can
             # fail (a missing driver, an invalid outbox_options setting), so a
             # failure still rolls back. Without discovery the bus lacks the
@@ -1866,6 +1888,14 @@ class Runtime:
         if self._first_event_type is not None:
             seen.append(self._first_event_type.__module__)
         return detect_application_package(seen)
+
+    def _has_registered_listeners(self, package: str) -> bool:
+        """Whether a module of ``package`` registered a listener that is still queued."""
+        with self._lock:
+            return any(
+                f"{importing[0]}.".startswith(f"{package}.")
+                for importing in self._queued_listener_modules.values()
+            )
 
     def _flush_pending_listeners(self, event_bus: InMemoryEventBus, flushed: int) -> int:
         """Register the listeners queued after the first ``flushed`` on ``event_bus``.
