@@ -991,6 +991,8 @@ queries each worker's `/health` endpoint on demand. A worker receives the
 address; `X-Forwarded-*` headers are the proxy's own, and a client's count only
 when it is listed in `FORWARDED_ALLOW_IPS`. A redirect to the public address or
 to the worker's own is made relative. A request with two `Host` headers gets 400.
+A request for a module whose worker is starting, at first or after a crash, waits
+for it up to 10 s, then gets 503 with `Retry-After`.
 WebSocket requests are not proxied: the proxy speaks HTTP only, and startup
 names the module routes this affects.
 

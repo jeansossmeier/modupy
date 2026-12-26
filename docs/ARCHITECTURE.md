@@ -962,8 +962,8 @@ no worker reads as, so an idle entry with any other owner is one whose consumer
 died. Each charged claim of such an entry logs a WARNING and a dead letter by
 reclaim an ERROR, worded like the polling brokers' `log_charged_reclaim`. As
 there, in a worker that several modules share an entry charged twice, or on its
-last attempt, runs alone in the whole process. Messages lacking an `event_type` header, or that
-exhaust handling, go to a bounded dead-letter stream. Exhaustion is counted on
+last attempt, runs alone in the whole process. Messages lacking an `event_type`
+header, or that exhaust handling, go to a bounded dead-letter stream. Exhaustion is counted on
 Redis's own delivery count for the entry (`XPENDING`'s times-delivered: 1 once
 the consumer starts the entry, raised by each `XAUTOCLAIM`). The consumer checks
 it before it dispatches a reclaimed entry and dead-letters one that has already
@@ -1421,7 +1421,8 @@ split-readiness with 80%/95% thresholds.
   aggregates worker `/health` into a single readiness signal (a module named in
   `own_process` that is down reports `degraded` without failing it), keeps one
   connection pool per worker replica so a stalled worker cannot starve the
-  others, and supports an optional bearer token on its actuator surface.
+  others, holds a request for a module whose worker is starting, and supports
+  an optional bearer token on its actuator surface.
 
 Cross-module events between workers travel through the broker (§8); local
 listeners within a worker still dispatch in-process. Event code — `@event`,
@@ -1451,9 +1452,9 @@ every worker to aggregate readiness. Four problems keep it out:
   puts an N-worker round trip on a public endpoint; caching serves a schema that
   silently lags a rolling deploy.
 - **Rollouts have no good answer.** While a worker is respawning, its schema is
-  unavailable. A per-module URL returns 503 for that one module, while a merged
-  document must either omit a whole module's API without saying so or fail as a
-  whole.
+  unavailable. A per-module URL waits for that one module, and answers 503 after
+  10 s, while a merged document must either omit a whole module's API without
+  saying so or fail as a whole.
 
 For one document, `modulith openapi` merges the modules' schemas offline,
 prefixing each schema name with its module and failing on a conflict; see
