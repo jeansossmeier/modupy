@@ -9,7 +9,8 @@ import random
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol, runtime_checkable
 
-from .._error_text import error_text, is_store_error
+from .._consumer import StartLock
+from .._error_text import error_text, exception_text, is_store_error
 from .._health_failures import HealthFailures
 from .._shutdown import DEFAULT_STOP_TIMEOUT_S, cancel_and_wait
 from ..protocols import ConsumerHealth
@@ -89,6 +90,7 @@ class PollingConsumer(DeliveryDispatch):
         self._subscribe_when_empty = subscribe_when_empty
         self._task: asyncio.Task[None] | None = None
         self._prune_task: asyncio.Task[None] | None = None
+        self._start_lock = StartLock()
         self._stopping = False
         self._sleeping = False
         self._health = ConsumerHealth(ready=False, status="stopped")
@@ -99,7 +101,16 @@ class PollingConsumer(DeliveryDispatch):
         self._outages = OutageLog(logger)
 
     async def start(self) -> None:
-        """Subscribe once and launch the poll and optional prune loops."""
+        """Subscribe once and launch the poll and optional prune loops.
+
+        Overlapping calls run one after another, so the later one finds the
+        loop the first started, and one that a stop() came after starts nothing.
+        """
+        async with self._start_lock.held() as stopped_since:
+            if not stopped_since():
+                await self._start(stopped_since)
+
+    async def _start(self, stopped_since: Callable[[], bool]) -> None:
         if self._task is not None and not self._task.done():
             self._logger.debug(
                 "%s consumer %r already started -- ignoring re-start",
@@ -118,6 +129,8 @@ class PollingConsumer(DeliveryDispatch):
                 stale_task.exception()
             await self._cancel(stale_prune_task, "prune")
         await self._warn_stale_targets()
+        if stopped_since():
+            return
         if not self._targets and not self._subscribe_when_empty:
             self._stopping = False
             self._health_failures.clear()
@@ -129,13 +142,18 @@ class PollingConsumer(DeliveryDispatch):
         self._health = ConsumerHealth(ready=False, status="starting")
         try:
             await self._broker.subscribe(self._targets, self._group)
+            if stopped_since():
+                return
             if self._targets:
                 self._task = asyncio.create_task(self._run())
                 self._task.add_done_callback(self._on_task_done)
                 if self._prune_enabled():
                     self._prune_task = asyncio.create_task(self._prune_loop())
         except Exception as exc:
-            self._health = ConsumerHealth(ready=False, status="failed", detail=str(exc))
+            if not stopped_since():
+                self._health = ConsumerHealth(
+                    ready=False, status="failed", detail=exception_text(exc)
+                )
             raise
         if self._health.status == "starting":
             self._health = ConsumerHealth(ready=True, status="ready")
@@ -185,20 +203,25 @@ class PollingConsumer(DeliveryDispatch):
         return self._stopping
 
     async def stop(self) -> None:
-        """Cancel all background work; safe before start and on repeated calls."""
-        self._stopping = True
-        try:
+        """Cancel all background work; safe before start and on repeated calls.
+
+        A start() called meanwhile waits for the stop() to return, then starts
+        a fresh loop.
+        """
+        with self._start_lock.stopping():
+            self._stopping = True
             try:
-                await self._let_in_flight_work_finish(self._task)
+                try:
+                    await self._let_in_flight_work_finish(self._task)
+                finally:
+                    await self._cancel(self._task, "poll")
             finally:
-                await self._cancel(self._task, "poll")
-        finally:
-            self._task = None
-            try:
-                await self._cancel(self._prune_task, "prune")
-            finally:
-                self._prune_task = None
-                self._health = ConsumerHealth(ready=False, status="stopped")
+                self._task = None
+                try:
+                    await self._cancel(self._prune_task, "prune")
+                finally:
+                    self._prune_task = None
+                    self._health = ConsumerHealth(ready=False, status="stopped")
 
     def health(self) -> ConsumerHealth:
         """Return readiness plus independently tracked broker write failures."""
@@ -219,7 +242,7 @@ class PollingConsumer(DeliveryDispatch):
         if self._stopping or task.cancelled():
             return
         error = task.exception()
-        detail = str(error) if error is not None else "poll loop exited unexpectedly"
+        detail = exception_text(error) if error is not None else "poll loop exited unexpectedly"
         self._health = ConsumerHealth(ready=False, status="failed", detail=detail)
         if error is None:
             self._logger.error("%s consumer poll task exited unexpectedly", self._scheme)
@@ -362,8 +385,9 @@ class PollingConsumer(DeliveryDispatch):
                 reclaim_stale_seconds=self._reclaim_stale_seconds,
                 max_attempts=self._max_attempts,
                 targets=self._targets,
-                # A listener past its renew deadline holds a lapsed claim;
-                # reclaiming it here would run it a second time beside itself.
+                # A listener past its renew deadline holds a lapsed claim, or
+                # a peer charged it back to pending; claiming it here would
+                # run it a second time beside itself.
                 exclude_ids=[admission.row["id"] for admission in self._gate.running],
             )
         finally:

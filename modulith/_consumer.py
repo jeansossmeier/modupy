@@ -66,16 +66,18 @@ be an infinite loop.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 import math
 import sys
 import time
 from collections import Counter, defaultdict, deque
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from ._error_text import error_text, exception_text
 from ._health_failures import HealthFailures
 from ._shutdown import DEFAULT_STOP_TIMEOUT_S, cancel_and_wait
 from .adapters._consumer_protocol import OutageLog, log_dead_letter
@@ -158,17 +160,79 @@ def is_foreign_event_type(event_type: object, bus: Any) -> bool:
     """Whether a message's ``event_type`` header names a loaded class that the
     module has no listener for (several event types can share one target).
 
-    Decided from the name alone, before deserializing: the serializer's allowlist
-    must never be asked to import it. A missing, empty, undecodable or
-    unresolvable name is not foreign, so it still reaches the dead-letter path.
+    Decided before deserializing, from the name and the class it points at in
+    already-imported modules: the serializer's allowlist must never be asked to
+    import it. Another name for a listened class (an old module path that
+    re-exports it) is not foreign. A missing, empty, undecodable or
+    unresolvable name is not foreign either, so it still reaches the
+    dead-letter path.
     """
     if not isinstance(event_type, str) or not event_type:
         return False
-    if any(
-        f"{t.__module__}.{t.__qualname__}" == event_type for t in _runtime.local_event_types(bus)
-    ):
-        return False
-    return _loaded_class(event_type) is not None
+    return (
+        listened_event_type_name(event_type, bus) is None and _loaded_class(event_type) is not None
+    )
+
+
+def listened_event_type_name(event_type: str, bus: Any) -> str | None:
+    """The own name of the listened class that ``event_type`` names, by that
+    name or by another path to it (an old module that re-exports it), resolved
+    in already-imported modules only; None when it names no listened class.
+
+    The worker's serializer allows each class by its own name only, so a
+    message under another path is deserialized under this one.
+    """
+    local = _runtime.local_event_types(bus)
+    if any(f"{t.__module__}.{t.__qualname__}" == event_type for t in local):
+        return event_type
+    resolved = _loaded_class(event_type)
+    if resolved is None or resolved not in local:
+        return None
+    return f"{resolved.__module__}.{resolved.__qualname__}"
+
+
+class StartLock:
+    """Runs a consumer's overlapping start() calls one after another, and tells
+    each whether a stop() came after it was called. A start() waits for every
+    stop() still running to return, so it never mistakes the loop a stop() is
+    unwinding for a running one.
+
+    An asyncio.Lock binds to the first event loop it waits on, so each running
+    loop gets its own: a consumer can be started again under a new loop.
+    """
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stops = 0
+        self._stopping: set[asyncio.Future[None]] = set()
+
+    @contextlib.contextmanager
+    def stopping(self) -> Iterator[None]:
+        """Wrap a stop(): no start() called before it may launch anything, and
+        one called while it runs waits until it returns."""
+        self._stops += 1
+        done = asyncio.get_running_loop().create_future()
+        self._stopping.add(done)
+        try:
+            yield
+        finally:
+            self._stopping.discard(done)
+            done.set_result(None)
+
+    @contextlib.asynccontextmanager
+    async def held(self) -> AsyncIterator[Callable[[], bool]]:
+        """Hold the lock once no stop() is running; yield a check of whether a
+        stop() came after this call."""
+        stops = self._stops
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            self._lock, self._loop = asyncio.Lock(), loop
+        async with self._lock:
+            running = [done for done in self._stopping if done.get_loop() is loop]
+            if running:
+                await asyncio.wait(running)
+            yield lambda: self._stops != stops
 
 
 @dataclass(eq=False)
@@ -235,6 +299,7 @@ class BrokerConsumer:
         self._retry_backoff_base_s = retry_backoff_base_seconds
         self._retry_backoff_cap_s = retry_backoff_cap_seconds
         self._task: asyncio.Task[None] | None = None
+        self._start_lock = StartLock()
         self._stopping = False
         self._health = ConsumerHealth(ready=False, status="stopped")
         self._read_started_at: dict[str, float] = {}
@@ -243,9 +308,12 @@ class BrokerConsumer:
         # The redelivery window: past it, reclaim retries the message.
         self._health_failures = HealthFailures(completion_expiry_s=reclaim_min_idle_ms / 1000)
         self._outages = OutageLog(logger)
-        # Consecutive broker read()/reclaim() failures per target — drives the
-        # capped exponential backoff. Reset on any success for the target.
-        self._consecutive_failures: Counter[str] = Counter()
+        # Consecutive failures of each broker call of each stream — drives its
+        # capped exponential backoff. Reset when that call works again: on a
+        # read-only replica, say, listing works while claiming keeps failing.
+        self._consecutive_failures: Counter[tuple[str, str]] = Counter()
+        # When a stream whose claims failed may be reclaimed again.
+        self._claim_again_at: dict[str, float] = {}
         # Fallback for third-party brokers without durable delivery metadata.
         # Redis Streams provides the authoritative count in its PEL, which
         # survives restarts and XAUTOCLAIM ownership handoffs.
@@ -268,8 +336,19 @@ class BrokerConsumer:
         pending messages: the worker serves requests while it works them off.
 
         No-op (no background task) when the worker consumes nothing — a leaf
-        module with no @listener has no streams to read.
+        module with no @listener has no streams to read — and while the loop
+        is already running. Overlapping calls run one after another, so the
+        later one finds the loop the first started, and one that a stop() came
+        after starts nothing.
         """
+        async with self._start_lock.held() as stopped_since:
+            if not stopped_since():
+                await self._start_loop(stopped_since)
+
+    async def _start_loop(self, stopped_since: Callable[[], bool]) -> None:
+        if self._task is not None and not self._task.done():
+            logger.debug("consumer %r already started — ignoring re-start", self._consumer_name)
+            return
         if not self._targets:
             self._stopping = False
             self._health_failures.clear()
@@ -282,14 +361,21 @@ class BrokerConsumer:
         self._dispatch.hung.clear()
         self._health_failures.clear()
         self._outages.clear()
+        self._consecutive_failures.clear()
+        self._claim_again_at.clear()
         self._health = ConsumerHealth(ready=False, status="starting")
         try:
             for target in self._targets:
                 await self._broker.ensure_group(target, self._group)
+            if stopped_since():
+                return
             self._task = asyncio.create_task(self._run())
             self._task.add_done_callback(self._on_task_done)
         except Exception as exc:
-            self._health = ConsumerHealth(ready=False, status="failed", detail=str(exc))
+            if not stopped_since():
+                self._health = ConsumerHealth(
+                    ready=False, status="failed", detail=exception_text(exc)
+                )
             raise
         if self._health.status == "starting":
             self._health = ConsumerHealth(ready=True, status="ready")
@@ -318,22 +404,25 @@ class BrokerConsumer:
         from the group, so the worker names that every restart mints do not
         pile up. Both run within the same ``2 * _stop_timeout_s`` budget, only
         once the task has ended (a running one could read again and recreate
-        the identity), and a failure is logged without failing the stop.
+        the identity), and a failure is logged without failing the stop. A
+        start() called meanwhile waits for the stop() to return, then starts a
+        fresh loop.
         """
-        self._stopping = True
-        if self._task is not None:
-            task = self._task
-            deadline = asyncio.get_running_loop().time() + 2 * self._stop_timeout_s
-            await cancel_and_wait(
-                task,
-                timeout_s=self._stop_timeout_s,
-                logger=logger,
-                what=f"consumer {self._consumer_name!r} task",
-            )
-            self._task = None
-            if task.done():
-                await self._leave_groups(deadline - asyncio.get_running_loop().time())
-        self._health = ConsumerHealth(ready=False, status="stopped")
+        with self._start_lock.stopping():
+            self._stopping = True
+            if self._task is not None:
+                task = self._task
+                deadline = asyncio.get_running_loop().time() + 2 * self._stop_timeout_s
+                await cancel_and_wait(
+                    task,
+                    timeout_s=self._stop_timeout_s,
+                    logger=logger,
+                    what=f"consumer {self._consumer_name!r} task",
+                )
+                self._task = None
+                if task.done():
+                    await self._leave_groups(deadline - asyncio.get_running_loop().time())
+            self._health = ConsumerHealth(ready=False, status="stopped")
 
     async def _leave_groups(self, budget_s: float) -> None:
         if budget_s <= 0:
@@ -349,7 +438,7 @@ class BrokerConsumer:
                             self._consumer_name,
                             self._group,
                             target,
-                            exc,
+                            error_text(exc),
                         )
         except TimeoutError:
             logger.warning(
@@ -410,7 +499,7 @@ class BrokerConsumer:
         if self._stopping or task.cancelled():
             return
         error = task.exception()
-        detail = str(error) if error is not None else "poll loop exited unexpectedly"
+        detail = exception_text(error) if error is not None else "poll loop exited unexpectedly"
         self._health = ConsumerHealth(ready=False, status="failed", detail=detail)
         if error is None:
             logger.error("consumer %r task exited unexpectedly", self._consumer_name)
@@ -449,6 +538,7 @@ class BrokerConsumer:
         self._outages.failed(operation, target, message, exc)
 
     def _broker_call_worked(self, operation: str, target: str) -> None:
+        self._consecutive_failures.pop((operation, target), None)
         self._mark_broker_recovered(operation, target)
         self._outages.recovered(operation, target)
 
@@ -497,6 +587,7 @@ class BrokerConsumer:
                 await self._reclaim(target)
                 await self._dispatch.wait_for_room()
                 self._handle(target, await self._read(target))
+                self._consecutive_failures.pop(("poll", target), None)
                 # A broker that answers without suspending must not starve the event loop.
                 await asyncio.sleep(0)
             except asyncio.CancelledError:
@@ -506,7 +597,7 @@ class BrokerConsumer:
                 # escaped exception would otherwise end this task and with it
                 # the consumer.
                 logger.exception("polling %s failed — loop continues", target)
-                await self._recover_after_broker_failure(target, exc)
+                await self._recover_after_broker_failure("poll", target, exc)
 
     async def _read(self, target: str) -> Any:
         """One blocking read, or None when the broker failed (already handled).
@@ -530,9 +621,8 @@ class BrokerConsumer:
             raise
         except Exception as exc:
             self._broker_call_failed("read", target, f"broker read failed for {target}", exc)
-            await self._recover_after_broker_failure(target, exc)
+            await self._recover_after_broker_failure("read", target, exc)
             return None
-        self._consecutive_failures[target] = 0
         self._broker_call_worked("read", target)
         return messages
 
@@ -553,6 +643,8 @@ class BrokerConsumer:
             await self._reclaim_all(target)
             return
         due = self._due[target]
+        if time.monotonic() < self._claim_again_at.get(target, -math.inf):
+            return
         if not due:
             listed = await self._reclaim_call(
                 target,
@@ -563,7 +655,9 @@ class BrokerConsumer:
                     min_idle_ms=self._reclaim_min_idle_ms,
                 ),
             )
-            for message_id, idle_ms, deliveries, released in listed or ():
+            if listed is None:
+                return
+            for message_id, idle_ms, deliveries, released in listed:
                 min_idle_ms = self._reclaim_min_idle_ms + self._retry_backoff_ms(deliveries)
                 # A listener past its renew deadline holds a lapsed claim;
                 # claiming it here would run it a second time beside itself.
@@ -579,6 +673,9 @@ class BrokerConsumer:
                         suspect=not released and 1 <= deliveries < self._max_delivery_attempts,
                     )
                 )
+            if not due:
+                # No entry is left that a claim could still fail for.
+                self._broker_call_worked("claim", target)
         batch = [due.popleft() for _ in range(min(len(due), _MAX_DUE_STARTED))]
         if batch:
             self._start(target, batch)
@@ -636,9 +733,8 @@ class BrokerConsumer:
             result = await call()
         except Exception as exc:
             self._broker_call_failed("reclaim", target, f"reclaim failed for {target}", exc)
-            await self._recover_after_broker_failure(target, exc)
+            await self._recover_after_broker_failure("reclaim", target, exc)
             return None
-        self._consecutive_failures[target] = 0
         self._broker_call_worked("reclaim", target)
         return result
 
@@ -706,22 +802,31 @@ class BrokerConsumer:
                 nil_entries,
             )
 
-    async def _recover_after_broker_failure(self, target: str, exc: Exception) -> None:
+    def _backoff_s(self, operation: str, target: str) -> float:
+        """How long to leave a failing broker call of one stream alone, after
+        counting the failure."""
+        self._consecutive_failures[(operation, target)] += 1
+        exponent = min(self._consecutive_failures[(operation, target)] - 1, _BACKOFF_MAX_EXPONENT)
+        return min(_BACKOFF_BASE_S * (2**exponent), _BACKOFF_CAP_S)
+
+    async def _recover_after_broker_failure(
+        self, operation: str, target: str, exc: Exception
+    ) -> None:
         """Backoff + NOGROUP recovery after a failed broker ``read``/``reclaim``.
 
         * NOGROUP means the broker lost the stream/consumer-group state (e.g.
           Redis restarted without a snapshot). ``ensure_group`` at ``start()``
           alone would leave a recovered-but-empty Redis stalling consumption
-          permanently and silently — re-issue it here so the next
-          read()/reclaim() can succeed. A failure to re-create (broker still
-          down) is logged and retried next cycle.
+          permanently and silently — re-issue it here (it is idempotent), so
+          the next read()/reclaim() can succeed. A failure to re-create (broker
+          still down) is logged and retried next cycle.
         * Sleep with capped exponential backoff so an outage degrades to
           periodic retries instead of a CPU-bound spin. The
           sleep also guarantees the loop yields control even when the broker
           raises synchronously, so this task can never starve the event loop.
         """
-        self._consecutive_failures[target] += 1
-        if "NOGROUP" in str(exc):
+        delay = self._backoff_s(operation, target)
+        if "NOGROUP" in exception_text(exc):
             try:
                 await self._broker.ensure_group(target, self._group)
                 logger.warning(
@@ -730,6 +835,8 @@ class BrokerConsumer:
                     self._group,
                     target,
                 )
+                # The group is back, so the next call should succeed: no long wait for it.
+                delay = _BACKOFF_BASE_S
             except asyncio.CancelledError:
                 raise
             except Exception as failure:
@@ -739,8 +846,6 @@ class BrokerConsumer:
                     f"re-creating consumer group for {target} failed — will retry",
                     failure,
                 )
-        exponent = min(self._consecutive_failures[target] - 1, _BACKOFF_MAX_EXPONENT)
-        delay = min(_BACKOFF_BASE_S * (2**exponent), _BACKOFF_CAP_S)
         await asyncio.sleep(delay)
 
     def _handle(self, target: str, messages: Any) -> None:
@@ -791,15 +896,17 @@ class BrokerConsumer:
                         target,
                     )
                     return False
+                self._broker_call_worked("claim", target)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             self._broker_call_failed(
-                "reclaim",
+                "claim",
                 target,
                 f"could not confirm ownership of {mid} on {target} — leaving it pending",
                 exc,
             )
+            self._claim_again_at[target] = time.monotonic() + self._backoff_s("claim", target)
             self._due[target].clear()
             return False
         return not (entry.reclaimed and await self._settled_at_delivery_cap(entry, entry.fields))
@@ -814,6 +921,7 @@ class BrokerConsumer:
             group=self._group,
             min_idle_ms=entry.claim_idle_ms,
         )
+        self._broker_call_worked("claim", target)
         if claimed and claimed[0] is not None:
             fields: dict[bytes, bytes] = claimed[0][1]
             return fields
@@ -901,7 +1009,9 @@ class BrokerConsumer:
         """Deserialize one message and dispatch it to local listeners.
 
         ACKs on success. A message whose event type the module has no listener
-        for (``is_foreign_event_type``) is ACK'd unread. Malformed/undeserializable
+        for (``is_foreign_event_type``) is ACK'd unread, and one that names a
+        listened class by another path is read as that class
+        (``listened_event_type_name``). Malformed/undeserializable
         messages are poison → dead-lettered immediately. Dispatch failures are NOT
         ACK'd: they are handed back and stay pending for reclaim/redelivery until
         they reach the attempt cap, then dead-lettered.
@@ -926,7 +1036,8 @@ class BrokerConsumer:
             await self._dead_letter(target, mid, fields)
             return
 
-        if is_foreign_event_type(type_name, self._bus):
+        own_name = listened_event_type_name(type_name, self._bus)
+        if own_name is None and is_foreign_event_type(type_name, self._bus):
             logger.debug(
                 "message %s on %s has event type %s, which this module has no listener for — acking",
                 mid,
@@ -937,7 +1048,7 @@ class BrokerConsumer:
             return
 
         try:
-            event = self._serializer.deserialize(data, type_name)
+            event = self._serializer.deserialize(data, own_name or type_name)
         except Exception:
             logger.exception("undeserializable message %s on %s — dead-lettering", mid, target)
             await self._dead_letter(target, mid, fields)
@@ -954,6 +1065,9 @@ class BrokerConsumer:
                 ),
             )
         except (Exception, asyncio.CancelledError) as exc:
+            # A listener can raise CancelledError itself (it awaited a future
+            # something else cancelled); only stop() or a cancel of this task
+            # ends the delivery, any other cancel is a failed one.
             task = asyncio.current_task()
             if isinstance(exc, asyncio.CancelledError) and (
                 self._stopping or (task is not None and task.cancelling() > 0)
@@ -962,23 +1076,30 @@ class BrokerConsumer:
             attempts = await self._failed_delivery_attempts(target, mid, key)
             if attempts is None:
                 return
+            error = error_text(exc)
+            logger.warning(
+                "dispatch failed for %s on %s (attempt %d of %d) -- %s",
+                mid,
+                target,
+                attempts,
+                self._max_delivery_attempts,
+                error,
+                # A retry fails at the same place; its line is enough.
+                exc_info=exc if attempts == 1 else None,
+            )
             if attempts >= self._max_delivery_attempts:
-                logger.exception(
-                    "message %s on %s failed %d dispatch attempts — dead-lettering",
-                    mid,
-                    target,
-                    attempts,
+                log_dead_letter(
+                    logger,
+                    row_id=mid,
+                    event_type=type_name,
+                    target=target,
+                    group=self._group,
+                    attempts=attempts,
+                    reason=error,
                 )
                 await self._dead_letter(target, mid, fields)
             else:
                 # Leave unacked: it stays pending and is retried via reclaim.
-                logger.warning(
-                    "dispatch failed for %s on %s (attempt %d/%d) — will retry on redelivery",
-                    mid,
-                    target,
-                    attempts,
-                    self._max_delivery_attempts,
-                )
                 await self._hand_back(target, mid)
             return
 

@@ -131,7 +131,6 @@ async def test_running_consumer_receives_event_published_after_start(
         await broker.close()
 
 
-<<<<<<< HEAD
 async def test_an_idle_stream_does_not_throttle_a_busy_one_on_real_redis(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
@@ -162,7 +161,8 @@ async def test_an_idle_stream_does_not_throttle_a_busy_one_on_real_redis(
     finally:
         await consumer.stop()
         await broker.close()
-    assert received == list(range(200))
+    # Several listeners run at once, so the events arrive in no fixed order.
+    assert sorted(received) == list(range(200))
 
 
 async def test_an_event_beside_an_idle_stream_does_not_wait_out_its_block(
@@ -204,8 +204,8 @@ async def test_an_event_beside_an_idle_stream_does_not_wait_out_its_block(
 async def test_a_stream_that_lost_its_group_does_not_stall_the_others_for_good(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
-    """One XREADGROUP reads every stream, so NOGROUP on one fails the read of
-    all of them until the consumer re-creates the group."""
+    """One stream's reads answer NOGROUP until the consumer re-creates its
+    group, while the other stream delivers."""
     broker = _broker(redis_url, redis_key_prefix)
     received: list[int] = []
     consumer = BrokerConsumer(
@@ -238,8 +238,8 @@ async def test_a_stream_that_lost_its_group_does_not_stall_the_others_for_good(
 async def test_a_subscribed_key_that_is_no_stream_stops_only_its_own_delivery(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
-    """One XREADGROUP read every stream, so a subscribed key replaced by a
-    string failed it with WRONGTYPE every round and no stream delivered."""
+    """A subscribed key replaced by a string fails every read of it with
+    WRONGTYPE; the other stream delivers."""
     broker = _broker(redis_url, redis_key_prefix)
     received: list[int] = []
     consumer = BrokerConsumer(
@@ -262,13 +262,14 @@ async def test_a_subscribed_key_that_is_no_stream_stops_only_its_own_delivery(
         await redis_client.set(f"{redis_key_prefix}.other.Event", "not a stream")
         for value in range(3):
             await _publish(broker, value)
-        await _until(lambda: received == [0, 1, 2])
+        await _until(lambda: sorted(received) == [0, 1, 2])
+        # A read between the delete and the set reports the lost group first.
+        await _until(lambda: "WRONGTYPE" in (consumer.health().detail or ""))
         health = consumer.health()
     finally:
         await consumer.stop()
         await broker.close()
     assert health.status == "degraded"
-    assert "WRONGTYPE" in (health.detail or "")
     assert _TARGET not in (health.detail or "")
 
 
@@ -302,7 +303,7 @@ async def test_a_claim_a_read_only_redis_refuses_backs_off_and_logs_one_tracebac
         return [
             (r.levelno, r.getMessage())
             for r in caplog.records
-            if r.getMessage().startswith(f"reclaim for {_TARGET} succeeded after")
+            if r.getMessage().startswith("the broker answers again after")
         ]
 
     try:
@@ -329,15 +330,12 @@ async def test_a_claim_a_read_only_redis_refuses_backs_off_and_logs_one_tracebac
         await consumer.stop()
         await broker.close()
 
-    messages = [message for _logger, message, _traceback in errors]
-    assert f"reclaim failed for {_TARGET}" in messages, errors
-    # Each failing call logs its traceback once; its summaries are a minute apart.
-    assert all(traceback for _logger, _message, traceback in errors), errors
-    assert len(set(messages)) == len(messages), errors
+    # Reads fail too: one outage, whichever call met it first, is one traceback.
+    assert [traceback for _logger, _message, traceback in errors] == [True], errors
     # The third failure in a row backs off 0.2 s; at a steady 0.05 s the backoff never grew.
     assert claimed_at[3] - claimed_at[2] >= 0.15, claimed_at
     assert received == [1]
-    assert [level for level, _message in recovered()] == [logging.INFO]
+    assert [level for level, _message in recovered()] == [logging.WARNING]
 
 
 async def test_running_consumer_receives_events_over_resp3(
@@ -362,8 +360,6 @@ async def test_running_consumer_receives_events_over_resp3(
         await broker.close()
 
 
-||||||| 4145127
-=======
 async def test_subscriber_groups_names_every_group_of_each_target(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
@@ -381,7 +377,6 @@ async def test_subscriber_groups_names_every_group_of_each_target(
         await broker.close()
 
 
->>>>>>> 26ac8f8
 # ---------------------------------------------------------------------------
 # Backlog: a message published before the group exists is still delivered
 # ---------------------------------------------------------------------------
@@ -661,7 +656,8 @@ async def test_reclaim_dead_letter_and_retry_work_over_resp3(
         await consumer.stop()
         await broker.close()
     assert attempts == [1, 1]
-    assert consumers == [], "stop() removed the consumer identity"
+    names = [consumer["name"] for consumer in consumers]
+    assert names == [b"modulith:released"], "stop() removed the consumer identity"
 
 
 # ---------------------------------------------------------------------------

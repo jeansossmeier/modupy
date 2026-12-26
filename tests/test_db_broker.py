@@ -3486,7 +3486,8 @@ def test_bootstrap_reports_an_unusable_broker_url_without_its_password(
     configure(package="fakeapp", topology=topology, broker="database", broker_options={"url": url})
 
     with pytest.raises(
-        ConfigurationError, match=r"^broker URL .+ cannot be used \(.*MODULITH_BROKER_URL"
+        ConfigurationError,
+        match=r"^the database broker url .+ MODULITH_BROKER_URL\) (.+ cannot be used: |is not a )",
     ) as caught:
         _runtime.ensure_bootstrapped()
     assert "s3cret" not in str(caught.value)
@@ -4358,6 +4359,25 @@ def _interrupt_the_close(pool: Any) -> None:
         raise asyncio.CancelledError
 
     event.listen(pool, "close", close)
+
+
+async def test_a_server_engine_takes_the_callers_pool_class() -> None:
+    engine = _create_server_engine(
+        "postgresql+asyncpg://user:pass@localhost/db", True, poolclass=NullPool
+    )
+
+    assert isinstance(engine.sync_engine.pool, NullPool)
+
+
+async def test_the_pool_logs_under_sqlalchemys_name(caplog: pytest.LogCaptureFixture) -> None:
+    """An application that logs at INFO does not see the pool's own lines."""
+    caplog.set_level(logging.INFO)
+    engine = _create_server_engine("postgresql+asyncpg://user:pass@localhost/db", True)
+
+    await engine.dispose()
+
+    assert caplog.messages == []
+    assert engine.sync_engine.pool.logger.name == "sqlalchemy.pool.impl.AsyncAdaptedQueuePool"
 
 
 async def test_the_pool_frees_the_slot_when_a_cancel_interrupts_dropping_a_closed_connection(
@@ -5521,7 +5541,7 @@ class _LockConflictEngine:
         return False
 
 
-@pytest.mark.parametrize(("code", "transactions"), [(1213, 3), (1205, 3), (1062, 1)])
+@pytest.mark.parametrize(("code", "transactions"), [(1213, 8), (1205, 1), (1062, 1)])
 async def test_mysql_lock_conflicts_are_retried_a_bounded_number_of_times(
     code: int, transactions: int
 ) -> None:
@@ -5590,19 +5610,6 @@ def test_pg_catalog_unique_race_classifier_is_exact() -> None:
         )(),
     )
 
-<<<<<<< HEAD
-    assert _is_pg_catalog_unique_race(namespace_race) is True
-    assert _is_pg_catalog_unique_race(wrapped_namespace_race) is True
-    assert _is_pg_catalog_unique_race(other_constraint) is False
-    assert _is_pg_catalog_unique_race(other_code) is False
-    assert _is_pg_catalog_unique_race(RuntimeError("pg_namespace_nspname_index")) is False
-||||||| 4145127
-    assert _is_pg_namespace_unique_race(namespace_race) is True
-    assert _is_pg_namespace_unique_race(wrapped_namespace_race) is True
-    assert _is_pg_namespace_unique_race(other_constraint) is False
-    assert _is_pg_namespace_unique_race(other_code) is False
-    assert _is_pg_namespace_unique_race(RuntimeError("pg_namespace_nspname_index")) is False
-=======
     assert _is_pg_catalog_unique_race(namespace_race) is True
     assert _is_pg_catalog_unique_race(wrapped_namespace_race) is True
     for index in ("pg_type_typname_nsp_index", "pg_class_relname_nsp_index"):
@@ -5613,7 +5620,6 @@ def test_pg_catalog_unique_race_classifier_is_exact() -> None:
     assert _is_pg_catalog_unique_race(other_constraint) is False
     assert _is_pg_catalog_unique_race(other_code) is False
     assert _is_pg_catalog_unique_race(RuntimeError("pg_namespace_nspname_index")) is False
->>>>>>> 26ac8f8
 
 
 async def test_ensure_schema_reconciles_postgres_namespace_unique_race() -> None:
@@ -6684,7 +6690,7 @@ def test_store_location_masks_the_password() -> None:
     pytest.importorskip("asyncpg", reason="needs the modupy[postgres] extra (asyncpg)")
     broker = DatabaseBroker(url="postgresql+asyncpg://app:s3cret@db.internal:5432/shop")
 
-    assert broker.store_location == "postgresql+asyncpg://app:***@db.internal:5432/shop"
+    assert broker.store_location == "postgresql+asyncpg://***@db.internal:5432/shop"
 
 
 async def test_subscriber_groups_names_every_group_of_each_target(engine: Any) -> None:
@@ -7138,9 +7144,73 @@ async def test_a_call_the_database_never_answers_times_out_naming_it(
         task.result()
 
     assert str(raised.value) == (
-        "the database at postgresql+asyncpg://app:***@db.internal/shop?password=*** "
-        "did not answer within 0.05s"
+        "the database at postgresql+asyncpg://***@db.internal/shop?*** did not answer within 0.05s"
     )
+
+
+async def test_a_claim_cut_off_gives_the_next_one_longer(monkeypatch: Any) -> None:
+    """A claim slower than the limit on a huge table must finish in the end,
+    while one on a dead connection must not wait that long."""
+    import modulith.adapters.db_broker as db_broker_module
+
+    monkeypatch.setattr(db_broker_module, "_SERVER_CALL_TIMEOUT_S", 0.05)
+    engine: Any = _BlockedEngine("postgresql")
+    engine.url = make_url("postgresql+asyncpg://db.internal/shop")
+    broker = DatabaseBroker(engine=engine)
+    broker._schema_ready = True
+
+    async def unanswered_statement(_op: Any, **_kwargs: Any) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(broker, "_write", unanswered_statement)
+
+    async def limit_of_a_claim() -> str:
+        claim = broker.claim_batch(
+            "g", batch_size=1, consumer_name="c1", reclaim_stale_seconds=0.05
+        )
+        task = await _settled(claim, "a claim on a frozen server")
+        return str(task.exception()).rpartition("within ")[2]
+
+    assert [await limit_of_a_claim() for _ in range(6)] == [
+        "0.05s", "0.1s", "0.2s", "0.4s", "0.5s", "0.5s"
+    ]  # fmt: skip
+
+    async def write(*_: Any, **__: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(broker, "_write", write)
+    await broker.claim_batch("g", batch_size=1, consumer_name="c1", reclaim_stale_seconds=0.05)
+    monkeypatch.undo()
+    broker._call_timeout_s = 0.05
+    assert await limit_of_a_claim() == "0.05s"
+
+
+async def test_a_call_that_timed_out_drops_the_pools_idle_connections(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """They may be as dead as the one it waited on, and each would cost the
+    next call another such wait."""
+    broker = DatabaseBroker(url=f"sqlite+aiosqlite:///{tmp_path / 'b.db'}")
+    await broker.subscribe(["t"], "g")
+    pool = broker.engine.sync_engine.pool
+    assert pool.checkedin() == 1
+    monkeypatch.setattr(broker, "_is_sqlite", False)  # SQLite calls have no limit
+    try:
+        async with broker._answer_within(5):
+            pass
+        with pytest.raises(TimeoutError, match=r"^the driver's own limit$"):
+            async with broker._answer_within(5):
+                raise TimeoutError("the driver's own limit")
+        assert broker.engine.sync_engine.pool is pool
+
+        with pytest.raises(TimeoutError, match=r"did not answer within 0\.05s"):
+            async with broker._answer_within(0.05):
+                await asyncio.Event().wait()
+        assert broker.engine.sync_engine.pool is not pool
+        assert pool.checkedin() == 0
+        assert await broker.group_backlog() == {"g": 0}
+    finally:
+        await broker.close()
 
 
 async def test_the_first_call_of_a_process_times_out_on_a_frozen_server(
@@ -7172,35 +7242,11 @@ async def test_reclaim_stale_seconds_raises_the_time_a_call_may_take() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_a_burst_of_publishes_waits_for_its_turn_past_the_lock_budget(
-    tmp_path: Path, monkeypatch: Any
-) -> None:
-    """The budget is for a lock another process holds. Queueing behind this
-    process's own writes must not spend it, or a burst drops its tail."""
-    import modulith.adapters.db_broker as db_broker_module
-
-    broker = DatabaseBroker(url=f"sqlite+aiosqlite:///{tmp_path / 'burst.db'}")
-    try:
-        await broker.subscribe(["t"], "g")
-        monkeypatch.setattr(db_broker_module, "_SQLITE_BUSY_TOTAL_BUDGET_S", 0.25)
-        monkeypatch.setattr(db_broker_module, "_SQLITE_TURN_TIMEOUT_S", 120.0)
-
-        results = await asyncio.gather(
-            *(broker.publish("t", b"{}", {"event_type": "t"}) for _ in range(300)),
-            return_exceptions=True,
-        )
-
-        assert [r for r in results if r is not None] == []
-        assert await broker.group_backlog() == {"g": 300}
-    finally:
-        await broker.close()
-
-
 async def test_a_write_that_never_gets_its_turn_says_what_to_use_instead(monkeypatch: Any) -> None:
     import modulith.adapters.db_broker as db_broker_module
 
     monkeypatch.setattr(db_broker_module, "_SQLITE_BUSY_TOTAL_BUDGET_S", 60.0)
-    monkeypatch.setattr(db_broker_module, "_SQLITE_TURN_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(db_broker_module, "_SQLITE_CONNECTION_WAIT_S", 0.05)
     engine = _BlockedEngine()
     broker = DatabaseBroker(engine=engine)
 
@@ -7216,20 +7262,6 @@ async def test_a_write_that_never_gets_its_turn_says_what_to_use_instead(monkeyp
     finally:
         first.cancel()
         await asyncio.gather(first, return_exceptions=True)
-
-
-async def test_a_blocked_sqlite_write_names_the_lock_it_waited_for(monkeypatch: Any) -> None:
-    import modulith.adapters.db_broker as db_broker_module
-
-    monkeypatch.setattr(db_broker_module, "_SQLITE_BUSY_TOTAL_BUDGET_S", 0.05)
-
-    async def op(_conn: Any) -> None:
-        pytest.fail("a blocked transaction must not enter the operation")
-
-    task = await _settled(DatabaseBroker(engine=_BlockedEngine())._write(op), "a blocked write")
-
-    with pytest.raises(TimeoutError, match=r"did not get its lock within 0\.05s"):
-        task.result()
 
 
 # ---------------------------------------------------------------------------
@@ -7331,7 +7363,7 @@ async def test_a_stored_publish_removes_a_bounded_number_of_expired_messages(
     ("url", "says"),
     [
         ("notaurl", "is not a database URL"),
-        ("postgresql+asyncpg://app:s3cret@db:port/shop", "is not a database URL"),
+        ("postgresql+asyncpg://app:s3cret@db:port/shop", "its port is not a number"),
         ("postgres://app:s3cret@db/shop", "Use postgresql+asyncpg://"),
         ("sqlite:///broker.db", "Use sqlite+aiosqlite://"),
         ("mysql+pymysql://app:s3cret@db/shop?password=s3cret", "Use mysql+aiomysql://"),

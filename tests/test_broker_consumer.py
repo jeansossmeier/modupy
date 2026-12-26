@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from redis.exceptions import ResponseError
 
 from modulith import event, externalized
 from modulith._consumer import BrokerConsumer, consumer_targets
@@ -512,19 +513,13 @@ async def test_nogroup_triggers_group_recreation_and_recovery() -> None:
     assert len(broker.groups) >= 2
 
 
-async def test_nogroup_on_a_read_of_every_stream_recreates_every_group() -> None:
-    """A broker with ``read_streams`` reads all the streams in one call, so
-    NOGROUP on any of them fails the whole read and names one stream."""
-
-    class MultiReadBroker(InjectableBroker):
+async def test_nogroup_on_every_stream_recreates_every_group() -> None:
+    class FlushedBroker(InjectableBroker):
         async def read(self, target: str, **kwargs: Any) -> Any:
             # As in Redis, a stream's read fails until its group is created again.
             if not any(stream == target for stream, _group in self.groups):
                 raise RuntimeError(f"NOGROUP No such key '{target}' or consumer group")
             return await super().read(target, **kwargs)
-
-        async def read_streams(self, targets: list[str], **kwargs: Any) -> list[Any]:
-            return [await self.read(target, **kwargs) for target in targets]
 
     received: list[int] = []
 
@@ -533,7 +528,7 @@ async def test_nogroup_on_a_read_of_every_stream_recreates_every_group() -> None
 
     bus = InMemoryEventBus()
     bus.register(ConsumerEvent, handler)
-    broker = MultiReadBroker()
+    broker = FlushedBroker()
     consumer = _make_consumer(broker, bus, targets=["a", "b"])
 
     await consumer.start()
@@ -545,7 +540,7 @@ async def test_nogroup_on_a_read_of_every_stream_recreates_every_group() -> None
     finally:
         await consumer.stop()
 
-    assert broker.groups == [("a", "modulith-g05"), ("b", "modulith-g05")]
+    assert sorted(broker.groups) == [("a", "modulith-g05"), ("b", "modulith-g05")]
 
 
 # ---------------------------------------------------------------------------
@@ -634,21 +629,21 @@ async def test_a_broken_stream_backs_off_on_its_own_while_its_neighbour_keeps_re
 
 
 @pytest.mark.parametrize(
-    ("error", "last_time"),
+    ("error", "said"),
     [
-        (lambda: RuntimeError(_WRONGTYPE), f"the last time with RuntimeError: {_WRONGTYPE}"),
+        (lambda: ResponseError(_WRONGTYPE), f"failed for b: ResponseError: {_WRONGTYPE} ("),
         # An error with no message is named once, not "TimeoutError: TimeoutError".
-        (TimeoutError, "the last time with TimeoutError"),
+        (TimeoutError, "failed for b: TimeoutError ("),
     ],
 )
 async def test_a_broken_stream_logs_one_traceback_then_a_summary_per_interval(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
     error: Callable[[], Exception],
-    last_time: str,
+    said: str,
 ) -> None:
     """The broken stream logged an ERROR with a traceback about 11 times a second."""
-    import modulith._consumer as consumer_module
+    import modulith.adapters._consumer_protocol as consumer_protocol
 
     received: list[int] = []
 
@@ -670,14 +665,14 @@ async def test_a_broken_stream_logs_one_traceback_then_a_summary_per_interval(
         [first] = about_b(logging.ERROR)
         assert first.exc_info is not None
 
-        monkeypatch.setattr(consumer_module, "_FAILURE_LOG_INTERVAL_S", 0.0)
-        calls = broker.broken_calls
-        await _until(lambda: broker.broken_calls > calls, timeout=10.0)
-        await _until(lambda: len(about_b(logging.ERROR)) > 1, timeout=10.0)
-        summary = about_b(logging.ERROR)[-1]
+        assert about_b(logging.WARNING) == []
+        monkeypatch.setattr(consumer_protocol, "_OUTAGE_REPEAT_S", 0.0)
+        await _until(lambda: about_b(logging.WARNING) != [], timeout=10.0)
+        summary = about_b(logging.WARNING)[0]
         assert summary.exc_info is None
-        assert "times in a row" in summary.getMessage()
-        assert summary.getMessage().endswith(last_time)
+        assert said in summary.getMessage()
+        assert "calls failed in the last" in summary.getMessage()
+        assert about_b(logging.ERROR) == [first]
 
         broker.broken.clear()
         broker.deliver("b", 7)
@@ -685,8 +680,8 @@ async def test_a_broken_stream_logs_one_traceback_then_a_summary_per_interval(
     finally:
         await consumer.stop()
 
-    [recovered] = about_b(logging.INFO)
-    assert "succeeded" in recovered.getMessage()
+    [recovered] = [r for r in caplog.records if "answers again" in r.getMessage()]
+    assert recovered.levelno == logging.WARNING
 
 
 # ---------------------------------------------------------------------------

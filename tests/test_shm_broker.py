@@ -1101,6 +1101,7 @@ async def test_runtime_registration_honors_shm_options_and_environment(
                 "sqlite_path": "registered.db",
                 "hint_path": "registered.hints",
                 "shm_capacity": 4,
+                "shm_slot_size": "128",
                 "completion_mode": "mark",
                 "sqlite_synchronous": "FULL",
                 "max_payload_bytes": 4,
@@ -1126,13 +1127,8 @@ async def test_runtime_registration_honors_shm_options_and_environment(
         await instance.publish("events", b"12345")
         with pytest.raises(ConfigurationError, match="max_payload_bytes"):
             await instance.publish("events", b"123456")
-<<<<<<< HEAD
-||||||| 4145127
-        assert not any("shm_slot_size" in record.getMessage() for record in caplog.records)
-=======
         unread = [r.getMessage() for r in caplog.records if "shm_slot_size" in r.getMessage()]
         assert len(unread) == 1 and "is ignored" in unread[0]
->>>>>>> 26ac8f8
         assert all("slot_size=" not in record.getMessage() for record in caplog.records)
     finally:
         await instance.close()

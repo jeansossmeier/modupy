@@ -24,6 +24,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 
+from ._error_text import exception_text
 from .protocols import ConsumerHealth
 
 COMPLETION_OPERATIONS = frozenset({"ack", "fail", "dead_letter", "renew"})
@@ -62,8 +63,7 @@ class HealthFailures:
         key = (operation, target)
         if started_at is not None and started_at < self._recovered_at.get(key, -math.inf):
             return
-        # Some exceptions, TimeoutError among them, usually have no text.
-        self._failures[key] = _Failure(str(exc) or repr(exc), time.monotonic(), message_id)
+        self._failures[key] = _Failure(exception_text(exc), time.monotonic(), message_id)
 
     def recover(self, operation: str, target: str) -> None:
         key = (operation, target)
