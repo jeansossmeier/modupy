@@ -2749,7 +2749,10 @@ class _Comparison:
         if shape.kind in ("scalar", "choice") and not got == sent:
             return False
         return (type(sent) is int and type(got) is float) or (
-            shape.cls is not None and _is_a(sent, shape.cls) and type(got) is shape.build
+            shape.cls is not None
+            and type(got) is shape.build
+            and _is_a(sent, shape.cls)
+            and _is_a(got, shape.cls)  # a defaultdict arrives as a dict
         )
 
     def _changed(self, sent: Any, got: Any, shape: _Shape, annotated: _Shape) -> None:
