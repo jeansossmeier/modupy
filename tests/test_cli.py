@@ -3006,7 +3006,7 @@ def test_an_app_module_without_its_attribute_is_refused_before_the_server_starts
     assert f"such as {example}" in result.stderr
 
 
-def test_dev_echoes_boundary_warnings_at_startup(make_fake_app, monkeypatch) -> None:
+def test_dev_echoes_boundary_warnings_at_startup(make_fake_app, monkeypatch, caplog) -> None:
     """`modulith dev` runs the verifier at startup and echoes violations
     as non-fatal warnings — the dev server still starts."""
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
@@ -3017,12 +3017,14 @@ def test_dev_echoes_boundary_warnings_at_startup(make_fake_app, monkeypatch) -> 
     captured: dict[str, object] = {}
     monkeypatch.setattr(os, "execvp", lambda file, args: captured.update(file=file, args=args))
 
-    result = runner.invoke(app, ["dev", "fakeapp.main:app"])
+    with caplog.at_level(logging.INFO, logger="modulith"):
+        result = runner.invoke(app, ["dev", "fakeapp.main:app"])
 
     assert result.exit_code == 0, result.output
     assert captured["file"] == "uvicorn"  # violations never block dev
     assert "no-internal-imports" in result.stderr
-    assert "orders" in result.stdout  # discovered module list printed
+    banner = [r.getMessage() for r in caplog.records if r.name == "modulith"]
+    assert banner[0] == "discovered 2 module(s): inventory, orders"
 
 
 def test_dev_single_process_strict_boundaries_warns_not_raises(

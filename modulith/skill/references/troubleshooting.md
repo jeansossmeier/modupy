@@ -12,7 +12,7 @@ modulith events    # who publishes each event, who listens, what is not connecte
 modulith doctor    # can it start, do broker and outbox answer, is it healthy; exit 1 on an error
 ```
 
-The same three facts appear in the startup log as `discovered 4 module(s): contracts, inventory, orders, payments` and `outbox=memory, broker=memory, topology=single`.
+The same three facts appear in the startup log as `discovered 4 module(s): contracts, inventory, orders, payments` and `package=myapp, outbox=memory, broker=memory, topology=single`.
 
 | Symptom | Section |
 |---|---|

@@ -1912,16 +1912,37 @@ class Runtime:
             task.add_done_callback(_background_tasks.discard)
 
     def _log_banner(self) -> None:
-        """Log active configuration so users see what modulith is doing."""
+        """Log active configuration so users see what modulith is doing.
+
+        Unless the command that started this process has: ``modulith dev`` leaves
+        its banner in ``MODULITH_DEV_BANNER``, and the supervisor's command
+        printed one for all its workers. A different one is still logged.
+        """
+        banner = self._banner()
+        shown = "MODULITH_SUPERVISOR_PID" in os.environ or (
+            os.environ.get("MODULITH_DEV_BANNER") == "\n".join(text for _, text in banner)
+        )
+        for level, text in banner:
+            logger.log(logging.DEBUG if shown else level, "%s", text)
+
+    def _banner(self) -> list[tuple[int, str]]:
+        """The start-up lines, each with its level."""
         cfg = self._config
         assert cfg is not None  # we just set it
-        logger.info("detected application package %r", cfg.package)
-        if self._modules:
-            module_list = ", ".join(m.name for m in self._modules)
-            logger.info("discovered %d module(s): %s", len(self._modules), module_list)
-        else:
-            logger.info("no modules discovered under %r", cfg.package)
-        logger.info("outbox=%s, broker=%s, topology=%s", cfg.outbox, cfg.broker, cfg.topology)
+        names = ", ".join(m.name for m in self._modules)
+        lines = [
+            (
+                logging.INFO,
+                f"discovered {len(self._modules)} module(s): {names}"
+                if names
+                else f"no modules discovered under {cfg.package!r}",
+            ),
+            (
+                logging.INFO,
+                f"package={cfg.package}, outbox={cfg.outbox}, broker={cfg.broker}, "
+                f"topology={cfg.topology}",
+            ),
+        ]
         registry = self._broker_registry
         if (
             cfg.topology != "single"
@@ -1935,30 +1956,35 @@ class Runtime:
             # mismatch is visible before the first publish. Not fatal here:
             # embedders and tests legitimately register brokers after
             # bootstrap via runtime.broker_registry.
-            logger.warning(
-                "topology=%r but no broker adapter is registered for the "
-                "configured scheme %r (registered: %s) — cross-process "
-                "publishes will fail until one is registered. %s",
-                cfg.topology,
-                cfg.broker,
-                registry.schemes() or "none",
-                broker_name_advice(cfg.broker),
+            lines.append(
+                (
+                    logging.WARNING,
+                    f"topology={cfg.topology!r} but no broker adapter is registered for the "
+                    f"configured scheme {cfg.broker!r} (registered: "
+                    f"{registry.schemes() or 'none'}) — cross-process publishes will fail "
+                    f"until one is registered. {broker_name_advice(cfg.broker)}",
+                )
             )
         if cfg.outbox_url and cfg.outbox == "memory" and not cfg.is_explicit("outbox"):
-            logger.warning(
-                "outbox_url is set but outbox is not, so the URL is unused: events are "
-                "delivered in memory and none are saved. Set [tool.modulith].outbox = "
-                "'postgres' (or MODULITH_OUTBOX=postgres) to turn the outbox on, or "
-                "outbox = 'memory' to keep it off without this warning."
+            lines.append(
+                (
+                    logging.WARNING,
+                    "outbox_url is set but outbox is not, so the URL is unused: events are "
+                    "delivered in memory and none are saved. Set [tool.modulith].outbox = "
+                    "'postgres' (or MODULITH_OUTBOX=postgres) to turn the outbox on, or "
+                    "outbox = 'memory' to keep it off without this warning.",
+                )
             )
         elif cfg.outbox == "memory" and not cfg.production:
-            logger.info(
-                "outbox disabled — for durable delivery, set [tool.modulith].outbox = "
-                "'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, "
-                "and wire the session and lifespan as modupy's README section "
-                '"Never lose an event" shows'
+            lines.append(
+                (
+                    logging.INFO,
+                    "outbox disabled: an event published just before a crash is lost. To store "
+                    "events, set outbox = 'postgres' and outbox_url, run `modulith migrate` and "
+                    'wire the session as the README\'s "Never lose an event" shows',
+                )
             )
-        logger.info("ready")
+        return lines
 
     # ----- Shutdown ---------------------------------------------------------
 

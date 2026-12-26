@@ -306,11 +306,9 @@ Run it:
 ```bash
 $ uvicorn myapp.main:app
 INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
-INFO:modulith:detected application package 'myapp'
 INFO:modulith:discovered 4 module(s): contracts, inventory, orders, payments
-INFO:modulith:outbox=memory, broker=memory, topology=single
-INFO:modulith:outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
-INFO:modulith:ready
+INFO:modulith:package=myapp, outbox=memory, broker=memory, topology=single
+INFO:modulith:outbox disabled: an event published just before a crash is lost. To store events, set outbox = 'postgres' and outbox_url, run `modulith migrate` and wire the session as the README's "Never lose an event" shows
 ```
 
 modupy starts lazily, so its log lines appear on the first `publish()`: the order below.
@@ -709,7 +707,7 @@ Commands that inspect your modules find your package through `[tool.modulith].pa
 `disabled_rules = ["use-contracts"]` under `[tool.modulith.verify]` turns off boundary rules by their rule name, whether a built-in rule or one a plugin contributes, in `verify`, `doctor` and the `strict_boundaries` startup check; `parse-error` cannot be turned off.
 `# modulith: ignore[<rule>]` at the end of a line turns one rule off for that line, in the same three places.
 Every command except `init`, `add module`, `skill install`, `audit` and `migrate` imports your modules, `verify` included, so run them only on code you trust and where your app's dependencies are installed.
-`modulith dev` and `modulith run` take `--log-level` (default `info`) for the supervisor and every worker; in one process they hand over to uvicorn, so modupy's startup banner shows only if your app configures logging, as `myapp/main.py` does.
+`modulith dev` and `modulith run` take `--log-level` (default `info`) for the supervisor and every worker; in one process they hand over to uvicorn, so `modulith run` shows modupy's startup banner only if your app configures logging, as `myapp/main.py` does, while `modulith dev` prints it itself.
 With `strict_boundaries = true`, `run --topology processes`, `dev --topology=processes` and `info` fail on warnings too; a single-process `run` fails when the app first boots modupy, and single-process `modulith dev` stays warn-only by design.
 `verify` exits 0 on warnings either way: add `--fail-on-warnings` in CI.
 Exit codes: 0 for success, 1 for violations or bad input, 2 for an internal error or a CLI usage error.

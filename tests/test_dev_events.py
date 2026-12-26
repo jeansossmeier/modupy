@@ -402,6 +402,9 @@ async def post(order_id: str) -> None:
         reader.join(timeout=10)
 
     log = "".join(printed)
+    # Once, whichever process of the command and its server or workers found them.
+    assert log.count("discovered 3 module(s): contracts, orders, payments") == 1, log
+    assert log.count("outbox disabled: ") == 1, log
     if topology == "single":
         assert re.search(
             r"^event:    OrderCreated from orders → payments\.charge .+ ms$", log, re.M

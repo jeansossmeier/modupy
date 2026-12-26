@@ -871,8 +871,8 @@ def _echo_dev_verify_warnings(app_module: str) -> None:
 
     Implements SPEC §3.2's "warnings in dev, hard checks via `modulith
     verify` in CI": bootstrap the runtime (deriving the package from
-    ``app_module`` when nothing is configured), print the discovered module
-    list, and echo any boundary violations as warnings. Never fatal — a dev
+    ``app_module`` when nothing is configured), which logs the banner, and echo
+    any boundary violations as warnings. Never fatal — a dev
     server must start even when the project is half-configured, so every
     failure here downgrades to a note on stderr.
     """
@@ -882,7 +882,9 @@ def _echo_dev_verify_warnings(app_module: str) -> None:
         if not _runtime._bootstrapped:
             _runtime.configure(auto_discover=True)
         _runtime.ensure_bootstrapped()
-        modules = _runtime.modules
+        if logger.isEnabledFor(logging.INFO):
+            banner = "\n".join(text for _, text in _runtime._banner())
+            os.environ["MODULITH_DEV_BANNER"] = banner
         violations = _collect_violations(_runtime)
     except Exception as exc:  # dev-time signal only — never block the server
         if added_package:
@@ -891,8 +893,6 @@ def _echo_dev_verify_warnings(app_module: str) -> None:
         _runtime._config_overrides.pop("auto_discover", None)
         typer.echo(f"modulith: boundary check skipped ({exc})", err=True)
         return
-    names = ", ".join(sorted(m.name for m in modules)) or "(none discovered)"
-    typer.echo(f"modulith: discovered modules: {names}")
     _echo_violation_warnings(violations)
 
 
@@ -1882,6 +1882,7 @@ def dev(
     _exit_if_above_the_project(app_module)
     level = _configure_cli_logging(log_level)
     os.environ.pop("MODULITH_DEV_EVENTS", None)
+    os.environ.pop("MODULITH_DEV_BANNER", None)
     events = events and level in ("debug", "info")
     if topology == "processes" or isolate is not None:
         os.environ.pop("MODULITH_DEV_WARN_ONLY", None)
@@ -1983,6 +1984,7 @@ def run(
     level = _configure_cli_logging(log_level)
     os.environ.pop("MODULITH_DEV_WARN_ONLY", None)
     os.environ.pop("MODULITH_DEV_EVENTS", None)
+    os.environ.pop("MODULITH_DEV_BANNER", None)
     if topology == "processes":
         _run_process_topology(
             app_module=app_module,

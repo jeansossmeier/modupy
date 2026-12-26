@@ -86,7 +86,7 @@ package = "myapp"
 
 A detected package without a single listener is logged as `WARNING no @listener was found in 'main', the application package modupy detected, so every event reaches nobody.`
 
-`modulith info` prints the package the CLI uses (`package: myapp`); the app logs `detected application package 'myapp'` at INFO.
+`modulith info` prints the package the CLI uses (`package: myapp`); the app logs `package=myapp, outbox=memory, broker=memory, topology=single` at INFO.
 
 ## `[tool.modulith]`
 
