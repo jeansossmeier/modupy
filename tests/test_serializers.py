@@ -2563,3 +2563,20 @@ def test_an_event_first_stored_while_a_test_froze_the_time(monkeypatch: pytest.M
         stored = serializer.serialize(event)
 
     assert serializer.deserialize(stored, _fqcn(Stamped)) == event
+
+
+@dataclass(frozen=True)
+class StampedOrNamed:
+    at: datetime | str
+
+
+def test_a_union_tag_written_while_a_test_froze_the_time_names_datetime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A process that never froze the time reads the row too."""
+    event = StampedOrNamed(datetime(2026, 1, 1, tzinfo=UTC))
+    monkeypatch.setitem(globals(), "datetime", FrozenDatetime)
+
+    stored = JsonEventSerializer().serialize(event)
+
+    assert json.loads(stored)["at"]["__modulith_union_type__"] == "datetime.datetime"
