@@ -822,14 +822,18 @@ def _terminate_idle_connections(pool: Any, dialect: Any) -> None:
         except Empty:
             return
         if record.dbapi_connection is not None:
-            sock = _socket_of(record.dbapi_connection)
-            # The driver may then raise on the closed loop; nothing is left to undo.
-            with suppress(Exception):
-                dialect.do_terminate(record.dbapi_connection)
-            if sock is not None:
-                with suppress(OSError):  # such as one the server already closed
-                    sock.shutdown(socket.SHUT_RDWR)
+            _terminate_connection(record.dbapi_connection, dialect)
             record.dbapi_connection = None
+
+
+def _terminate_connection(dbapi_connection: Any, dialect: Any) -> None:
+    sock = _socket_of(dbapi_connection)
+    # The driver may then raise on the closed loop; nothing is left to undo.
+    with suppress(Exception):
+        dialect.do_terminate(dbapi_connection)
+    if sock is not None:
+        with suppress(OSError):  # such as one the server already closed
+            sock.shutdown(socket.SHUT_RDWR)
 
 
 # What a forked child copied of its parent's pools, kept unused while it runs:
@@ -1761,7 +1765,10 @@ class DatabaseBroker:
         if self._engine.dialect.name not in _MYSQL_FAMILY_DIALECTS:
             return None
         if self._server_version is None:
-            async with self._answer_within(self._call_timeout_s), self._engine.connect() as conn:
+            async with (
+                self._answer_within(self._call_timeout_s),
+                self._opened(self._engine.connect()) as conn,
+            ):
                 result = await conn.exec_driver_sql("SELECT VERSION()")
                 self._server_version = str(result.scalar_one())
         return self._server_version
@@ -1797,9 +1804,12 @@ class DatabaseBroker:
                 raise
             # Without a message it is this limit's, or asyncpg's own on connecting.
             waited = seconds if limit.expired() else round(loop.time() - started_at)
-            raise TimeoutError(
-                f"the database at {self.store_location} did not answer within {waited:g}s"
-            ) from exc
+            raise self._no_answer(waited) from exc
+
+    def _no_answer(self, waited_s: float) -> TimeoutError:
+        return TimeoutError(
+            f"the database at {self.store_location} did not answer within {waited_s:g}s"
+        )
 
     def _drop_idle_connections(self) -> None:
         """Have the next call open a new connection instead of a pooled one."""
@@ -1812,12 +1822,39 @@ class DatabaseBroker:
 
     @asynccontextmanager
     async def _opened(self, connection: AbstractAsyncContextManager[Any]) -> AsyncIterator[Any]:
-        """Enter ``engine.connect()`` or ``engine.begin()`` within the call limit.
-        The block is not limited: a statement on a large table may take longer."""
-        async with AsyncExitStack() as stack:
-            async with self._answer_within(self._call_timeout_s):
-                conn = await stack.enter_async_context(connection)
-            yield conn
+        """Enter ``engine.connect()`` or ``engine.begin()`` within the call limit,
+        and leave it within the same limit. The block is not limited: a statement
+        on a large table may take longer.
+
+        SQLAlchemy sends a ROLLBACK as it closes a connection, on MySQL even after
+        a commit, and ignores every cancel until that is answered. On a connection
+        that died only ending it ends the wait."""
+        loop = asyncio.get_running_loop()
+        cut_off: asyncio.TimerHandle | None = None
+        try:
+            async with AsyncExitStack() as stack:
+                async with self._answer_within(self._call_timeout_s):
+                    conn = await stack.enter_async_context(connection)
+                sync_connection = getattr(conn, "sync_connection", None)
+                pooled = None if sync_connection is None else sync_connection.connection
+                try:
+                    yield conn
+                finally:
+                    if pooled is not None and not self._is_sqlite:
+                        cut_off = loop.call_later(self._call_timeout_s, self._cut_off, pooled)
+        except Exception as exc:
+            if cut_off is None or loop.time() < cut_off.when():
+                raise
+            raise self._no_answer(self._call_timeout_s) from exc
+        finally:
+            if cut_off is not None:
+                cut_off.cancel()
+
+    def _cut_off(self, pooled: Any) -> None:
+        """End a connection that does not finish closing, and the idle ones with it."""
+        if pooled.dbapi_connection is not None:  # not yet back in the pool
+            _terminate_connection(pooled.dbapi_connection, self._engine.sync_engine.dialect)
+            self._drop_idle_connections()
 
     def _check_cross_loop_usage(self) -> asyncio.AbstractEventLoop | None:
         """Return the loop a call from the running loop must run on, or ``None``
@@ -1908,7 +1945,9 @@ class DatabaseBroker:
                 return
             metadata, _, _ = broker_schema()
             loop = asyncio.get_running_loop()
-            race_deadline = loop.time() + _SQLITE_SCHEMA_BUSY_BUDGET_S
+            race_deadline = loop.time() + (
+                _SQLITE_SCHEMA_BUSY_BUDGET_S if self._is_sqlite else self._call_timeout_s
+            )
             deadline = race_deadline if self._is_sqlite else None
             attempt = 0
             schema = self._schema

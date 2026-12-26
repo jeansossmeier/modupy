@@ -28,7 +28,7 @@ import signal
 import threading
 import warnings
 from collections.abc import AsyncIterator, Callable, Coroutine
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar, cast
@@ -395,14 +395,18 @@ async def test_a_mysql_deadlock_runs_the_brokers_transaction_again(
 
 @pytest.mark.parametrize("backend", ["postgres", "mysql"])
 async def test_processes_starting_together_on_an_empty_database_all_start(
-    request: pytest.FixtureRequest, backend: str
+    request: pytest.FixtureRequest, backend: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The peers whose CREATE TABLE met another's still running failed to start:
-    PostgreSQL reports a unique violation in its catalog, MySQL error 1684."""
+    PostgreSQL reports a unique violation in its catalog, MySQL error 1684. How
+    long they retry does not depend on SQLite's budget: a server can be slower."""
     from sqlalchemy import text
     from sqlalchemy.engine import make_url
     from sqlalchemy.ext.asyncio import create_async_engine
 
+    import modulith.adapters.db_broker as db_broker_module
+
+    monkeypatch.setattr(db_broker_module, "_SQLITE_SCHEMA_BUSY_BUDGET_S", 0.0)
     url = make_url(request.getfixturevalue(f"{backend}_url"))
     admin = create_async_engine(url, isolation_level="AUTOCOMMIT")
 
@@ -1612,7 +1616,7 @@ async def test_a_consumer_outlives_connections_that_died_without_closing(
     async with _Proxy(url.host, url.port) as proxy:
         broker = DatabaseBroker(
             proxy.url(url),
-            engine_options={"pool_size": 4, **({"schema": schema} if schema else {})},
+            engine_options={"pool_size": 8, **({"schema": schema} if schema else {})},
         )
         consumer = DatabaseConsumer(
             broker=broker,
@@ -1626,9 +1630,9 @@ async def test_a_consumer_outlives_connections_that_died_without_closing(
         )
         try:
             await consumer.start()
-            async with asyncio.TaskGroup() as pool_filler:
-                for _ in range(4):
-                    pool_filler.create_task(broker.subscribe([_TARGET], "g"))
+            async with AsyncExitStack() as pool_filler:
+                for _ in range(8 - broker.engine.sync_engine.pool.checkedout()):
+                    await pool_filler.enter_async_context(broker.engine.connect())
             broker._call_timeout_s = 5.0
             await publish("before")
             await until(lambda: seen == ["before"])
@@ -1641,25 +1645,66 @@ async def test_a_consumer_outlives_connections_that_died_without_closing(
             assert "did not answer" not in caplog.text
             assert consumer.health().ready
 
+            # The consumer has at most three calls under way: claim, renewal and ack.
             pool = broker.engine.sync_engine.pool
-            assert pool.checkedin() + pool.checkedout() >= 2
+            assert pool.checkedin() + pool.checkedout() >= 5
             proxy.strand()
-            stranded_at = asyncio.get_running_loop().time()
             await publish("after")
             await until(lambda: not consumer.health().ready)
             health = consumer.health()
             assert health.status == "degraded"
             assert "did not answer within 5s" in (health.detail or "")
+            # One wait is 5 s, and up to 5 s for the driver to close the connection.
+            # Claims that met the dead ones in turn would wait 5, 10 and 20 s.
             await until(lambda: "after" in seen)
-            # The 5 s limit and up to 2 s to close the connection (psycopg: 5 s more
-            # for the server to confirm the cancel). A second dead connection
-            # would add a claim's doubled limit, 10 s.
-            one_wait = 18 if driver == "psycopg" else 14
-            assert asyncio.get_running_loop().time() - stranded_at < one_wait
             await until(lambda: consumer.health().ready)
             assert "did not answer within 5s" in caplog.text
         finally:
             await consumer.stop()
+            await broker.close()
+
+
+@_BACKEND_DRIVERS
+@pytest.mark.parametrize("call", ["claim", "read"])
+async def test_a_connection_that_dies_while_it_closes_ends_the_call_at_its_limit(
+    broker_engine: Any, driver: str | None, call: str
+) -> None:
+    """SQLAlchemy ignores every cancel while it closes a connection, so a limit
+    that only cancels leaves the call, and the consumer with it, waiting for good."""
+    from sqlalchemy import event
+
+    url = _driver_url(broker_engine, driver)
+    async with _Proxy(url.host, url.port) as proxy:
+        broker = DatabaseBroker(proxy.url(url), engine_options=_one_slot(broker_engine))
+
+        async def run() -> None:
+            if call == "claim":
+                await broker.claim_batch(
+                    "g", batch_size=1, consumer_name="c1", reclaim_stale_seconds=1.0
+                )
+            else:
+                async with broker._opened(broker.engine.connect()) as conn:
+                    await conn.exec_driver_sql("SELECT 1")
+
+        try:
+            await run()
+            broker._call_timeout_s = 2.0
+            died: list[str] = []
+
+            def die(*_args: Any) -> None:
+                if not died:
+                    died.append("now")
+                    proxy.strand()
+
+            for closing in ("rollback", "reset"):
+                event.listen(broker.engine.sync_engine, closing, die)
+            cut_off = asyncio.create_task(run())
+            done, _ = await asyncio.wait({cut_off}, timeout=10)
+            assert died
+            assert done, "the call still waits for the dead connection"
+            if cut_off.exception() is not None:
+                assert "did not answer within 2s" in str(cut_off.exception())
+        finally:
             await broker.close()
 
 
