@@ -25,7 +25,7 @@ and timestamps, which are left out.
 ## Install and look around
 
 ```bash
-pip install 'modupy[fastapi,cli]'   # or: uv add 'modupy[fastapi,cli]'
+pip install 'modupy[fastapi,cli]'
 ```
 
 The project is not installed: `uvicorn` and `modulith` both put the current
