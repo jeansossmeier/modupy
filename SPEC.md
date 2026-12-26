@@ -1014,14 +1014,15 @@ history.
 
 An application's own `alembic revision --autogenerate` would propose to drop
 modupy's tables, since its metadata does not list them. The entry point
-`alembic.autogenerate.modupy` (group `alembic.plugins`, Alembic 1.18+) takes
-the drops of the outbox tables, the `broker_*` tables and
-`modulith_alembic_version` out of the revision, in any schema, and logs one
-INFO line. Older versions of Alembic load no plugins; there, importing
-`modulith` in `env.py` registers the same rule. `modulith migrate` and the
-outbox-health check of `modulith doctor` warn when the project's Alembic
-environment runs without the rule, and when one of its revisions already drops
-a modupy table.
+`alembic.autogenerate.modupy` (group `alembic.plugins`) takes the drops of the
+outbox tables, the `broker_*` tables and `modulith_alembic_version` out of the
+revision, in any schema, and logs one INFO line. A table with one of these
+names but without modupy's columns is the application's own, and its drop
+stays. The extras require Alembic 1.18, the first version that loads plugins.
+`modulith migrate` and the outbox-health check of `modulith doctor` warn when
+the project's Alembic environment runs without the rule, and when one of its
+revisions already drops a modupy table. The check reads files and imports
+nothing of the application; an environment it cannot read gets no warning.
 
 ### 10.2 Redis Streams Broker
 

@@ -179,13 +179,12 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
   your application's Alembic history in `alembic_version`. Your own
   `alembic revision --autogenerate` leaves modupy's tables alone: modupy
   registers the Alembic plugin `alembic.autogenerate.modupy`, which takes their
-  drops out of the revision and logs `Kept modupy's tables: ...`. Two setups
-  need a line in your `env.py`: Alembic before 1.18 loads no plugins, so add
-  `import modulith`; and an `autogenerate_plugins` list passed to
+  drops out of the revision and logs `Kept modupy's tables: ...`. An
+  `autogenerate_plugins` list that your `env.py` passes to
   `context.configure()` must keep `alembic.autogenerate.*` or name the plugin.
-  Without the plugin, autogenerate proposes `op.drop_table('event_publications')`,
+  Without it, autogenerate proposes `op.drop_table('event_publications')`,
   which destroys every undelivered event; `modulith migrate` and
-  `modulith doctor` warn about both setups, and about a revision that already
+  `modulith doctor` warn about such a list, and about a revision that already
   drops one of the tables. To remove the tables on purpose, write the drops by
   hand.
 

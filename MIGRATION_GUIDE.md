@@ -327,13 +327,10 @@ share a database with your application's Alembic history in `alembic_version`.
 `alembic revision --autogenerate` proposes to drop every table your metadata
 does not list, and dropping modupy's tables destroys every undelivered event.
 modupy registers an Alembic plugin that takes those drops out of the revision
-and logs `Kept modupy's tables: ...`, so on Alembic 1.18 and newer your
-`env.py` needs nothing. Older versions load no plugins: add this line to your
-`env.py`, or upgrade Alembic.
-
-```python
-import modulith  # keeps modupy's tables out of --autogenerate
-```
+and logs `Kept modupy's tables: ...`, so your `env.py` needs nothing. Plugins
+came with Alembic 1.18, the oldest version the `postgres` and `database` extras
+accept. A table of your own that only shares its name with one of modupy's is
+still dropped.
 
 `modulith migrate` and `modulith doctor` warn when an Alembic environment in
 your project is not protected, and when one of its revisions already drops a
