@@ -1832,14 +1832,7 @@ def add_module(name: str = typer.Argument(..., help="Module name")) -> None:
     except ConfigurationError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
-    package = resolved.package or _detect_from_pyproject_name()
-    if package is None:
-        typer.echo(
-            "error: could not determine the application package. Set "
-            "[tool.modulith].package or [project].name in pyproject.toml.",
-            err=True,
-        )
-        raise typer.Exit(code=1)
+    package = _settle_package_or_exit()
     try:
         added = write_module(pyproject.parent, package, name, contracts=resolved.contracts_module)
     except FileExistsError as exc:
