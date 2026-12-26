@@ -192,7 +192,7 @@ To see the routing table on a loopback bind: `curl http://127.0.0.1:8000/_moduli
 `502 {"detail":"backend unreachable"}` means the module's worker is not accepting connections. The proxy stays up while a worker crash-loops, so the cause is in the supervisor's output, in the lines prefixed with the module's name:
 
 ```text
-ERROR:  [orders] RuntimeError: cannot use the database broker at postgresql+asyncpg://app:***@db/app: ConnectionRefusedError: [Errno 111] Connect call failed ('10.0.0.5', 5432)
+ERROR:  [orders] cannot use the database broker at postgresql+asyncpg://app:***@db/app: ConnectionRefusedError: [Errno 111] Connect call failed ('10.0.0.5', 5432)
 WARNING:  worker orders exited with code 3; restarting in 2.0s
 ```
 
@@ -345,4 +345,4 @@ WARNING:  actuator disabled: /_modulith/* answers 404, because the proxy listens
 | Catching the `TypeError` around `publish()` | the event is never sent | make the event JSON-friendly |
 | Switching `outbox` back to `memory` to stop `database is locked` | you lose durability, and the memory outbox has its own locking case | apply the fix from the table above |
 | Treating a 404 from the proxy and a 404 from a worker alike | the fixes are opposite | read the `detail` text |
-| Reading only the last line of `modulith run` output | the cause of a crash loop is in the `[module]` lines above the `restarting in` line | scroll up to the first traceback |
+| Reading only the last line of `modulith run` output | the cause of a crash loop is in the `[module]` lines above the `restarting in` line | scroll up to the first `ERROR:  [module]` line |
