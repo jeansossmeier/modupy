@@ -856,7 +856,13 @@ def _forget_owner_in_child() -> None:
     A copied lock stays locked for good when another parent thread held it
     at fork time, because no child thread exists to release it. The parent's
     loops never run in the child: a call would wait for one copied running,
-    and taking over one copied stopped would end the parent's connections."""
+    and taking over one copied stopped would end the parent's connections.
+
+    shortcut: a child forked while the parent writes to a SQLite broker file
+    keeps SQLite's copied lock on that file, and each of its own writes there
+    fails as locked. Waiting before the fork could deadlock, since the forking
+    thread may run the loop that owns the write. Use the ``spawn`` start method,
+    or a database server, where children publish."""
     for broker in _live_brokers:
         broker._owner_lock = threading.Lock()
         broker._used_loop_ref = None
