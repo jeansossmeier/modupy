@@ -176,23 +176,24 @@ async def test_an_after_commit_delivery_ends_when_its_connection_dies(
 
 
 async def test_a_sweep_that_is_cut_off_gives_the_next_one_twice_the_time(
-    store: PostgresPublicationStore,
+    store: PostgresPublicationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A sweep over a large table may take longer than the limit and has to
     finish in the end. A quick one brings the limit back."""
     mysql = store._engine.dialect.name == "mysql"
-    slow = text("SELECT SLEEP(1.4)" if mysql else "SELECT pg_sleep(1.4)")
+    slow = text("SELECT SLEEP(3.2)" if mysql else "SELECT pg_sleep(3.2)")
+    monkeypatch.setattr(postgres_outbox, "_ANSWER_TIMEOUT_S", 3.0)
 
     async def sweep(statement: Any) -> None:
         async with store._open_sweep_session() as session:
             await session.execute(statement)
 
-    with pytest.raises(TimeoutError, match=r"did not answer within 1s"):
+    with pytest.raises(TimeoutError, match=r"did not answer within 3s"):
         await sweep(slow)
     await sweep(slow)
     await sweep(slow)
     await sweep(text("SELECT 1"))
-    with pytest.raises(TimeoutError, match=r"did not answer within 1s"):
+    with pytest.raises(TimeoutError, match=r"did not answer within 3s"):
         await sweep(slow)
 
 
