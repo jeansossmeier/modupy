@@ -2569,7 +2569,7 @@ def test_an_unknown_broker_stops_the_process_topology_before_a_worker_starts(
 
     assert result.exit_code == 1, result.output
     (error,) = [line for line in result.stderr.splitlines() if line.startswith("error:")]
-    assert "no broker adapter is registered for broker='redis'" in error
+    assert "no broker adapter is registered for broker = 'redis'" in error
     assert "Did you mean 'redis-streams'?" in error
 
 
@@ -2839,14 +2839,14 @@ def test_outbox_retry_of_a_row_a_peer_holds_exits_1_and_says_it_was_left_to_its_
 
     assert (retry_all.exit_code, retry_all.stdout) == (
         0,
-        "outbox database: behind StubStore\n"
+        "outbox database: behind PeerHoldsEveryClaimStore\n"
         f"  {pub.id}  fakeapp.orders.Ping  listener=handler  "
         "not attempted: another process holds it and delivers it\n"
         "resubmitted 1 dead-lettered publication(s)\n",
     )
     assert "left to its holder" in result.stderr
     assert str(pub.id) in result.stderr
-    assert result.stdout == "outbox database: behind StubStore\n"
+    assert result.stdout == "outbox database: behind PeerHoldsEveryClaimStore\n"
     assert store.pubs[pub.id].completed_at is None
 
 
@@ -3207,7 +3207,7 @@ def test_a_redis_url_redis_py_would_misread_is_a_one_line_error_without_the_pass
         ("redis://127.0.0.1:1/0?socket_timeout=abc", "redis://127.0.0.1:1/0?***"),
         ("redis://[::1/0", "<redacted broker URL>"),
         ("redis://:SECa[SECb@127.0.0.1:1/0", "<redacted broker URL>"),
-        ("redis://127.0.0.1:99999/0", "redis://127.0.0.1:99999/0"),
+        ("redis://127.0.0.1:99999/0", "<redacted broker URL>"),
         # urllib quotes the whole netloc when NFKC normalization turns a
         # character into "/", "?", "#", "@" or ":" (here "℀" into "a/c").
         ("redis://:SECa℀SECb@127.0.0.1:1/0", "<redacted broker URL>"),
@@ -6192,7 +6192,7 @@ def test_broker_commands_report_an_unreachable_database_in_one_line(
     assert result.exit_code == 1, result.output
     [error] = result.stderr.splitlines()
     assert error.startswith(
-        f"error: cannot use the database broker at postgresql+asyncpg://app:***@{where}: "
+        f"error: cannot use the database broker at postgresql+asyncpg://***@{where}: "
         "ConnectionRefusedError: "
     )
 
@@ -6364,9 +6364,10 @@ def test_broker_dead_letter_retry_all_reports_a_redis_timeout_in_one_line(
         client.close()
 
     assert result.exit_code == 1, result.output
-    assert result.stderr.startswith("error: the broker did not answer in time (")
+    assert result.stderr.startswith("error: cannot use the redis-streams broker at redis://")
+    assert "TimeoutError: " in result.stderr
     assert result.stderr.count("\n") == 1
-    assert "Some may have been resubmitted: list them to see what is left." in result.stderr
+    assert "Some may have been resubmitted: list them to see what is left" in result.stderr
 
 
 @pytest.mark.integration
@@ -6417,7 +6418,9 @@ def test_a_store_whose_tables_the_user_may_not_read_is_a_one_line_error(
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
-    assert result.stderr.startswith("error: the database refused access: "), result.stderr
+    assert result.stderr.startswith("error: cannot use the "), result.stderr
+    assert " denied " in result.stderr
+    assert "Grant the configured user access to the tables" in result.stderr
     assert len(result.stderr.splitlines()) == 1, result.stderr
     assert "SECro" not in result.output
 
@@ -6770,7 +6773,7 @@ def test_migrate_names_the_revision_reached_by_a_partial_id_or_a_step(
     ("url", "says"),
     [
         ("not-a-url", "is not a valid database URL"),
-        ("postgresql+asyncpg://app:s3cret@db.example:port/app", "is not a valid database URL"),
+        ("postgresql+asyncpg://app:s3cret@db.example:port/app", "its port is not a number"),
         ("nosuchdb://app:s3cret@db.example/app", "nosuchdb://"),
     ],
 )
@@ -6788,7 +6791,8 @@ def test_migrate_names_the_setting_that_holds_an_unusable_url(
     result = runner.invoke(app, ["migrate", *(["--url", url] if given_as == "--url" else [])])
 
     assert result.exit_code == 1, result.output
-    assert result.output.startswith(f"error: {given_as} ")
+    setting = "outbox_url (env MODULITH_OUTBOX_URL)" if "port" in says else given_as
+    assert result.output.startswith(f"error: {'--url' if given_as == '--url' else setting} ")
     assert says in result.output
     assert result.output.count("\n") == 1
     assert "s3cret" not in result.output
@@ -6930,10 +6934,16 @@ def test_migrate_s_success_line_names_the_host_and_database_it_migrated(
     url: str, shown: str, monkeypatch
 ) -> None:
     """Every URL the --url refusal lets through keeps its host and database."""
+    from alembic.script import ScriptDirectory
+
     upgraded: list[str] = []
-    monkeypatch.setattr(
-        "alembic.command.upgrade", lambda config, revision: upgraded.append(revision)
-    )
+
+    def upgrade(config, revision: str) -> None:
+        upgraded.append(revision)
+        # What migrations/env.py leaves there: the revision the database reached.
+        config.attributes["revision"] = ScriptDirectory.from_config(config).get_current_head()
+
+    monkeypatch.setattr("alembic.command.upgrade", upgrade)
 
     result = runner.invoke(app, ["migrate", "--url", url])
 
@@ -6983,25 +6993,26 @@ def test_migrate_reports_a_missing_driver_in_one_line(
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
-    assert result.output.startswith("error: migration failed")
+    assert result.output.startswith("error: --url uses postgresql+pg8000://, whose driver ")
     assert named in result.output
+    assert result.output.count("\n") == 1
     assert "s3cret" not in result.output
 
 
 @pytest.mark.parametrize(
     ("url", "module", "remedy"),
     [
-        ("postgresql+asyncpg://u@127.0.0.1:1/db", "psycopg", "Install 'modupy[postgres]'."),
+        ("postgresql+asyncpg://u@127.0.0.1:1/db", "psycopg", "Run: pip install 'modupy[postgres]'"),
         (
             "postgresql+psycopg2://u@127.0.0.1:1/db",
             "psycopg2",
-            "Write the URL as postgresql+psycopg:// and install 'modupy[postgres]'.",
+            "Use postgresql+asyncpg:// (pip install 'modupy[postgres]')",
         ),
-        ("mysql+aiomysql://u@127.0.0.1:1/db", "pymysql", "Install 'modupy[database]'."),
+        ("mysql+aiomysql://u@127.0.0.1:1/db", "pymysql", "Run: pip install 'modupy[database]'"),
         (
             "mysql://u@127.0.0.1:1/db",
             "MySQLdb",
-            "Write the URL as mysql+pymysql:// and install 'modupy[database]'.",
+            "Use mysql+aiomysql:// (pip install 'modupy[database]')",
         ),
     ],
 )
