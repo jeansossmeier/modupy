@@ -31,13 +31,7 @@ There are two test suites. Both require the dev setup above.
 pytest -m "not integration" -v --tb=short
 ```
 
-<<<<<<< HEAD
-This runs the full default suite against in-memory SQLite,
-||||||| 26ac8f8
-This runs the full default suite (~2,380 tests) against in-memory SQLite,
-=======
 This runs the full default suite (thousands of tests) against in-memory SQLite,
->>>>>>> 081e4a9
 temporary files, and real in-process brokers.
 
 **Integration suite** (requires Docker):
