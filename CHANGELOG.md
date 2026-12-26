@@ -57,7 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `# modulith: ignore[<rule>]` at the end of a line accepts one violation of that rule on that line, in `verify` and in the strict start. One that silences nothing is a warning (`unused-ignore`)
 - `modulith verify` fails on a file with listeners that nothing imports (`listener-not-imported`), whose events were dropped while every check passed, and names the import to add. It warns about a directory with Python files and no `__init__.py` (`missing-init`), which is no module, so its imports passed unseen
 - `--json` on `verify`, `doctor`, `info`, `events`, `broker dead-letter` and `outbox status`, `log`, `failing` and `dead-letter` prints one JSON document on stdout, with the same exit code
-- `modulith doctor` connects to the configured broker and outbox database, for at most five seconds each, and checks that the workers can start. It used to say `overall: ok` for a server that does not answer or a missing driver
+- `modulith doctor` also connects to the configured broker, and exits 1 when it does not answer within five seconds or when a worker could not start. It exited 0 with a broker that was down
 - A misspelled `broker_options` key, an option of another broker, an unknown `[tool.modulith.verify]` key, a near miss of a `MODULITH_*` variable and a `[tool.modulith.subscriptions]` key that names no module are logged as a WARNING that says which one you meant. They were ignored without a word
 - `modulith run`, `dev`, `k8s-manifest` and `extract` warn about what one process per module changes: a login check, middleware or exception handler in `main.py` that no worker runs, routes that become public, URLs that answer 404 there, and WebSocket routes, which the proxy does not forward
 - `modulith openapi --output -` and `modulith audit --output -` write to stdout, and `modulith docs` takes `--output`
@@ -166,7 +166,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `modulith` commands no longer end in a `UnicodeEncodeError` on a Windows code page or with `LC_ALL=C`, and `run` and `dev` work from any directory inside the project
 - `modulith extract`: the generated Dockerfile and `pyproject.toml` follow your `requires-python`, and the README creates the tables where the service reads them
 - `owns_tables` tells tables of the same name in two schemas apart (write `orders.items` when the schema is set on the `MetaData`), and `declared_dependencies` warns about a name that is no module
-- `declare_module(owns_tables=("orders"))`, with the comma missing, was read letter by letter, so the ownership check found nothing to check
+- `declare_module(owns_tables=("orders"))`, with the comma missing, now names the table `orders`, with a WARNING. It was read letter by letter, so the ownership check found nothing to check
 
 #### Tests
 
@@ -257,7 +257,7 @@ When you upgrade again, `modulith migrate` is all it takes.
 
 Scripts and pipelines
 
-- These exit 1 where they exited 0: `modulith doctor` when the app would not start or cannot reach its database or broker, `modulith outbox retry` and `dead-letter --retry-all` when a listener failed again, `modulith migrate <revision>` on a database already past it, and `modulith verify` for a package without modules. `modulith broker` commands that cannot reach the broker exit 1 instead of 2
+- These exit 1 where they exited 0: `modulith doctor` when the app would not start or its broker does not answer, `modulith outbox retry` and `dead-letter --retry-all` when a listener failed again, `modulith migrate <revision>` on a database already past it, and `modulith verify` for a package without modules. `modulith broker` commands that cannot reach the broker exit 1 instead of 2
 - Add `--force` to scripts that write `modulith k8s-manifest --output` over a file
 - `outbox.force_retry()` returns `"failed"` instead of `"retried"` for a listener that failed again
 
@@ -287,7 +287,7 @@ Processes and brokers
 
 Tests
 
-- A `scenario` that never calls `.within()` fails instead of passing unseen, `modulith_module(mock_modules=[...])` refuses a name no module has, and `@pytest.mark.modulith_isolated` tests get the options in `addopts`, such as `-W error`
+- A `scenario` that never calls `.within()` fails instead of passing unseen, `modulith_module(mock_modules=[...])` refuses a name like `inventory` or `myapp.inventry` when the module is `myapp.inventory`, and `@pytest.mark.modulith_isolated` tests get the options in `addopts`, such as `-W error`
 - A test that lists every published event can see more of them, because listeners of modules imported before the fixture are no longer dropped
 - If the top of `conftest.py` changes the FastAPI app itself, as with `app.dependency_overrides[...] = ...`, move that into a fixture: a `modulith_app` test that imports the application gets a new `app`
 
