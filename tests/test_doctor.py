@@ -1199,6 +1199,7 @@ def test_outbox_health_says_to_run_migrate_for_a_never_migrated_outbox(
     more lines, and no word of what to do."""
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     monkeypatch.setenv("MODULITH_OUTBOX", "postgres")
+    (tmp_path / "empty.db").touch()  # a missing file has its own answer
     monkeypatch.setenv("MODULITH_OUTBOX_URL", f"sqlite+aiosqlite:///{tmp_path / 'empty.db'}")
     make_fake_app({"orders": ""})
 

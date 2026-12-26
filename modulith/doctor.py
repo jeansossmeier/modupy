@@ -513,6 +513,7 @@ def _check_broker_connection(rt: Runtime) -> HealthCheck:
         failure = store_failure(cfg.broker, broker, exc)
         if failure is None:
             raise
+        logger.debug("doctor check %r failed", name, exc_info=True)
         return HealthCheck(name, failed, f"{failure}{unused}", fix=fix)
     verb = "keeps its events in" if cfg.broker == "shm" else "answers at"
     return HealthCheck(name, "ok", f"{cfg.broker} {verb} {where}{unused}")
@@ -856,6 +857,7 @@ def _outbox_backlog(rt: Runtime) -> HealthCheck:
             return HealthCheck("outbox health", "error", advice)
         if not is_store_error(exc):
             raise
+        logger.debug("doctor check %r failed", "outbox health", exc_info=True)
         reason = error_text(exc).splitlines()[0]
         return HealthCheck("outbox health", "error", f"cannot use {where}: {reason}", fix=fix)
     if cfg.topology != "processes" and _merge_sources({})[0].get("auto_discover") is False:
