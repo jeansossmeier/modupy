@@ -1041,8 +1041,8 @@ class _Reader:
     """One event being read.
 
     ``trail`` is as a writer's, each step with the shape there, and ``culprit`` the
-    shape and the JSON value an error comes from. ``kept`` holds the JSON that does not fit its annotation
-    and is delivered as it is, by ``id``.
+    shape and the JSON value an error comes from. ``kept`` holds, by ``id``, the JSON
+    that does not fit its annotation and is delivered as it is.
 
     To tell which member of a union took a value that has no tag, a reader is
     ``strict``, when a string is no number or ``bool``, and ``dry``, when it builds
@@ -1129,7 +1129,7 @@ class _Reader:
 
     def where(self, inner: int = 0) -> str:
         """The path to the error, without its ``inner`` last steps."""
-        return _path(step for step, _ in reversed(self.trail[inner:]))
+        return _path([step for step, _ in reversed(self.trail[inner:])])
 
     def forget(self) -> tuple[list[Any], Any]:
         """Take where a caught error comes from, for the next one."""
