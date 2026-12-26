@@ -801,15 +801,17 @@ It records nothing, so it runs in a read-only directory and reports the same thi
 
 ### 8.6 Event Schemas
 
-An event outlives the code that published it: rows wait in the outbox, messages wait in a broker, and during a rolling deploy two versions of the application read each other's events. `modulith events --update-schemas` records the fields of every event class the application defines in `.modulith-schemas.json`, in the working directory or beside `pyproject.toml`. Commit the file. From then on `verify` and `doctor` compare the event classes with it, nested dataclasses, lists, unions, enums and typed dicts included:
+An event outlives the code that published it: rows wait in the outbox, messages wait in a broker, and during a rolling deploy two versions of the application read each other's events. `modulith events --update-schemas` records the fields of every event class the application defines in `.modulith-event-schemas.json`, in the working directory or beside `pyproject.toml`. Commit the file. From then on `verify` and `doctor` compare the event classes with it, nested dataclasses and their subclasses, lists, unions, enums and typed dicts included:
 
 | Change | Result |
 |---|---|
 | a field removed or renamed; a new field without a default; a default removed; a changed type; `None`, an enum value or a union member no longer accepted; an event class removed or moved | error, with the field and the safe way to do it |
-| a new field with a default; `None`, an enum value or a union member newly accepted; a new event | warning until it is recorded. It adds which new forms a process still running the old version cannot read: a new enum value or union member, or a new field of a nested value |
+| a new field with a default; `None`, an enum value or a union member newly accepted; a new event | warning until it is recorded. It adds which new forms a process still running the old version cannot read: a new enum value, union member or subclass, or a new field of a nested value |
 | field order, another default, a method, another name for the same type | nothing |
 
-Running `modulith events --update-schemas` again accepts the change, and prints each breaking one it accepts. The rule has the usual ways out: an ignore comment on the `class` line, the baseline and `disabled_rules`. The record is the opt-in: without the file nothing is compared, and the hashes that `doctor` kept in a file of this name up to 0.13 count as no record. An event class that another distribution defines is not recorded; that project keeps its own.
+Running `modulith events --update-schemas` again accepts the change, and prints each breaking one it accepts. The rule has the usual ways out: an ignore comment on the `class` line, the baseline and `disabled_rules`. The record is the opt-in: without the file nothing is compared. An event class that another distribution defines is not recorded; that project keeps its own.
+
+An event may be defined in a file that startup does not import, such as one only `main.py` loads. Once there is a record, `verify` and `doctor` import such a file to compare its events, as `modulith events --update-schemas` does to record them, and leave out any listener it registers. When that import fails, `verify` warns with the file and the reason, and the events keep their recorded fields. A starting application imports nothing for this check.
 
 ---
 

@@ -1095,6 +1095,11 @@ class SourceReader:
         self._module_dir = find_dir or _package_dir
         self._skip_dirs = skip_dirs
         self.reported: set[str] = set()  # misspelled rule names already logged
+
+        # Why the import of a file with event classes failed, or None, by module.
+        # None where a check may only read files, as while the application starts.
+        self.import_errors: dict[str, str | None] | None = None
+
         self._directories: dict[str, Path | None] = {}
         self._modules: dict[str, ModuleScan] = {}
         self._files: dict[Path, SourceFile] = {}

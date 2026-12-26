@@ -415,7 +415,7 @@ worker with a durable `outbox` and no store refuses to start.
 
 From now on events wait in the database across deploys, so record their fields
 once with `modulith events --update-schemas` and commit
-`.modulith-schemas.json`: `modulith verify` then fails on a change to an event
+`.modulith-event-schemas.json`: `modulith verify` then fails on a change to an event
 that a saved one could not survive. `modulith outbox log <order id>` shows what
 happened to one order, and `modulith doctor` says before a deploy whether the
 outbox can work.

@@ -239,7 +239,7 @@ Shows, for every event, each place that builds it (`from`) and each listener tha
 |---|---|---|
 | `NAME` | all events | only this event, or only the events this module publishes or receives |
 | `--json` | off | one JSON object on stdout: `events` (each with `name`, `type`, `location`, `externalized`, `publishers`, `listeners`) and `not_connected` (each with `problem`, `event`, `message`, `location`, `fix`) |
-| `--update-schemas` | off | records every event's fields in `.modulith-schemas.json`, here or beside `pyproject.toml`; commit it. Not with `NAME` or `--json` |
+| `--update-schemas` | off | records every event's fields in `.modulith-event-schemas.json`, here or beside `pyproject.toml`; commit it. Not with `NAME` or `--json` |
 
 ```text
 $ modulith events
@@ -260,10 +260,10 @@ PaymentReceived  myapp/contracts/events.py:14
 
 - Exit 0 also when something is not connected: `modulith verify` is the check for CI, and it fails for a listener that never runs. Exit 1: `NAME` is no event and no module, no module was found, or the record of `--update-schemas` cannot be read or written.
 - `Not connected` also lists an event that is published but nobody listens to, one that has a listener but no publisher, and one that is neither. Nothing fails for these: an event may be there for later. An `@externalized` event is never listed, since its other end can be another application.
-- A listener that runs only once something imports its file, such as a worker script, shows `runs once scripts/worker.py:3 imports it`.
+- A listener that runs only once something imports its file, such as a worker script, shows `runs once scripts/worker.py:3 imports it`, or `runs only if the computed import at scripts/worker.py:3 loads it` when only a run can tell.
 - A publisher is a place that builds the event, `OrderCreated(...)`, also when another function publishes it. One built through a variable that holds the class, or with `dataclasses.replace`, can be missed.
 - Test suites inside modules neither publish nor listen here.
-- With a `.modulith-schemas.json`, `verify` and `doctor` report changes to event classes as `event-schema` ([modules-and-contracts.md](modules-and-contracts.md)). Running `--update-schemas` again accepts what changed and prints `accepted: ...` for each breaking change.
+- With a `.modulith-event-schemas.json`, `verify` and `doctor` report changes to event classes as `event-schema` ([modules-and-contracts.md](modules-and-contracts.md)). Running `--update-schemas` again accepts what changed and prints `accepted: ...` for each breaking change. All three import the files that define an event and that startup does not; `... cannot be imported (<reason>), so OrderCreated ...` names one that fails, whose events keep their recorded fields.
 
 ### `modulith doctor`
 

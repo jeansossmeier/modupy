@@ -187,7 +187,7 @@ contracts module name is `contracts`; override it with
 
 Events outlive a release: a row in the outbox or a message in a broker is read
 by the next version. Once you use either, run `modulith events --update-schemas`
-and commit `.modulith-schemas.json`; `modulith verify` then fails when a change
+and commit `.modulith-event-schemas.json`; `modulith verify` then fails when a change
 to an event class would make stored events unreadable
 ([Changing an event](DEPLOYMENT.md#changing-an-event)).
 

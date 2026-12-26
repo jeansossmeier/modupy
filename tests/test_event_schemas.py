@@ -12,19 +12,22 @@ import json
 import os
 import shutil
 import sys
+from dataclasses import fields, is_dataclass
+from enum import Enum
 from pathlib import Path
 from textwrap import dedent, indent
-from types import SimpleNamespace
-from typing import Any
+from types import ModuleType, SimpleNamespace
+from typing import Any, NamedTuple
 
 import pytest
 from typer.testing import CliRunner
 
+from modulith._schemas import EventClass, EventClasses, compare, event_fields
 from modulith.cli import app
 from modulith.runtime import _runtime
 from modulith.serializers import JsonEventSerializer
 
-RECORD = Path(".modulith-schemas.json")
+RECORD = Path(".modulith-event-schemas.json")
 PLACED = "fakeapp.contracts.Placed"
 
 HEAD = """\
@@ -82,7 +85,7 @@ def shop(make_fake_app, monkeypatch, tmp_path: Path):
         result = run("events", "--update-schemas")
         assert result.exit_code == 0, result.output
 
-    return SimpleNamespace(release=release, run=run, record=record)
+    return SimpleNamespace(release=release, run=run, record=record, new_process=new_process)
 
 
 def _serializer() -> JsonEventSerializer:
@@ -114,6 +117,8 @@ def _reads(row: bytes) -> bool:
 STATUS = "class Status(Enum):\n    NEW = 'new'\n"
 LINES = "order_id: str\nlines: list[Line]\n"
 STORED_LINE = "'o-1', [Line('s')]"
+CARD_OR_CASH = _dataclass("Card", "no: str\n") + _dataclass("Cash", "amount: int\n")
+ITEM_AND_BOOK = _dataclass("Item", "sku: str\n") + "@dataclass(frozen=True)\nclass Book(Item):\n"
 
 # name: (before, after, a stored event, what the message says)
 UNREADABLE = {
@@ -187,6 +192,37 @@ UNREADABLE = {
         "2.5",
         "`total` no longer accepts float, which stored events can hold. Keep it until",
     ),
+    "renamed member of a union": (
+        _placed("paid: Card | Cash\n", CARD_OR_CASH),
+        _placed("paid: CreditCard | Cash\n", CARD_OR_CASH.replace("Card", "CreditCard")),
+        "Card('4111')",
+        "Placed: `paid` no longer accepts fakeapp.contracts.Card, which stored events can hold. "
+        "Keep it until",
+    ),
+    "removed field of a subclass": (
+        _placed("item: Item\n", ITEM_AND_BOOK + "    pages: int = 0\n"),
+        _placed("item: Item\n", ITEM_AND_BOOK + "    pass\n"),
+        "Book('s', 3)",
+        "Placed no longer has `item<fakeapp.contracts.Book>.pages`: its stored values are lost or "
+        "cannot be read. Keep",
+    ),
+    "renamed subclass": (
+        _placed("item: Item\n", ITEM_AND_BOOK + "    pages: int = 0\n"),
+        _placed(
+            "item: Item\n", ITEM_AND_BOOK.replace("Book", "PrintedBook") + "    pages: int = 0\n"
+        ),
+        "Book('s', 3)",
+        "Placed: `item` no longer accepts fakeapp.contracts.Book, which stored events can hold.",
+    ),
+    "new required field of a class with a subclass, named once": (
+        _placed("item: Item\n", ITEM_AND_BOOK + "    pages: int = 0\n"),
+        _placed(
+            "item: Item\n",
+            ITEM_AND_BOOK.replace("sku: str", "sku: str\n    ean: str") + "    pages: int = 0\n",
+        ),
+        "Item('s')",
+        "Placed gained `item.ean` without a default",
+    ),
     "required field of a value that holds itself": (
         _placed("root: Node\n", _dataclass("Node", "children: list[Node]\n")),
         _placed("root: Node\n", _dataclass("Node", "children: list[Node]\nname: str\n")),
@@ -247,7 +283,7 @@ OTHER_BREAKING = {
 def _breaking(result: Any) -> str:
     """The output of a ``verify`` that failed for the event's schema alone."""
     assert result.exit_code == 1, result.output
-    assert result.stdout.count("[ERROR]") == result.stdout.count("event-schema") == 1
+    assert result.stdout.count("[ERROR]") == result.stdout.count("event-schema:") == 1
     return " ".join(result.stdout.split())
 
 
@@ -277,6 +313,17 @@ def test_a_change_that_breaks_a_listener_or_an_older_process_fails_verify(shop, 
     shop.release(after)
 
     assert message in _breaking(shop.run("verify"))
+
+
+def test_every_way_one_field_breaks_is_named(shop) -> None:
+    shop.record(_placed("size: Literal['s', 'm'] | None = None\n"))
+    shop.release(_placed("size: Literal['s']\n"))
+
+    output = " ".join(shop.run("verify").stdout.split())
+
+    assert "`size` no longer accepts 'm'" in output
+    assert "`size` no longer accepts None" in output
+    assert "`size` lost its default" in output
 
 
 def test_the_message_points_at_the_event_class(shop) -> None:
@@ -312,12 +359,228 @@ def test_a_removed_event_fails_verify(shop) -> None:
 
 def test_a_moved_event_is_named_as_moved(shop) -> None:
     shop.record(_placed("order_id: str\n"))
+    row = _stored("'o-1'")
 
     shop.release("", orders=_placed("order_id: str\n"))
 
     output = _breaking(shop.run("verify"))
     assert "Placed moved from fakeapp.contracts.Placed to fakeapp.orders.Placed" in output
-    assert "Keep the class where it was until" in output
+    assert (
+        "stored events and other processes know it by the old path, under which no listener "
+        "receives it any more. Keep the class where it was until"
+    ) in output
+    # What an outbox or a consumer whose listeners name the class at its new path does.
+    with pytest.raises(ValueError, match="not in the allowed event types"):
+        JsonEventSerializer(allowed_event_types=["fakeapp.orders.Placed"]).deserialize(row, PLACED)
+
+
+REEXPORT = "from fakeapp.contracts.events import Placed as Placed\n"
+
+
+def test_a_moved_event_is_named_as_moved_where_the_old_import_still_works(
+    shop, tmp_path: Path
+) -> None:
+    shop.record(_placed("order_id: str\n"))
+
+    (tmp_path / "fakeapp" / "contracts" / "events.py").write_text(
+        _placed("order_id: str\n"), encoding="utf-8"
+    )
+    shop.release(REEXPORT)
+
+    output = _breaking(shop.run("verify"))
+    assert "Placed moved from fakeapp.contracts.Placed to fakeapp.contracts.events.Placed" in output
+    assert (
+        "under which no listener receives it any more, although it can still be imported. Keep "
+        "the class where it was until"
+    ) in output
+
+
+def test_an_event_renamed_behind_an_alias_is_named_as_renamed(shop) -> None:
+    shop.record(_placed("order_id: str\n"))
+
+    shop.release(
+        HEAD + _dataclass("OrderPlaced", "order_id: str\n", "@event\n") + "Placed = OrderPlaced\n"
+    )
+
+    assert (
+        "Placed was renamed from fakeapp.contracts.Placed to fakeapp.contracts.OrderPlaced: "
+        "stored events and other processes know it by the old name, under which no listener "
+        "receives it any more, although it can still be imported. Keep the class under its old "
+        "name until nothing stored or in flight has the old form."
+    ) in _breaking(shop.run("verify"))
+
+
+def test_a_moved_event_that_keeps_its_name_on_the_wire_is_no_change(shop, tmp_path: Path) -> None:
+    shop.record(_placed("order_id: str\n"))
+
+    (tmp_path / "fakeapp" / "contracts" / "events.py").write_text(
+        _placed("order_id: str\n") + "Placed.__module__ = 'fakeapp.contracts'\n",
+        encoding="utf-8",
+    )
+    shop.release(REEXPORT)
+
+    result = shop.run("verify")
+    assert result.exit_code == 0, result.output
+    assert "event-schema" not in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# Events in files that startup does not import
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def with_jobs(shop, tmp_path: Path):
+    """Writes ``fakeapp/orders/jobs.py``, which only a worker's own entry point imports."""
+
+    def write(source: str) -> None:
+        (tmp_path / "fakeapp" / "orders" / "jobs.py").write_text(source, encoding="utf-8")
+        shop.new_process()
+
+    return write
+
+
+def _refunded(fields: str, decorator: str = "@event\n") -> str:
+    return HEAD + _dataclass("Refunded", fields, decorator)
+
+
+REFUNDED = "fakeapp.orders.jobs.Refunded"
+
+
+def _recorded() -> dict[str, Any]:
+    events: dict[str, Any] = json.loads(RECORD.read_text(encoding="utf-8"))["events"]
+    return events
+
+
+def test_an_event_in_a_file_startup_does_not_import_is_recorded_and_compared(
+    shop, with_jobs
+) -> None:
+    with_jobs(_refunded("order_id: str\namount: int\n") + "print('loading')\n")
+    result = shop.run("events", "--update-schemas")
+    assert result.stdout == (
+        "recorded 2 event schema(s) in .modulith-event-schemas.json. Commit it.\n"
+    )
+    assert sorted(_recorded()) == [PLACED, REFUNDED]
+    assert shop.run("verify").exit_code == 0
+
+    with_jobs(_refunded("order_id: str\n") + "print('loading')\n")
+
+    assert "Refunded no longer has `amount`" in _breaking(shop.run("verify"))
+    assert "Refunded no longer has `amount`" in shop.run("doctor").stdout
+    assert json.loads(shop.run("verify", "--json").stdout)["errors"] == 1
+
+
+def test_an_event_whose_file_startup_no_longer_imports_is_not_gone(
+    shop, with_jobs, tmp_path: Path
+) -> None:
+    with_jobs(_refunded("order_id: str\n"))
+    orders = tmp_path / "fakeapp" / "orders" / "__init__.py"
+    orders.write_text("from fakeapp.orders import jobs as jobs\n", encoding="utf-8")
+    assert shop.run("events", "--update-schemas").exit_code == 0
+
+    orders.write_text("", encoding="utf-8")
+
+    result = shop.run("verify")
+    assert result.exit_code == 0, result.output
+    assert "event-schema" not in result.stdout
+
+
+def test_a_class_that_lost_its_event_mark_is_compared_and_not_gone(shop) -> None:
+    shop.record(_placed("order_id: str\n"))
+    unmarked = HEAD + _dataclass("Placed", "order_id: str\n")
+    shop.release(unmarked)
+    assert shop.run("verify").exit_code == 0
+
+    shop.release(unmarked.replace("order_id: str", "order_id: UUID"))
+
+    assert "`order_id` changed from str to UUID" in _breaking(shop.run("verify"))
+
+
+def test_an_event_file_that_cannot_be_imported_is_named_once_and_keeps_its_record(
+    shop, with_jobs
+) -> None:
+    with_jobs(_refunded("order_id: str\n"))
+    assert shop.run("events", "--update-schemas").exit_code == 0
+    recorded = RECORD.read_text(encoding="utf-8")
+    with_jobs(_refunded("order_id: str\n") + "raise SystemExit('needs JOBS_URL')\n")
+
+    verified, checked = shop.run("verify"), shop.run("doctor")
+    updated = shop.run("events", "--update-schemas")
+
+    assert verified.exit_code == 0, verified.output
+    assert " ".join(verified.stdout.split()).count(
+        "[WARNING] event-schema: fakeapp/orders/jobs.py cannot be imported (SystemExit: needs "
+        "JOBS_URL), so Refunded cannot be compared with .modulith-event-schemas.json. Make the "
+        "file importable, or move its events to one that is. (fakeapp/orders/jobs.py:12)"
+    ) == verified.stdout.count("event-schema:")
+    assert checked.stdout.count("jobs.py cannot be imported") == 1
+    assert "gone" not in verified.stdout + checked.stdout
+    assert updated.exit_code == 0
+    assert updated.stderr == (
+        "warning: fakeapp/orders/jobs.py cannot be imported (SystemExit: needs JOBS_URL), so "
+        "Refunded cannot be recorded. The old entry of Refunded stays.\n"
+    )
+    assert "recorded 2 event schema(s)" in updated.stdout
+    assert RECORD.read_text(encoding="utf-8") == recorded
+
+
+def test_an_event_file_that_cannot_be_parsed_keeps_its_record(shop, with_jobs) -> None:
+    with_jobs(_refunded("order_id: str\n"))
+    assert shop.run("events", "--update-schemas").exit_code == 0
+
+    with_jobs("def broken(:\n")
+
+    result = shop.run("verify")
+    assert "parse-error" in result.stdout
+    assert "event-schema" not in result.stdout
+
+
+def test_the_file_of_a_program_is_not_run_to_read_its_events(shop, tmp_path: Path) -> None:
+    program = tmp_path / "fakeapp" / "__main__.py"
+    program.write_text(_refunded("id: str\n") + "raise SystemExit('ran')\n", encoding="utf-8")
+
+    result = shop.run("events", "--update-schemas")
+
+    assert result.output == (
+        "recorded 1 event schema(s) in .modulith-event-schemas.json. Commit it.\n"
+    )
+
+
+def test_reading_an_event_does_not_make_its_files_listeners_run(shop, with_jobs) -> None:
+    listener = (
+        "from modulith import listener\n\n\n@listener\nasync def refund(event: Refunded) -> None:\n"
+        "    pass\n"
+    )
+    with_jobs(_refunded("order_id: str\n") + listener)
+    assert shop.run("events", "--update-schemas").exit_code == 0
+
+    checked = shop.run("doctor").stdout
+
+    assert "✓ schema drift — 2 event schema(s) as recorded" in checked
+    assert "nothing imports fakeapp/orders/jobs.py, so its listener never runs" in checked
+
+
+def test_a_starting_application_imports_no_file_to_read_its_events(shop, with_jobs, caplog) -> None:
+    with_jobs(_refunded("order_id: str\n"))
+    assert shop.run("events", "--update-schemas").exit_code == 0
+    with_jobs(_refunded("order_id: UUID\n"))
+
+    _runtime.configure(package="fakeapp", strict_boundaries=True)
+    _runtime.ensure_bootstrapped()
+
+    assert "fakeapp.orders.jobs" not in sys.modules
+    assert "Refunded" not in caplog.text
+
+
+def test_disabling_the_rule_imports_no_file(shop, with_jobs, tmp_path: Path) -> None:
+    with_jobs(_refunded("order_id: str\n"))
+    assert shop.run("events", "--update-schemas").exit_code == 0
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith.verify]\ndisabled_rules = ["event-schema"]\n', encoding="utf-8"
+    )
+
+    assert shop.run("verify").exit_code == 0
+    assert "fakeapp.orders.jobs" not in sys.modules
 
 
 # ---------------------------------------------------------------------------
@@ -381,7 +644,9 @@ def test_a_change_that_stored_events_survive_only_asks_to_be_recorded(shop, name
     assert result.exit_code == 0, output
     assert "[WARNING] event-schema: Placed changed in a way stored events survive" in output
     assert message in output
-    assert "Run `modulith events --update-schemas` and commit .modulith-schemas.json." in output
+    assert (
+        "Run `modulith events --update-schemas` and commit .modulith-event-schemas.json." in output
+    )
 
 
 def test_only_a_new_top_level_field_is_harmless_to_older_processes(shop) -> None:
@@ -389,6 +654,85 @@ def test_only_a_new_top_level_field_is_harmless_to_older_processes(shop) -> None
     shop.release(_placed("order_id: str\ngift: bool = False\n"))
 
     assert "still running" not in shop.run("verify").stdout
+
+
+def test_what_a_new_top_level_field_holds_is_harmless_to_older_processes_too(shop) -> None:
+    shop.record(_placed("order_id: str\n"))
+    fields = "status: Status = Status.NEW\ntags: list[str] = ()\nline: Line | None = None\n"
+    shop.release(_placed("order_id: str\n" + fields, STATUS + "\n\n" + _line("sku: str\n")))
+
+    output = shop.run("verify").stdout
+
+    assert "Placed changed in a way stored events survive (`line`, `status`, `tags`), and" in output
+    assert "still running" not in output
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "message"),
+    [
+        pytest.param(
+            "order_id: int = Field(alias='orderId')",
+            "order_id: UUID = Field(alias='orderId')",
+            "`order_id` changed from int to UUID",
+            id="changed type",
+        ),
+        pytest.param(
+            "order_id: int = Field(alias='orderId')",
+            "number: int = Field(alias='orderId')",
+            "Placed has `number` instead of `order_id`",
+            id="renamed behind its alias",
+        ),
+        pytest.param(
+            "order_id: int", "order_id: int = Field(alias='orderId')", None, id="new alias"
+        ),
+        pytest.param(
+            "order_id: int", "order_id: int = Field(default=1)", "(`order_id`)", id="new default"
+        ),
+    ],
+)
+def test_a_pydantic_event_is_recorded_as_it_is_read(
+    shop, before: str, after: str, message: str | None
+) -> None:
+    model = (
+        "from uuid import UUID\n\nfrom pydantic import BaseModel, ConfigDict, Field\n\n"
+        "from modulith import event\n\n\n@event\nclass Placed(BaseModel):\n"
+        "    model_config = ConfigDict(populate_by_name=True)\n    "
+    )
+    shop.record(f"{model}{before}\n")
+    row = _stored("order_id=5")
+    assert _reads(row)
+
+    shop.release(f"{model}{after}\n")
+
+    result = shop.run("verify")
+    output = " ".join(result.stdout.split())
+    assert _reads(row) is (result.exit_code == 0)
+    assert message in output if message else "event-schema:" not in output
+
+
+def test_a_pydantic_event_read_by_alias_only_is_recorded_under_the_alias(shop) -> None:
+    model = (
+        "from pydantic import BaseModel, Field\n\nfrom modulith import event\n\n\n"
+        "@event\nclass Placed(BaseModel):\n    order_id: int"
+    )
+    shop.record(f"{model}\n")
+    row = _stored("order_id=5")
+
+    shop.release(f"{model} = Field(alias='orderId')\n")
+
+    assert not _reads(row)
+    assert "Placed has `orderId` instead of `order_id`" in _breaking(shop.run("verify"))
+
+
+def test_a_new_member_is_named_when_the_union_itself_changes_too(shop) -> None:
+    shop.record(_placed("paid: Card | Cash\n", CARD_OR_CASH + _line("sku: str\n")))
+    shop.release(_placed("paid: Card | Cash | Line | None\n", CARD_OR_CASH + _line("sku: str\n")))
+
+    result = shop.run("verify")
+
+    assert result.exit_code == 0
+    assert "(`paid`, `paid<fakeapp.contracts.Line>`)" in result.stdout
+    assert OLD_PROCESSES + "`paid<fakeapp.contracts.Line>`" in result.stdout
 
 
 def test_a_new_event_asks_to_be_recorded(shop) -> None:
@@ -423,6 +767,334 @@ def test_a_change_that_does_not_travel_says_nothing(shop, after: str) -> None:
 
     assert result.exit_code == 0
     assert "event-schema" not in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# What a message says is what the serializer does
+# ---------------------------------------------------------------------------
+
+EXTRA_HEAD = """\
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal
+from enum import Enum
+from typing import Literal, NamedTuple, NotRequired, TypedDict
+from uuid import UUID
+
+from modulith import event
+
+
+class Size(Enum):
+    S = "s"
+    M = "m"
+
+
+class Point(NamedTuple):
+    x: int
+
+
+class Extra(TypedDict):
+    a: int
+
+
+@dataclass
+class Address:
+    city: str
+
+
+"""
+
+# A field of every common shape with a default, and a value that is not the default.
+DEFAULTED = {
+    "gift: bool = False": "True",
+    "weight: float = 0.0": "1.5",
+    "note: str | None = None": "'n'",
+    "tags: list[str] = field(default_factory=list)": "['t']",
+    "marks: set[str] = field(default_factory=set)": "{'t'}",
+    "prices: dict[str, int] = field(default_factory=dict)": "{'t': 1}",
+    "anything: dict = field(default_factory=dict)": "{'t': [1]}",
+    "pair: tuple[int, str] = (0, '')": "(1, 'x')",
+    "address: Address | None = None": "Address('Rome')",
+    "main: Address = field(default_factory=lambda: Address(''))": "Address('Rome')",
+    "others: list[Address] = field(default_factory=list)": "[Address('Rome')]",
+    "size: Size = Size.S": "Size.M",
+    "colour: Literal['red', 'blue'] = 'red'": "'blue'",
+    "total: int | str = 0": "'x'",
+    "point: Point = Point(0)": "Point(1)",
+    "extra: Extra | None = None": "{'a': 1}",
+    "user: UUID | None = None": "UUID(int=1)",
+    "price: Decimal = Decimal(0)": "Decimal('1.5')",
+    "at: datetime = datetime(2026, 1, 1)": "datetime(2026, 1, 2)",
+}
+
+
+class Change(NamedTuple):
+    """An event class of an old and a new release, and an event that each publishes."""
+
+    before: str
+    after: str
+    old: str
+    new: str
+
+
+def _event(fields: str, above: str = "") -> str:
+    return _dataclass("Item", "sku: str\n") + dedent(above) + "\n" + _placed(fields)[len(HEAD) :]
+
+
+def _holds(items: str, *classes: tuple[str, str]) -> str:
+    """An event with ``item: <items>`` below the dataclasses of ``classes``."""
+    above = "".join(
+        f"@dataclass\nclass {name}:\n{indent(body, '    ')}\n\n" for name, body in classes
+    )
+    return above + _dataclass("Placed", f"item: {items}\n", "@event\n")
+
+
+BOOK, PRINTED = ("Book(Item)", "pages: int\n"), ("PrintedBook(Item)", "pages: int\n")
+ITEM, CARD, CASH = ("Item", "sku: str\n"), ("Card", "no: str\n"), ("Cash", "amount: int\n")
+
+CHANGES = {
+    **{
+        f"new field, {declared.partition(' =')[0]}": Change(
+            _event("id: str\n"), _event(f"id: str\n{declared}\n"), "'o'", f"'o', {value}"
+        )
+        for declared, value in DEFAULTED.items()
+    },
+    **{
+        f"new field of an item, {declared.partition(' =')[0]}": Change(
+            _holds("list[Line]", ("Line", "sku: str\n")),
+            _holds("list[Line]", ("Line", f"sku: str\n{declared}\n")),
+            "[Line('s')]",
+            f"[Line('s', {value})]",
+        )
+        for declared, value in DEFAULTED.items()
+    },
+    "new required field": Change(
+        _event("id: str\n"), _event("id: str\ncurrency: str\n"), "'o'", "'o', 'EUR'"
+    ),
+    "new required field of an item": Change(
+        _holds("list[Line]", ("Line", "sku: str\n")),
+        _holds("list[Line]", ("Line", "sku: str\nqty: int\n")),
+        "[Line('s')]",
+        "[Line('s', 1)]",
+    ),
+    "removed field": Change(_event("id: str\ntotal: int\n"), _event("id: str\n"), "'o', 5", "'o'"),
+    "removed field with a default": Change(
+        _event("id: str\ntotal: int = 0\n"), _event("id: str\n"), "'o', 5", "'o'"
+    ),
+    "removed field of an item": Change(
+        _holds("list[Line]", ("Line", "sku: str\nqty: int\n")),
+        _holds("list[Line]", ("Line", "sku: str\n")),
+        "[Line('s', 1)]",
+        "[Line('s')]",
+    ),
+    "removed field of an item with a default": Change(
+        _holds("list[Line]", ("Line", "sku: str\nqty: int = 1\n")),
+        _holds("list[Line]", ("Line", "sku: str\n")),
+        "[Line('s', 1)]",
+        "[Line('s')]",
+    ),
+    "renamed field": Change(
+        _event("id: str\ntotal: int\n"), _event("id: str\namount: int\n"), "'o', 5", "'o', 5"
+    ),
+    "renamed field of an item": Change(
+        _holds("list[Line]", ("Line", "sku: str\n")),
+        _holds("list[Line]", ("Line", "code: str\n")),
+        "[Line('s')]",
+        "[Line('s')]",
+    ),
+    "lost default": Change(
+        _event("id: str\ntotal: int = 0\n"), _event("id: str\ntotal: int\n"), "'o', 5", "'o', 5"
+    ),
+    "str to UUID": Change(_event("id: str\n"), _event("id: UUID\n"), "'o'", "UUID(int=1)"),
+    "int to str": Change(_event("id: int\n"), _event("id: str\n"), "1", "'o'"),
+    "int to float": Change(_event("id: int\n"), _event("id: float\n"), "1", "1.5"),
+    "None newly accepted": Change(_event("id: int\n"), _event("id: int | None\n"), "1", "None"),
+    "list to tuple": Change(
+        _event("ids: list[int]\n"), _event("ids: tuple[int, ...]\n"), "[1]", "(1,)"
+    ),
+    "new enum member": Change(
+        _event("size: Size\n"),
+        _event("size: Size\n", "class Size(Enum):\n    S = 's'\n    M = 'm'\n    L = 'l'\n"),
+        "Size.S",
+        "Size.L",
+    ),
+    "new literal": Change(
+        _event("size: Literal['s']\n"), _event("size: Literal['s', 'm']\n"), "'s'", "'m'"
+    ),
+    "new member of a union": Change(
+        _holds("Card | Cash", CARD, CASH),
+        _holds("Card | Cash | Item", CARD, CASH, ITEM),
+        "Card('1')",
+        "Item('s')",
+    ),
+    "removed member of a union": Change(
+        _holds("Card | Cash | Item", CARD, CASH, ITEM),
+        _holds("Card | Cash", CARD, CASH),
+        "Item('s')",
+        "Card('1')",
+    ),
+    "renamed member of a union": Change(
+        _holds("Card | Cash", CARD, CASH),
+        _holds("CreditCard | Cash", ("CreditCard", "no: str\n"), CASH),
+        "Card('1')",
+        "CreditCard('1')",
+    ),
+    "renamed member, the only class of its union": Change(
+        _holds("Card | int", CARD),
+        _holds("CreditCard | int", ("CreditCard", "no: str\n")),
+        "Card('1')",
+        "CreditCard('1')",
+    ),
+    "renamed member with a new field, the only class of its union": Change(
+        _holds("Card | int", CARD),
+        _holds("CreditCard | int", ("CreditCard", "no: str\nmonth: int = 1\n")),
+        "Card('1')",
+        "CreditCard('1', 2)",
+    ),
+    "renamed class of an item": Change(
+        _holds("list[Card]", CARD),
+        _holds("list[CreditCard]", ("CreditCard", "no: str\n")),
+        "[Card('1')]",
+        "[CreditCard('1')]",
+    ),
+    "renamed subclass of an item": Change(
+        _holds("Item", ITEM, BOOK), _holds("Item", ITEM, PRINTED), "Book('s', 3)", "Item('s')"
+    ),
+    "new subclass of an item": Change(
+        _holds("Item", ITEM), _holds("Item", ITEM, BOOK), "Item('s')", "Book('s', 3)"
+    ),
+    "new field of a subclass": Change(
+        _holds("Item", ITEM, BOOK),
+        _holds("Item", ITEM, ("Book(Item)", "pages: int\nisbn: str = ''\n")),
+        "Book('s', 3)",
+        "Book('s', 3, 'i')",
+    ),
+    "removed field of a subclass": Change(
+        _holds("Item", ITEM, BOOK),
+        _holds("Item", ITEM, ("Book(Item)", "pass\n")),
+        "Book('s', 3)",
+        "Book('s')",
+    ),
+    "new key of a typed dict": Change(
+        _event("e: More\n", "class More(TypedDict):\n    a: int\n"),
+        _event("e: More\n", "class More(TypedDict):\n    a: int\n    b: int\n"),
+        "{'a': 1}",
+        "{'a': 1, 'b': 2}",
+    ),
+    "removed key of a typed dict": Change(
+        _event("e: More\n", "class More(TypedDict):\n    a: int\n    b: int\n"),
+        _event("e: More\n", "class More(TypedDict):\n    a: int\n"),
+        "{'a': 1, 'b': 2}",
+        "{'a': 1}",
+    ),
+    "removed optional key of a typed dict": Change(
+        _event("e: More\n", "class More(TypedDict):\n    a: int\n    b: NotRequired[int]\n"),
+        _event("e: More\n", "class More(TypedDict):\n    a: int\n"),
+        "{'a': 1, 'b': 2}",
+        "{'a': 1}",
+    ),
+    "key of a typed dict no longer optional": Change(
+        _event("e: More\n", "class More(TypedDict):\n    a: int\n    b: NotRequired[int]\n"),
+        _event("e: More\n", "class More(TypedDict):\n    a: int\n    b: int\n"),
+        "{'a': 1}",
+        "{'a': 1, 'b': 2}",
+    ),
+}
+
+
+def _plain(value: Any) -> Any:
+    """*value* without its classes, which are never those of another release."""
+    if is_dataclass(value):
+        return {field.name: _plain(getattr(value, field.name)) for field in fields(value)}
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, list | tuple):
+        return [_plain(item) for item in value]
+    return {key: _plain(item) for key, item in value.items()} if isinstance(value, dict) else value
+
+
+def _keeps(published: Any, read: Any) -> bool:
+    """Whether everything that both releases know arrives as it was published."""
+    if isinstance(published, dict) and isinstance(read, dict):
+        return all(_keeps(published[key], read[key]) for key in published.keys() & read.keys())
+    if isinstance(published, list) and isinstance(read, list):
+        return len(published) == len(read) and all(map(_keeps, published, read))
+    return bool(published == read)
+
+
+def _keys(value: Any) -> Any:
+    """The fields of *value* at every depth."""
+    if isinstance(value, dict):
+        return {key: _keys(item) for key, item in value.items()}
+    return [_keys(item) for item in value] if isinstance(value, list) else None
+
+
+class _Release:
+    """One version of the event class, and a process running it."""
+
+    def __init__(self, monkeypatch, source: str) -> None:
+        module = ModuleType("release")
+        self.use = lambda: monkeypatch.setitem(sys.modules, "release", module)
+        self.use()
+        exec(EXTRA_HEAD + source, vars(module))
+        self.names = vars(module)
+
+    def publish(self, value: str) -> tuple[Any, bytes]:
+        self.use()
+        event = eval(f"Placed({value})", self.names)
+        return _plain(event), JsonEventSerializer().serialize(event)
+
+    def read(self, row: bytes) -> Any:
+        """The event in *row*, or None when it cannot be read."""
+        self.use()
+        try:
+            name = "release.Placed"
+            return _plain(JsonEventSerializer(allowed_event_types=[name]).deserialize(row, name))
+        except (TypeError, ValueError):
+            return None
+
+    def fields(self) -> Any:
+        self.use()
+        return json.loads(json.dumps(event_fields(self.names["Placed"])))
+
+
+@pytest.mark.parametrize("name", CHANGES)
+def test_every_message_is_true_of_the_serializer(monkeypatch, name: str) -> None:
+    change = CHANGES[name]
+    old, new = _Release(monkeypatch, change.before), _Release(monkeypatch, change.after)
+    recorded = old.fields()
+    stored, row = old.publish(change.old)
+    published, sent = new.publish(change.new)
+    read, received = new.read(row), old.read(sent)
+    row_survives = read is not None and _keeps(stored, read)
+    old_process_reads = received is not None and _keeps(published, received)
+
+    new.use()
+    classes = {"release.Placed": EventClass(new.names["Placed"], "release.py:1")}
+    changes = compare({"release.Placed": recorded}, EventClasses(classes))
+
+    said = " ".join(change.message for change in changes)
+    if any(change.breaking for change in changes):
+        claims = {
+            "it cannot be read": not row_survives,
+            "existed cannot be read": new.read(b'{"id": "o"}') is None,
+            "lost or cannot be read": _keys(read) != _keys(stored),
+            "which stored events can hold": not row_survives,
+            "events stored before know only": not row_survives,
+            "stored events do not have": _keys(read) != _keys(published),
+            "stored events can lack it": _keys(read) != _keys(published),
+            "hold the old type": not (row_survives and old_process_reads),
+            "still running the old version needs": _keys(received) != _keys(stored),
+        }
+        true = [holds for claim, holds in claims.items() if claim in said]
+        assert true, said
+        assert all(true), said
+    else:
+        assert row_survives, said
+        assert ("cannot read the new form" in said) is not old_process_reads, said
 
 
 # ---------------------------------------------------------------------------
@@ -493,17 +1165,8 @@ def test_recording_again_names_the_breaking_changes_it_accepts(shop) -> None:
     assert result.exit_code == 0
     accepted, recorded = result.stdout.splitlines()
     assert accepted.startswith("accepted: Placed no longer has `total`")
-    assert recorded == "recorded 1 event schema(s) in .modulith-schemas.json. Commit it."
+    assert recorded == "recorded 1 event schema(s) in .modulith-event-schemas.json. Commit it."
     assert shop.run("verify").exit_code == 0
-
-
-def test_recording_warns_when_git_ignores_the_record(shop, tmp_path: Path) -> None:
-    (tmp_path / ".gitignore").write_text(".venv/\n.modulith-schemas.json\n", encoding="utf-8")
-
-    result = shop.run("events", "--update-schemas")
-
-    assert result.exit_code == 0
-    assert "lists .modulith-schemas.json, so git leaves it out. Remove that line." in result.stderr
 
 
 @pytest.mark.parametrize("extra", ["orders", "--json"])
@@ -534,6 +1197,7 @@ def test_the_record_beside_pyproject_is_used_from_a_directory_below(
     ("content", "reason"),
     [
         ("{not json", "cannot be read"),
+        ("{}", "not in a format this version of modupy reads"),
         ("[1, 2]", "is no record of event schemas"),
         ('{"version": 3, "events": {}}', "not in a format this version of modupy reads"),
         ('{"version": 2, "events": []}', "is no record of event schemas"),
@@ -562,14 +1226,15 @@ def test_a_damaged_record_is_reported_and_left_alone(shop, content: str, reason:
 # Without a record, nothing is new
 # ---------------------------------------------------------------------------
 
-# What earlier versions wrote on every run of ``modulith doctor``.
+# What ``modulith doctor`` up to 0.13.2 writes on every run, and what it holds.
+OLD_CACHE = Path(".modulith-schemas.json")
 HASHES = '{\n  "contracts.Placed": "0123456789ab"\n}'
 
 
-@pytest.mark.parametrize("content", [None, HASHES, "{}"], ids=["no file", "hashes", "empty"])
-def test_without_a_record_nothing_is_compared_or_written(shop, content: str | None) -> None:
-    if content is not None:
-        RECORD.write_text(content, encoding="utf-8")
+@pytest.mark.parametrize("cached", [False, True], ids=["no file", "cache of 0.13"])
+def test_without_a_record_nothing_is_compared_or_written(shop, cached: bool) -> None:
+    if cached:
+        OLD_CACHE.write_text(HASHES, encoding="utf-8")
     shop.release(_placed("order_id: str\ncurrency: str\n"))
 
     verified, checked = shop.run("verify"), shop.run("doctor")
@@ -580,16 +1245,24 @@ def test_without_a_record_nothing_is_compared_or_written(shop, content: str | No
         "✓ schema drift — not tracked; `modulith events --update-schemas` starts a record of the "
         "event schemas"
     ) in checked.stdout
-    assert (RECORD.read_text(encoding="utf-8") if RECORD.exists() else None) == content
+    assert OLD_CACHE.name not in checked.output
+    assert not RECORD.exists()
 
 
-def test_recording_replaces_the_hashes_of_earlier_versions(shop) -> None:
-    RECORD.write_text(HASHES, encoding="utf-8")
-
+def test_a_doctor_of_an_earlier_version_cannot_switch_the_check_off(shop, tmp_path: Path) -> None:
+    (tmp_path / ".gitignore").write_bytes(b"# caf\xe9\n.modulith-schemas.json\n")
     result = shop.run("events", "--update-schemas")
+    assert result.output == (
+        "recorded 1 event schema(s) in .modulith-event-schemas.json. Commit it.\n"
+    )
 
-    assert result.stdout == "recorded 1 event schema(s) in .modulith-schemas.json. Commit it.\n"
-    assert list(json.loads(RECORD.read_text(encoding="utf-8"))["events"]) == [PLACED]
+    OLD_CACHE.write_text(HASHES, encoding="utf-8")
+    shop.release(_placed("order_id: UUID\n"))
+
+    result = shop.run("verify")
+    assert "`order_id` changed from str to UUID" in _breaking(result)
+    assert OLD_CACHE.name not in result.output
+    assert OLD_CACHE.read_text(encoding="utf-8") == HASHES
 
 
 # ---------------------------------------------------------------------------
@@ -606,7 +1279,10 @@ def test_doctor_reports_the_same_change_every_time(shop) -> None:
     first, second = shop.run("doctor"), shop.run("doctor")
 
     assert first.exit_code == 1
-    assert "✗ schema drift — 1 change(s) since .modulith-schemas.json was recorded" in first.stdout
+    assert (
+        "✗ schema drift — 1 change(s) since .modulith-event-schemas.json was recorded"
+        in first.stdout
+    )
     assert "Placed gained `currency` without a default" in first.stdout
     assert "✓ boundary health — 0 violation(s)" in first.stdout
     assert second.stdout == first.stdout

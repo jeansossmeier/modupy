@@ -860,7 +860,21 @@ def _check_event_schemas(all_modules: list[ModuleInfo]) -> list[Violation]:
     if recorded is None:
         return []
     update = "`modulith events --update-schemas`"
-    return [
+    events = event_classes(all_modules, recorded)
+    violations: list[Violation] = [
+        _finding(
+            _owning_module(failure.events[0], all_modules) or nowhere,
+            rule="event-schema",
+            message=f"{failure} cannot be compared with {path.name}.",
+            advice="Make the file importable, or move its events to one that is.",
+            subjects=[f"{name} not imported" for name in failure.events],
+            severity=ViolationSeverity.WARNING,
+            location=failure.location,
+            known=False,
+        )
+        for failure in events.not_imported
+    ]
+    violations += [
         _finding(
             _owning_module(change.event, all_modules) or nowhere,
             rule="event-schema",
@@ -875,8 +889,9 @@ def _check_event_schemas(all_modules: list[ModuleInfo]) -> list[Violation]:
             location=change.location,
             known=False,
         )
-        for change in compare(recorded, event_classes(all_modules))
+        for change in compare(recorded, events)
     ]
+    return violations
 
 
 # ---------------------------------------------------------------------------
@@ -1078,7 +1093,8 @@ def collect_violations(
         violations += _check_unknown_dependencies(modules)
         violations += _check_missing_initializers(modules)
         violations += _check_unimported_listeners(modules)
-        violations += _check_event_schemas(modules)
+        if "event-schema" not in disabled:  # the check imports more of the application
+            violations += _check_event_schemas(modules)
         violations = [v for v in violations if v.rule not in disabled]
 
         comments = _ignore_comments(modules)

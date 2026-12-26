@@ -2068,7 +2068,8 @@ def verify(
     if not rt.modules:
         _exit_without_modules(rt)
     baseline = _baseline_path(baseline)
-    with shared_scan():
+    with shared_scan() as reader:
+        reader.import_errors = {}
         violations = _collect_violations(rt)
         coverage = _coverage(rt)
         for module in rt.modules:
@@ -2167,7 +2168,7 @@ def events(
     update_schemas: bool = typer.Option(
         False,
         "--update-schemas",
-        help="Record the fields of every event in .modulith-schemas.json, here or beside "
+        help="Record the fields of every event in .modulith-event-schemas.json, here or beside "
         "pyproject.toml. Commit it, and `modulith verify` fails on a change that stored events "
         "cannot survive",
     ),
@@ -2236,25 +2237,25 @@ def _update_schemas_or_exit(rt: Runtime) -> None:
     path = _schemas.record_path()
     try:
         recorded = _schemas.load_record(path) or {}
-        classes = _schemas.event_classes(rt.modules)
-        _schemas.write_record(path, classes)
+        with shared_scan() as reader:
+            reader.import_errors = {}
+            events = _schemas.event_classes(rt.modules, recorded)
+        count = _schemas.write_record(path, events, recorded)
     except ConfigurationError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
     except OSError as exc:
         typer.echo(f"error: could not write {path} ({exc}).", err=True)
         raise typer.Exit(code=1) from None
+    for failure in events.not_imported:
+        kept = ", ".join(n.rpartition(".")[2] for n in failure.events if n in recorded)
+        left = f" The old entry of {kept} stays." if kept else ""
+        typer.echo(_from_cwd(rt, f"warning: {failure} cannot be recorded.{left}"), err=True)
     if recorded:
-        for change in _schemas.compare(recorded, classes):
+        for change in _schemas.compare(recorded, events):
             if change.breaking:
                 typer.echo(f"accepted: {change.message}")
-    typer.echo(f"recorded {len(classes)} event schema(s) in {path}. Commit it.")
-    ignore = path.parent / ".gitignore"
-    if ignore.is_file() and path.name in ignore.read_text(encoding="utf-8").split():
-        typer.echo(
-            f"warning: {ignore} lists {path.name}, so git leaves it out. Remove that line.",
-            err=True,
-        )
+    typer.echo(f"recorded {count} event schema(s) in {path}. Commit it.")
 
 
 # ---------------------------------------------------------------------------

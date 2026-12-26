@@ -432,11 +432,13 @@ the deploy, and during a rolling deploy both versions read each other's events.
 Let CI check that they still can. Record the events once, and commit the file:
 
 ```bash
-modulith events --update-schemas    # writes .modulith-schemas.json
+modulith events --update-schemas    # writes .modulith-event-schemas.json
 ```
 
 `modulith verify` then fails on a change that stored events cannot survive, and
-names the field and the safe way:
+names the field and the safe way. Both commands import the files that define an
+event, also those that only `main.py` or a worker imports; one that cannot be
+imported is named with the reason, and its events stay recorded as they were:
 
 ```text
 [ERROR] event-schema: OrderCreated gained `currency` without a default: events stored before it cannot be read. Give `currency` a default. ...

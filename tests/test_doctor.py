@@ -203,13 +203,16 @@ def test_a_check_raising_an_os_error_keeps_the_file_name_in_its_summary(
     configure(package="fakeapp")
 
     def _raise(_rt: object) -> None:
-        raise PermissionError(13, "Permission denied", ".modulith-schemas.json")
+        raise PermissionError(13, "Permission denied", ".modulith-event-schemas.json")
 
     monkeypatch.setattr("modulith.doctor._check_actuator_token", _raise)
 
     check = _check(run_doctor(), "actuator token")
 
-    assert check.summary == "check raised: [Errno 13] Permission denied: '.modulith-schemas.json'"
+    assert (
+        check.summary
+        == "check raised: [Errno 13] Permission denied: '.modulith-event-schemas.json'"
+    )
 
 
 def test_boundary_health_honors_disabled_rules_for_a_plugin_rule(make_fake_app) -> None:
@@ -819,7 +822,9 @@ def test_schema_drift_reads_events_from_a_bom_or_pep263_module(
     check = _check(run_doctor(), "schema drift")
 
     assert check.summary == "1 event schema(s) as recorded"
-    assert "orders.legacy.OrderPlaced" in Path(".modulith-schemas.json").read_text(encoding="utf-8")
+    assert "orders.legacy.OrderPlaced" in Path(".modulith-event-schemas.json").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_schema_drift_still_skips_an_undecodable_file(make_fake_app, tmp_path: Path) -> None:

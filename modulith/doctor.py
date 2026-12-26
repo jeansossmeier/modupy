@@ -200,7 +200,8 @@ def run_doctor(baseline_path: Path = _BASELINE_PATH, warnings: Iterable[str] = (
         ("redis retention", redis_retention),
     ]
 
-    with shared_scan():
+    with shared_scan() as reader:
+        reader.import_errors = {}
         for name, check in checks_spec:
             try:
                 checks.append(check(_runtime))
