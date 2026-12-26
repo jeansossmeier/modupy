@@ -12,7 +12,7 @@ modupy follows [Semantic Versioning](https://semver.org/). Until 1.0, **breaking
 |---------|--------------------------|---------------|----------------|
 | 0.11.0 → 0.12.0 | **Yes**, after a deprecation period on the stable surfaces | CHANGELOG.md | Check for migrations |
 | 0.11.0 → 0.11.1 | No | CHANGELOG.md (bugfixes) | Safe |
-| 0.x → 1.0 | Final, then no | CHANGELOG.md | Read the upgrade notes |
+| 0.x → 1.0 | Final, then no | CHANGELOG.md | Follow the upgrade checklist |
 
 ---
 
@@ -88,22 +88,27 @@ Drivers are wired **explicitly** at startup — there is no entry-point auto-dis
 - `modulith.builtin.outbox` — `configure()`, `start()`, `shutdown()`, `transaction()`, `bind_session()`, `unbind_session()`, `status()`, `force_retry()`, `list_failing()`, `list_dead_lettered()`, `retry_all_dead_lettered()`, `purge_completed()`
 - `modulith.serializers` — `JsonEventSerializer`
 - `modulith.adapters.postgres_outbox.PostgresPublicationStore` — the outbox store the wiring above hands to `configure()`. Only this class and the two aliases named under the adapter modules below carry the wiring guarantee; the rest of that module does not
-- `[tool.modulith] outbox_url` with `[tool.modulith.outbox_options]` — configuration binding: with a durable (non-`memory`) outbox, modupy builds a `PostgresPublicationStore` on the URL and forwards the tuning keys to `configure()`, among them `renamed_listeners`, whose keys and values are listener ids as `modulith outbox` prints them; `pool_size`, `max_overflow` and `sqlite_wal` apply to the engine it builds. None of this happens when the application already called `configure()`. In the single-process server and the CLI this happens only while `auto_discover` is on (the default); every process-topology worker binds regardless
+- `[tool.modulith] outbox_url` with `[tool.modulith.outbox_options]` — configuration binding: with a durable (non-`memory`) outbox, modupy builds a `PostgresPublicationStore` on the URL and forwards the tuning keys to `configure()`, among them `renamed_listeners`, whose keys and values are listener ids as `modulith outbox` prints them; `pool_size`, `max_overflow`, `pool_pre_ping` and `sqlite_wal` apply to the engine it builds. None of this happens when the application already called `configure()`. In the single-process server and the CLI this happens only while `auto_discover` is on (the default); every process-topology worker binds regardless
 - `modulith._worker:create_app` — the per-module worker factory, started as `uvicorn modulith._worker:create_app --factory` with `MODULITH_MODULE` (one module, or several separated by commas for a worker they share) and `MODULITH_APP_PACKAGE` set. It is the supported deployment entry point for the manifests and Dockerfiles that `modulith k8s-manifest` and `modulith extract` generate, so the underscore exclusion below does not apply to this one name and its two environment variables
 
 **A store of your own.** The five methods of `PublicationStore` are the contract, and the outbox delivers, retries and dead-letters with those alone. A store may add these, which modupy uses when they are there:
 
 | Method | Used by | Without it |
 |---|---|---|
+| `record_attempt(publication)` | recording a failed attempt, on a row that is still waiting | it uses `save()`. With `claim_strategy = "none"` and the completion mode `delete` or `archive`, that can bring back a row another process has delivered and removed |
+| `reopen(publication_id)` | retrying a dead letter only while it still is one | it uses `save()` |
 | `find_by_id(publication_id)` | `modulith outbox retry` | it looks through `find_incomplete` |
 | `find_dead_lettered(*, after=None, limit=100)` | `modulith outbox dead-letter` | it looks through `find_incomplete` |
 | `find_failing(*, after=None, limit=100)` | `modulith outbox failing` | the command exits 1 |
 | `find_recent(since, *, text=None, limit=100)` | `modulith outbox log` | the command exits 1 |
 | `purge_completed(older_than)` | `modulith outbox purge` | nothing is deleted |
 | `count_purgeable(older_than)` | `modulith outbox purge --dry-run` | the command exits 1 |
+| `count_unknown_listeners(known)` | the `no listener:` line of `modulith outbox status` | the line is left out |
+| `find_untaken_listeners(idle)` | the WARNING about events that no process takes | nothing is logged |
 | `listeners=` on `find_incomplete` | the retry loop of a process-per-module worker, which passes the listener ids it hosts | a full page of another worker's rows can hide its own |
+| `backoff_seconds=` and `limit=` on `find_incomplete` | the retry loop, to leave out events that still wait for their retry, and to set the size of a page | a full page of waiting events can hold up one that is due |
 
-Any other method that `PostgresPublicationStore` has, such as those for claims, is internal.
+The docstring of `PublicationStore` describes each one. Any other method that `PostgresPublicationStore` has, such as those for claims, is internal.
 
 **Stability**: weaker than the public API above, stronger than the adapter internals below. Signatures may change in a 0.x minor, but every change is documented in CHANGELOG.md with an upgrade note. Other underscore-prefixed names are excluded — in particular `modulith.builtin.outbox._current_session`, which exists so adapters can bind to it (it may hold a binding holder, so read the bound session through `_bound_session()` in the same module); applications use `transaction()`, or `bind_session()`/`unbind_session()`, from `modulith.builtin.outbox`.
 
@@ -121,7 +126,7 @@ Scripts, CI jobs and deploys depend on these, so they carry the same guarantee a
 - **Verifier rules**: the names `parse-error`, `no-internal-imports`, `use-contracts`, `undeclared-dependency`, `data-ownership`, `contracts-is-sink`, `no-cyclic-dependency`, `own-process-import`, `missing-init`, `listener-not-imported`, `event-schema` and `unused-ignore`, as `disabled_rules`, `# modulith: ignore[<rule>]` and the JSON output use them. A minor may add rules and let a rule find more, so `modulith verify` can turn red on unchanged code. It never stops an application that starts under `strict_boundaries` for that reason alone.
 - **`.modulith-baseline.json` and `.modulith-event-schemas.json`**: a release reads the files that earlier 0.x releases wrote, and says when to rewrite one. The reverse does not hold: an older release may refuse a newer file, so rewrite them once everyone on the project has upgraded. Let the commands write them; the content is not an interface.
 
-What is stored for you, the outbox and broker tables, messages already sent and events already saved, stays readable: a release reads what the release before it wrote, and `modulith migrate` upgrades the tables without losing rows.
+What is stored for you, the outbox and broker tables, messages already sent and events already saved, stays readable: a release reads what the release before it wrote, and `modulith migrate` upgrades the tables without losing rows. When a release can no longer read some event value, the changelog says which, and how to find it.
 
 ---
 

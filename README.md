@@ -19,43 +19,7 @@ The outbox needs a `transaction()` around each write, and splitting what modules
 When a model hangs or crashes, its module can run in a process of its own, and the rest of the app keeps answering: [measured here](#keep-a-misbehaving-ai-feature-from-taking-the-api-down).
 modupy is not an AI framework; it is the backend your AI framework runs in.
 
-<<<<<<< HEAD
-Start a project with pip:
-
-```bash
-pip install 'modupy[fastapi,cli]' pytest httpx2
-modulith init myapp && cd myapp
-pytest
-modulith dev myapp.main:app
-```
-
-or with uv, which needs nothing installed first:
-
-```bash
-uvx --from 'modupy[cli]' modulith init myapp --install && cd myapp
-uv run pytest
-uv run modulith dev myapp.main:app
-```
-
-Then open <http://127.0.0.1:8000/docs> and send the first order.
-To add modupy to an app you have, start with [the audit](#already-have-a-codebase).
-
-modupy installs the `modulith` package, so you `import modulith`, run the `modulith` command and configure `[tool.modulith]`.
-`pip install modulith` installs an unrelated project.
-
-[Is it right for you?](#is-modupy-right-for-you) · [Quickstart](#quickstart) · [How it grows](#how-it-grows-with-your-company) · [Ready for AI](#ready-for-ai) · [Examples](#examples) · [Docs](#documentation)
-||||||| 26ac8f8
-```bash
-pip install 'modupy[fastapi,cli]'
-```
-
-modupy installs the `modulith` package, so you `import modulith`, run the `modulith` command and configure `[tool.modulith]`.
-`pip install modulith` installs an unrelated project.
-
-[Quickstart](#quickstart) · [How it grows](#how-it-grows-with-your-company) · [Ready for AI](#ready-for-ai) · [Examples](#examples) · [Docs](#documentation)
-=======
-[See it work](#see-it-work) · [Quickstart](#quickstart) · [How it grows](#how-it-grows-with-your-company) · [Ready for AI](#ready-for-ai) · [Examples](#examples) · [Docs](#documentation)
->>>>>>> 081e4a9
+[See it work](#see-it-work) · [Is it right for you?](#is-modupy-right-for-you) · [Quickstart](#quickstart) · [How it grows](#how-it-grows-with-your-company) · [Ready for AI](#ready-for-ai) · [Examples](#examples) · [Docs](#documentation)
 
 > Pre-1.0 alpha: breaking changes can land in 0.x releases. See [Status](#status).
 
@@ -70,7 +34,7 @@ uv run modulith dev myapp.main:app
 ```
 
 That is a FastAPI app with three modules, their tests, and a [skill](#keep-ai-coding-assistants-inside-the-lines) that teaches your AI assistant modupy.
-Place an order at `http://127.0.0.1:8000/docs`, and the terminal shows where it went:
+Place an order at <http://127.0.0.1:8000/docs>, and the terminal shows where it went:
 
 ```text
 event:    OrderCreated from orders → inventory.reserve <1 ms, payments.charge 1 ms
@@ -394,18 +358,8 @@ Run it:
 $ uvicorn myapp.main:app
 INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
 INFO:modulith:discovered 4 module(s): contracts, inventory, orders, payments
-<<<<<<< HEAD
-INFO:modulith:outbox=memory, broker=memory, topology=single
-INFO:modulith:outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
-INFO:modulith:bootstrapped
-||||||| 26ac8f8
-INFO:modulith:outbox=memory, broker=memory, topology=single
-INFO:modulith:outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
-INFO:modulith:ready
-=======
 INFO:modulith:package=myapp, outbox=memory, broker=memory, topology=single
 INFO:modulith:outbox disabled: an event published just before a crash is lost. To store events, set outbox = 'postgres' and outbox_url, run `modulith migrate` and wire the session as the README's "Never lose an event" shows
->>>>>>> 081e4a9
 ```
 
 modupy starts lazily, so its log lines appear on the first `publish()`: the order below.
@@ -430,10 +384,9 @@ $ curl -s localhost:8000/inventory/ord-1
 ### Install
 
 ```bash
-pip install 'modupy[fastapi,cli]'
+pip install 'modupy[fastapi,cli]'   # or: uv add 'modupy[fastapi,cli]'
 ```
 
-In a uv project, run `uv add 'modupy[fastapi,cli]'`.
 `fastapi` brings FastAPI and uvicorn, and `cli` adds the `modulith` command.
 The other extras are `postgres` (the durable outbox), `redis` and `database` (brokers for more than one machine), `otel` (tracing), `test` (what the pytest fixtures use) and `all`.
 The core alone, `pip install modupy`, has one dependency: `pluggy`.
@@ -467,13 +420,7 @@ myproject/
 
 Four rules keep this working:
 
-<<<<<<< HEAD
-- Every module is a package with an `__init__.py`, and its `@listener` functions must be imported from there (for example `from . import handlers`) so they register. `modulith doctor` and `modulith dev` name a file whose listeners nothing imports.
-||||||| 4145127
-- Every module is a package with an `__init__.py`, and its `@listener` functions must be imported from there (for example `from . import handlers`) so they register.
-=======
 - Every module is a package with an `__init__.py`, and its `@listener` functions must be imported from there (for example `from . import handlers`) so they register. `modulith verify` fails on a file with listeners that nothing imports, and prints the import to add.
->>>>>>> 26ac8f8
 - Names that start with `_` are private to their module.
 - A module with routes re-exports its `router` from `__init__.py`, because a module running in its own process serves exactly that `router` under `/<module>`. A listener-only module like `payments` needs none.
 - A check every route of a module needs, such as a login check or a rate limit, goes on that module's own `router`: `APIRouter(dependencies=[Depends(require_user)])`. A module in its own process never runs `main.py`, so no middleware, exception handler or `dependencies=` set up there protects it. `modulith run` and `modulith dev` name each of these [in a startup warning](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#process-per-module-topology), but only moving the check onto the router makes it run.
@@ -524,9 +471,6 @@ $ curl -sX POST localhost:8000/orders \
 ```
 
 Events now cross process boundaries, so give the order a moment: until `payments` has charged it, the fulfilment route answers 404.
-An event that its own publisher also listens to does not cross: mark it `@externalized` (`from modulith import externalized`), or no other module receives it here and startup logs a WARNING ([Cookbook](https://github.com/jeansossmeier/modupy/blob/main/docs/COOKBOOK.md#8-go-process-per-module-and-externalize-an-event)).
-The proxy forwards HTTP only, so a WebSocket route answers 403 in this setup.
-In a worker `request.url_for(...)` names the worker's own address: send its `.path`, or put your public URL in front ([details](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#process-per-module-topology)).
 
 ```bash
 $ curl -s localhost:8000/orders/ord-1/fulfilment
@@ -535,8 +479,8 @@ $ curl -s localhost:8000/inventory/ord-1
 {"order_id":"ord-1","reserved":true}
 ```
 
-The API docs do move: each module serves its own, at `/orders/docs` and `/inventory/docs`, and `/docs` answers 404.
 `contracts` only defines events, so it gets no process of its own.
+Two things do change: each module serves its own API docs, at `/orders/docs` and `/inventory/docs`, and WebSocket routes answer 403, because the proxy forwards HTTP only.
 The warnings at startup are about the default broker's production settings, which [step 3](#3-give-busy-modules-their-own-processes) covers.
 
 ### Test it
@@ -548,7 +492,6 @@ from modulith.testing import Scenario
 
 
 def test_an_order_gets_paid(scenario: Scenario) -> None:
-    # Import app code inside the test: each test gets a fresh copy of your modules.
     from myapp.contracts.events import PaymentReceived
     from myapp.orders import create_order
 
@@ -557,15 +500,9 @@ def test_an_order_gets_paid(scenario: Scenario) -> None:
     assert payment.order_id == "ord-1"
 ```
 
-<<<<<<< HEAD
-Save it under `tests/`:
-||||||| 4145127
-Save it under `tests/`; the imports sit inside the test because each test gets a fresh copy of your modules.
-=======
 Save it under `tests/`.
 Imports inside the test give it a fresh copy of your modules, so its first order is always `ord-1`.
 Imports at the top of the file, as in any FastAPI test, work beside it; such tests share one copy, so `ord-2` follows `ord-1`.
->>>>>>> 26ac8f8
 
 ```bash
 pip install pytest httpx2
@@ -604,45 +541,14 @@ declare_module(
 )
 ```
 
-<<<<<<< HEAD
-Set `strict_boundaries = true` and modupy refuses to boot on any boundary violation, warnings included.
-<<<<<<< HEAD
-`--topology processes` then fails before anything starts; in a single process, call `bootstrap()` at startup ([step 2](#2-never-lose-an-event) shows where) to fail there rather than at the first `publish()`.
-In CI, `modulith verify --fail-on-warnings` refuses the same violations; plain `verify` exits 0 on warnings.
-||||||| 4145127
-`verify` and `--topology processes` then fail before anything starts; in a single process, call `bootstrap()` at startup ([step 2](#2-never-lose-an-event) shows where) to fail there rather than at the first `publish()`.
-=======
-With `--topology processes` it then stops before anything starts; in a single process, call `bootstrap()` at startup ([step 2](#2-never-lose-an-event) shows where) to fail there rather than at the first `publish()`.
-`modulith verify` itself still passes on warnings, so run `modulith verify --fail-on-warnings` in CI to catch there what would stop the app.
->>>>>>> 26ac8f8
-||||||| 26ac8f8
-Set `strict_boundaries = true` and modupy refuses to boot on any boundary violation, warnings included.
-With `--topology processes` it then stops before anything starts; in a single process, call `bootstrap()` at startup ([step 2](#2-never-lose-an-event) shows where) to fail there rather than at the first `publish()`.
-`modulith verify` itself still passes on warnings, so run `modulith verify --fail-on-warnings` in CI to catch there what would stop the app.
-=======
 Set `strict_boundaries = true` and modupy refuses to boot on any boundary violation, warnings included: at startup with `--topology processes`, and at the first `publish()` in one process, or at startup when you call `bootstrap()` there ([step 2](#2-never-lose-an-event) shows where).
 In CI, `modulith verify --fail-on-warnings` catches the same violations before a deploy.
->>>>>>> 081e4a9
 Single-process `modulith dev` only warns, so a violation never stops your dev server.
 
 ### 2. Never lose an event
 
 The outbox writes each event you publish inside a `transaction()` block into the same database transaction as your data.
 If the transaction rolls back, the event is gone too; if the process crashes after the commit, the event is still there and is delivered after the app restarts.
-<<<<<<< HEAD
-<<<<<<< HEAD
-A `publish()` outside a session is delivered directly and saves nothing (the first one logs a WARNING), so the session wiring below is required.
-||||||| 4145127
-A `publish()` outside a session is delivered directly and saves nothing, so the session wiring below is required.
-=======
-A `publish()` outside a session is delivered directly and saves nothing, so the `transaction()` block below is required; modupy logs one WARNING per event type published without it.
->>>>>>> 26ac8f8
-With `auto_discover = false` the store is not bound at bootstrap: call `outbox.configure()` yourself, or a publish inside a session is also delivered directly, with one logged WARNING per process.
-||||||| 26ac8f8
-A `publish()` outside a session is delivered directly and saves nothing, so the `transaction()` block below is required; modupy logs one WARNING per event type published without it.
-With `auto_discover = false` the store is not bound at bootstrap: call `outbox.configure()` yourself, or a publish inside a session is also delivered directly, with one logged WARNING per process.
-=======
->>>>>>> 081e4a9
 
 ![One commit saves the order and one event_publications row per listener; after the commit each listener runs in the background, and a failing one is retried, then dead-lettered](https://github.com/jeansossmeier/modupy/raw/main/docs/images/outbox.svg)
 
@@ -744,32 +650,14 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 ```
 
-<<<<<<< HEAD
-Your tests use this `outbox_url` too, so before the next `pytest`, point `MODULITH_OUTBOX_URL` at a throwaway database in a fixture ([how](https://github.com/jeansossmeier/modupy/blob/main/modulith/skill/references/testing.md#apps-with-the-outbox)), or mark a test `@pytest.mark.modulith_no_outbox` to run it without the outbox.
-
-||||||| 26ac8f8
-=======
 Listeners now run after the commit, in the background, so the tests you have need a database and have to wait for the result: [Test an app that uses the outbox](https://github.com/jeansossmeier/modupy/blob/main/docs/COOKBOOK.md#test-an-app-that-uses-the-outbox) shows how.
 Delivery is at least once, so make listeners safe to run twice.
 
->>>>>>> 081e4a9
 Watch delivery, and fix it when a listener keeps failing:
 
 ```bash
-<<<<<<< HEAD
-modulith outbox status                    # incomplete, completed, dead-lettered and no-listener counts
-||||||| 4145127
-modulith outbox status                    # incomplete, completed and dead-lettered counts
-=======
-modulith outbox status                    # incomplete, completed and dead-lettered counts
-<<<<<<< HEAD
-modulith outbox log ord-1                 # what happened to one order, listener by listener
->>>>>>> 26ac8f8
-||||||| 26ac8f8
-modulith outbox log ord-1                 # what happened to one order, listener by listener
-=======
+modulith outbox status                    # how many events wait, are delivered, gave up, or lost their listener
 modulith outbox log <order id>            # what happened to one order, listener by listener
->>>>>>> 081e4a9
 modulith outbox dead-letter --retry-all   # replay the events whose listeners gave up
 ```
 
@@ -838,8 +726,8 @@ modulith openapi --output openapi.json      # one OpenAPI spec covering every mo
 
 Events that wait in the outbox or a broker outlive a deploy, so once you commit `.modulith-event-schemas.json`, `modulith verify` fails on a change to an event that those could not survive, and says how to make it safely.
 
-`k8s-manifest` needs the shared broker from [step 4](#4-spread-across-machines).
-`k8s-manifest` refuses to replace an existing output file without `--force`; `openapi` replaces an OpenAPI document and refuses any other file.
+`k8s-manifest` needs the shared broker from [step 4](#4-spread-across-machines), and `--force` to replace the file it wrote before.
+Behind an ingress or nginx, set `FORWARDED_ALLOW_IPS` to its address where `modulith run` or the pods start, or your app sees the proxy as the client and `http` as the scheme.
 Install `modupy[otel]` and configure an OpenTelemetry tracer provider, and every publish and every listener call gets a span.
 
 ## Already have a codebase?
@@ -852,13 +740,7 @@ modulith verify --update-baseline   # accepts today's violations; commit .moduli
 modulith verify --mode=ratchet      # from now on, fails only on new violations
 ```
 
-<<<<<<< HEAD
-Keep `strict_boundaries` off while you adopt: it ignores the baseline, so the app refuses to start on the very violations the baseline records.
-||||||| 4145127
-Keep `strict_boundaries` off while you adopt: with it on, `verify` fails at boot on the very violations the baseline should record.
-=======
 Keep `strict_boundaries` off while you adopt: the baseline does not apply to it, so the app would not start until every accepted violation is fixed.
->>>>>>> 26ac8f8
 [MIGRATION_GUIDE.md](https://github.com/jeansossmeier/modupy/blob/main/MIGRATION_GUIDE.md) walks through the whole move.
 
 ## Configuration
@@ -879,38 +761,13 @@ default = 1
 reports = 4
 ```
 
-<<<<<<< HEAD
-Every setting directly under `[tool.modulith]` except the `own_process` list can also come from an environment variable, such as `MODULITH_OUTBOX_URL` or `MODULITH_BROKER`.
-[API_REFERENCE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/API_REFERENCE.md#configuration) lists the top-level settings and their defaults, [the settings reference](https://github.com/jeansossmeier/modupy/blob/main/modulith/skill/references/configuration.md) every outbox and broker option, [ARCHITECTURE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md) explains how settings resolve (§3), outbox retries (§7) and brokers (§8), and [DEPLOYMENT.md](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#actuator-access-_modulith) covers securing the actuator endpoints.
-||||||| 4145127
-Every setting directly under `[tool.modulith]` can also come from an environment variable, such as `MODULITH_OUTBOX_URL` or `MODULITH_BROKER`.
-[API_REFERENCE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/API_REFERENCE.md#configuration) lists every setting and its default, [ARCHITECTURE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md) explains how settings resolve (§3), outbox retries (§7) and brokers (§8), and [DEPLOYMENT.md](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#actuator-access-_modulith) covers securing the actuator endpoints.
-=======
-Every single-value setting under `[tool.modulith]` can also come from an environment variable, such as `MODULITH_OUTBOX_URL` or `MODULITH_BROKER`. `own_process` and the tables (`outbox_options`, `broker_options`, `workers`, `subscriptions`) come from `pyproject.toml` only. A misspelled variable or broker option changes nothing, so modupy logs a warning that names it and the nearest real one.
-[API_REFERENCE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/API_REFERENCE.md#configuration) lists every setting and its default, [ARCHITECTURE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md) explains how settings resolve (§3), outbox retries (§7) and brokers (§8), and [DEPLOYMENT.md](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#actuator-access-_modulith) covers securing the actuator endpoints.
->>>>>>> 26ac8f8
+Every single-value setting under `[tool.modulith]` can also come from an environment variable, such as `MODULITH_OUTBOX_URL` or `MODULITH_BROKER`. `own_process` and the tables (`outbox_options`, `broker_options`, `workers`, `subscriptions`) come from `pyproject.toml` only, except that most broker options have a variable of their own, such as `MODULITH_BROKER_STATE_DIR`. A misspelled variable or broker option changes nothing, so modupy logs a warning that names it and the nearest real one.
+[API_REFERENCE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/API_REFERENCE.md#configuration) lists every setting and its default, [the settings reference](https://github.com/jeansossmeier/modupy/blob/main/modulith/skill/references/configuration.md) every outbox and broker option, [ARCHITECTURE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md) explains how settings resolve (§3), outbox retries (§7) and brokers (§8), and [DEPLOYMENT.md](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#actuator-access-_modulith) covers securing the actuator endpoints.
 
 ## CLI
 
 | Command | What it does | When you use it |
 |---|---|---|
-<<<<<<< HEAD
-| `modulith init myapp` | writes the quickstart project, with its tests, a `.gitignore` and the AI skill, into a new `myapp` directory, or with `.` into the current one; `--empty` without the sample modules, `--install` with a ready `.venv`, `--ci github` with a CI workflow | starting a project |
-| `modulith add module billing` | adds a module with a router and its test, and mounts the router in `main.py` | growing a project |
-| `modulith skill install` | copies the modupy skill for AI coding assistants into `.claude/skills` and `.agents/skills` | starting a project, and after each upgrade |
-<<<<<<< HEAD
-| `modulith dev myapp.main:app` | runs with auto-reload and prints, at startup, boundary warnings and the listeners nothing imports | local development |
-||||||| 4145127
-| `modulith dev myapp.main:app` | runs with auto-reload and prints boundary warnings at startup | local development |
-=======
-| `modulith dev myapp.main:app` | runs with auto-reload, also with `--topology processes`, prints boundary warnings at startup, and one line per published event: which listeners ran, how long they took, what failed (`--no-events` turns that off) | local development |
->>>>>>> 26ac8f8
-||||||| 26ac8f8
-| `modulith init myapp` | writes the quickstart project, with its tests, a `.gitignore` and the AI skill, into a new `myapp` directory, or with `.` into the current one; `--empty` without the sample modules, `--install` with a ready `.venv`, `--ci github` with a CI workflow | starting a project |
-| `modulith add module billing` | adds a module with a router and its test, and mounts the router in `main.py` | growing a project |
-| `modulith skill install` | copies the modupy skill for AI coding assistants into `.claude/skills` and `.agents/skills` | starting a project, and after each upgrade |
-| `modulith dev myapp.main:app` | runs with auto-reload, also with `--topology processes`, prints boundary warnings at startup, and one line per published event: which listeners ran, how long they took, what failed (`--no-events` turns that off) | local development |
-=======
 | `modulith init myapp` | writes the quickstart project into a new directory | starting a project |
 | `modulith add module billing` | adds a module with a router and a test, and mounts it in `main.py` | growing a project |
 | `modulith skill install` | gives AI coding assistants the modupy skill | once, and after each upgrade |
@@ -920,60 +777,15 @@ Every single-value setting under `[tool.modulith]` can also come from an environ
 | `modulith info` | shows the detected package, modules and settings | finding your way |
 | `modulith verify` | checks module boundaries, listeners nothing imports and recorded events | CI, and AI agents |
 | `modulith doctor` | says whether the app can start, the broker and the outbox answer, and how healthy both are | before a deploy, in incidents |
->>>>>>> 081e4a9
 | `modulith run myapp.main:app` | runs for production; add `--topology processes` for one process per module | deploying |
-<<<<<<< HEAD
-| `modulith verify` | checks module boundaries, says how many modules and files it read, and exits 1 on a violation or when it finds no module; `--json` for scripts | CI, and AI agents |
-| `modulith info` | shows the detected package, modules and settings; `--json` for scripts | finding your way |
-| `modulith events` | shows who publishes each event, who listens to it, and what is not connected; name an event or a module to see only that, or add `--json` | finding your way, and before you change an event |
-| `modulith events --update-schemas` | records every event's fields in `.modulith-schemas.json`; commit it, and `verify` fails on a change that events already stored cannot survive | once you use the outbox or a broker |
-| `modulith docs` | writes Mermaid diagrams and a page per module to `docs/modulith`, drawn from the events and imports in the code | onboarding |
-| `modulith doctor` | says whether `modulith run` can start with this configuration, whether the broker and the outbox database answer, and how healthy the boundaries and events are; `--json` for scripts | before a deploy, in reviews and incidents |
-| `modulith migrate` | creates the outbox and database-broker tables | deploying |
-<<<<<<< HEAD
-| `modulith outbox status` | counts incomplete, completed and dead-lettered events, and incomplete ones whose listener no module registers any more | operations |
-||||||| 4145127
-| `modulith outbox status` | counts incomplete, completed and dead-lettered events | operations |
-=======
-||||||| 26ac8f8
-| `modulith verify` | checks module boundaries, says how many modules and files it read, and exits 1 on a violation or when it finds no module; `--json` for scripts | CI, and AI agents |
-| `modulith info` | shows the detected package, modules and settings; `--json` for scripts | finding your way |
-| `modulith events` | shows who publishes each event, who listens to it, and what is not connected; name an event or a module to see only that, or add `--json` | finding your way, and before you change an event |
-| `modulith events --update-schemas` | records every event's fields in `.modulith-schemas.json`; commit it, and `verify` fails on a change that events already stored cannot survive | once you use the outbox or a broker |
-| `modulith docs` | writes Mermaid diagrams and a page per module to `docs/modulith`, drawn from the events and imports in the code | onboarding |
-| `modulith doctor` | says whether `modulith run` can start with this configuration, whether the broker and the outbox database answer, and how healthy the boundaries and events are; `--json` for scripts | before a deploy, in reviews and incidents |
-| `modulith migrate` | creates the outbox and database-broker tables | deploying |
-=======
 | `modulith migrate` | creates or updates the outbox and database-broker tables | deploying, and after each upgrade |
 | `modulith outbox log [text]` | shows what happened to recent events, or to those of one order, event or listener | support and incidents |
->>>>>>> 081e4a9
-| `modulith outbox status` | counts incomplete, completed and dead-lettered events | operations |
-<<<<<<< HEAD
-| `modulith outbox log [text]` | shows what happened to recent events, or to those about one order id, event or listener: delivered, pending, failing or dead-lettered, with the last error | support and incidents |
->>>>>>> 26ac8f8
-| `modulith outbox failing` | lists events that are failing but not yet dead-lettered, with their last error and next retry time | incidents |
-<<<<<<< HEAD
-| `modulith outbox dead-letter` | lists dead-lettered events, or replays them with `--retry-all` | incidents |
-| `modulith broker dead-letter` | lists dead-lettered broker deliveries, or resubmits them with `--retry-all` (database, shm and redis-streams brokers; redis-streams resubmits only targets with one consumer group, and only while the entries its consumers have not read and acknowledged stay within half of `max_stream_len`, 1000 and, where Redis must copy them to count them, 4 MiB, exiting 1 when it leaves some: run it again once they catch up; a burst of new events larger than the rest of the stream still trims unread re-adds) | incidents |
-||||||| 4145127
-| `modulith outbox dead-letter` | lists dead-lettered events, or replays them with `--retry-all` | incidents |
-| `modulith broker dead-letter` | lists dead-lettered broker deliveries, or resubmits them with `--retry-all` (database, shm and redis-streams brokers; redis-streams resubmits only targets with one consumer group) | incidents |
-=======
-| `modulith outbox dead-letter` | lists dead-lettered events, or replays them with `--retry-all` and says how each went; `--event` and `--listener` narrow both | incidents |
-| `modulith broker dead-letter` | lists dead-lettered broker deliveries, or resubmits them with `--retry-all` (database, shm and redis-streams brokers; redis-streams resubmits only targets with one consumer group); `--json` for scripts | incidents |
->>>>>>> 26ac8f8
-||||||| 26ac8f8
-| `modulith outbox log [text]` | shows what happened to recent events, or to those about one order id, event or listener: delivered, pending, failing or dead-lettered, with the last error | support and incidents |
-| `modulith outbox failing` | lists events that are failing but not yet dead-lettered, with their last error and next retry time | incidents |
-| `modulith outbox dead-letter` | lists dead-lettered events, or replays them with `--retry-all` and says how each went; `--event` and `--listener` narrow both | incidents |
-| `modulith broker dead-letter` | lists dead-lettered broker deliveries, or resubmits them with `--retry-all` (database, shm and redis-streams brokers; redis-streams resubmits only targets with one consumer group); `--json` for scripts | incidents |
-=======
+| `modulith outbox status` | counts incomplete, completed and dead-lettered events, and those whose listener no longer exists | operations |
 | `modulith outbox failing` | lists events still being retried, with their last error | incidents |
 | `modulith outbox dead-letter` | lists the events whose listeners gave up; `--retry-all` replays them, `--event` and `--listener` narrow it | incidents |
 | `modulith outbox retry <id>` | retries one publication now | incidents |
 | `modulith outbox purge --older-than 30d` | deletes old completed rows | maintenance |
 | `modulith broker dead-letter` | the same for deliveries a broker gave up on | incidents |
->>>>>>> 081e4a9
 | `modulith broker drop-group <group>` | removes a retired module's consumer group | operations |
 | `modulith docs` | draws your modules and events as Mermaid diagrams in `docs/modulith` | onboarding |
 | `modulith extract <module>` | turns one module into a standalone service | splitting a service off |
@@ -981,40 +793,12 @@ Every single-value setting under `[tool.modulith]` can also come from an environ
 | `modulith openapi` | merges every module's API into one OpenAPI file | API portals and clients |
 | `modulith audit` | proposes modules for an existing codebase | adopting modupy |
 
-<<<<<<< HEAD
-Commands that inspect your modules find your package through `[tool.modulith].package`, else `[project].name`, next to `pyproject.toml` or in `src/` there.
-`disabled_rules = ["use-contracts"]` under `[tool.modulith.verify]` turns off boundary rules by their rule name, whether a built-in rule or one a plugin contributes, in `verify`, `doctor` and the `strict_boundaries` startup check; `parse-error` cannot be turned off.
-`# modulith: ignore[<rule>]` at the end of a line turns one rule off for that line, in the same three places.
-Every command except `init`, `add module`, `skill install`, `audit` and `migrate` imports your modules, `verify` included, so run them only on code you trust and where your app's dependencies are installed.
-<<<<<<< HEAD
-`modulith dev` and `modulith run` take `--log-level` (default `info`) for the supervisor and every worker, your own modules' loggers included unless your package configures logging itself; in one process they hand over to uvicorn, so modupy's startup banner shows only if your app configures logging, as `myapp/main.py` does.
-With `strict_boundaries = true`, `run --topology processes` and `dev --topology=processes` refuse to start on warnings too, while `verify` still needs `--fail-on-warnings` for that; a single-process `run` fails when the app first boots modupy, and single-process `modulith dev` stays warn-only by design.
-||||||| 4145127
-`modulith dev` and `modulith run` take `--log-level` (default `info`) for the supervisor and every worker; in one process they hand over to uvicorn, so modupy's startup banner shows only if your app configures logging, as `myapp/main.py` does.
-With `strict_boundaries = true`, `verify`, `run --topology processes` and `dev --topology=processes` fail on warnings too; a single-process `run` fails when the app first boots modupy, and single-process `modulith dev` stays warn-only by design.
-=======
-`modulith dev` and `modulith run` take `--log-level` (default `info`) for the supervisor and every worker; in one process they hand over to uvicorn, so modupy's startup banner shows only if your app configures logging, as `myapp/main.py` does.
-With `strict_boundaries = true`, `run --topology processes`, `dev --topology=processes` and `info` fail on warnings too; a single-process `run` fails when the app first boots modupy, and single-process `modulith dev` stays warn-only by design.
-`verify` exits 0 on warnings either way: add `--fail-on-warnings` in CI.
->>>>>>> 26ac8f8
-Exit codes: 0 for success, 1 for violations or bad input, 2 for an internal error or a CLI usage error.
-||||||| 26ac8f8
-Commands that inspect your modules find your package through `[tool.modulith].package`, else `[project].name`.
-`disabled_rules = ["use-contracts"]` under `[tool.modulith.verify]` turns off boundary rules by their rule name, whether a built-in rule or one a plugin contributes, in `verify`, `doctor` and the `strict_boundaries` startup check; `parse-error` cannot be turned off.
-`# modulith: ignore[<rule>]` at the end of a line turns one rule off for that line, in the same three places.
-Every command except `init`, `add module`, `skill install`, `audit` and `migrate` imports your modules, `verify` included, so run them only on code you trust and where your app's dependencies are installed.
-`modulith dev` and `modulith run` take `--log-level` (default `info`) for the supervisor and every worker; in one process they hand over to uvicorn, so modupy's startup banner shows only if your app configures logging, as `myapp/main.py` does.
-With `strict_boundaries = true`, `run --topology processes`, `dev --topology=processes` and `info` fail on warnings too; a single-process `run` fails when the app first boots modupy, and single-process `modulith dev` stays warn-only by design.
-`verify` exits 0 on warnings either way: add `--fail-on-warnings` in CI.
-Exit codes: 0 for success, 1 for violations or bad input, 2 for an internal error or a CLI usage error.
-=======
 `modulith <command> --help` lists every option.
 
 - **For scripts**, `verify`, `doctor`, `info`, `events` and the lists of `outbox` and `broker` take `--json`: one JSON document on stdout, notes on stderr.
 - **Exit codes** are 0 for success, 1 for violations or bad input, and 2 for an internal error or a mistyped option. Warnings pass; `verify --fail-on-warnings` fails on them too.
 - **Commands import your modules**, except `init`, `add module`, `skill install`, `audit` and `migrate`, so run them on code you trust, where your app's dependencies are installed.
 - **To turn a rule off**, end the line with `# modulith: ignore[<rule>]`, or list it in `disabled_rules` under `[tool.modulith.verify]` for the whole project.
->>>>>>> 081e4a9
 
 ## Examples
 
@@ -1055,7 +839,7 @@ modupy is inspired by [Spring Modulith](https://spring.io/projects/spring-moduli
 
 modupy is a **pre-1.0 alpha**: breaking changes may land in 0.x minor releases, and each one is listed in [CHANGELOG.md](https://github.com/jeansossmeier/modupy/blob/main/CHANGELOG.md).
 The core, the transactional outbox, the tooling and the process-per-module runtime are code-complete and pass `pytest`, `mypy --strict` and `ruff`; more adapters follow after 1.0, as users ask for them ([ROADMAP.md](https://github.com/jeansossmeier/modupy/blob/main/ROADMAP.md)).
-Every pull request and every push to `main` runs more than 5,000 hermetic tests on Python 3.11, 3.12, 3.13 and 3.14 (Linux, with the SHM broker also on macOS and Windows), plus more than 300 integration tests against real Postgres, MySQL and Redis containers, which include every example README run from the built wheel.
+Every pull request and every push to `main` runs more than 7,500 hermetic tests on Python 3.11, 3.12, 3.13 and 3.14 (Linux, with the SHM broker also on macOS and Windows), plus more than 700 integration tests against real Postgres, MySQL and Redis containers, which include every example README run from the built wheel.
 [STABILITY.md](https://github.com/jeansossmeier/modupy/blob/main/docs/STABILITY.md) states what stays stable across 0.x releases.
 
 ## Documentation
@@ -1066,9 +850,9 @@ Every pull request and every push to `main` runs more than 5,000 hermetic tests 
 - [docs/DEPLOYMENT.md](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md): Docker and Kubernetes, scaling, health probes and operations
 - [docs/API_REFERENCE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/API_REFERENCE.md): the public API, generated from docstrings
 - [docs/STABILITY.md](https://github.com/jeansossmeier/modupy/blob/main/docs/STABILITY.md): what is guaranteed across 0.x releases
-- [MIGRATION_GUIDE.md](https://github.com/jeansossmeier/modupy/blob/main/MIGRATION_GUIDE.md): adopting modupy in an existing codebase, and upgrading from an older modupy
+- [MIGRATION_GUIDE.md](https://github.com/jeansossmeier/modupy/blob/main/MIGRATION_GUIDE.md): adopting modupy in an existing codebase, and upgrading an app that uses it
 - [ROADMAP.md](https://github.com/jeansossmeier/modupy/blob/main/ROADMAP.md): what comes next
-- [CHANGELOG.md](https://github.com/jeansossmeier/modupy/blob/main/CHANGELOG.md): what changed in each release; to upgrade, start with its [Upgrade notes](https://github.com/jeansossmeier/modupy/blob/main/CHANGELOG.md#upgrade-notes)
+- [CHANGELOG.md](https://github.com/jeansossmeier/modupy/blob/main/CHANGELOG.md): what changed in each release, with an [upgrade checklist](https://github.com/jeansossmeier/modupy/blob/main/CHANGELOG.md#upgrade-checklist)
 
 ## Contributing
 

@@ -18,7 +18,7 @@ modupy adoption. Steps 4-5 are optional but recommended — they are
 where the payoff is (events, then the transactional outbox). Steps 6-7
 are optional and gated on real need.
 
-**Contents**
+Already on modupy? Go to [Upgrading modupy](#upgrading-modupy).
 
 - [Step 1 — Install and audit](#step-1--install-and-audit)
 - [Step 2 — Restructure files](#step-2--restructure-files)
@@ -27,8 +27,8 @@ are optional and gated on real need.
 - [Step 5 — Enable the transactional outbox](#step-5--enable-the-transactional-outbox-durable-at-least-once-delivery)
 - [Step 6 — Process-per-module](#step-6-optional--process-per-module-when-one-module-needs-more-cpu)
 - [Step 7 — True microservice extraction](#step-7-optional--true-microservice-extraction)
-- [Common pitfalls](#common-pitfalls), [when modupy is the wrong choice](#when-modupy-is-the-wrong-choice), [getting help](#getting-help)
-- [Upgrading modupy](#upgrading-modupy) from [0.13.2: event serializer](#upgrading-from-0132-json-event-serializer), [0.13.2: `tests` package](#upgrading-from-0132-a-tests-package-is-no-longer-a-module), [0.13.2: `use-contracts`](#upgrading-from-0132-shapes-use-contracts-no-longer-flags), [before 0.11.0](#upgrading-to-0110-sync-bound-method-listener-ids)
+- [Common pitfalls](#common-pitfalls) and [when modupy is the wrong choice](#when-modupy-is-the-wrong-choice)
+- [Upgrading modupy](#upgrading-modupy) and [getting help](#getting-help)
 
 ---
 
@@ -38,33 +38,9 @@ are optional and gated on real need.
 uv add 'modupy[fastapi,cli]'   # or: pip install 'modupy[fastapi,cli]'
 ```
 
-<<<<<<< HEAD
-(The `cli` extra installs the `modulith` command's dependencies; the bare
-<<<<<<< HEAD
-`modupy` package is import-only. Don't shell-redirect stdout onto
-`MIGRATION.md` — the command already writes the full report there and
-echoes a short summary to stdout, so a redirect onto the same file
-corrupts the report it just wrote.)
-||||||| 4145127
-`modulith` package is import-only. Don't shell-redirect stdout onto
-`MIGRATION.md` — the command already writes the full report there and
-echoes a short summary to stdout, so a redirect onto the same file
-corrupts the report it just wrote.)
-=======
-`modulith` package is import-only. The command writes the report to the
-file itself and prints a short summary; `--output -` prints the report
-instead.)
->>>>>>> 26ac8f8
-||||||| 26ac8f8
-(The `cli` extra installs the `modulith` command's dependencies; the bare
-`modulith` package is import-only. The command writes the report to the
-file itself and prints a short summary; `--output -` prints the report
-instead.)
-=======
 The `cli` extra brings the `modulith` command, and `fastapi` what it needs to
 serve one process per module later on; `modupy` alone is only the library. Then
 name your package, the one you import, in `pyproject.toml`:
->>>>>>> 081e4a9
 
 ```toml
 [tool.modulith]
@@ -89,35 +65,18 @@ report and prints a short summary; `--output -` prints the report instead. It
 never replaces a file that already exists: when
 `MIGRATION.md` (or the `--output` file) is there, it exits with code 1
 naming the file and leaves it unchanged, and `--force` replaces it. Run
-<<<<<<< HEAD
-from the project root without a path, it audits your
-application package: the one `[tool.modulith] package` names, else `src/`
-holding one package, otherwise the one top-level package (`app/`), and that
-package's subpackages are the module candidates.
-||||||| 4145127
-from the project root without a path, it audits your
-application package: `src/` holding one package, otherwise the one top-level
-package (`app/`), and that package's subpackages are the module candidates.
-=======
 without a path, it audits your application package: the one
 `[tool.modulith] package` names, else `src/` holding one package, else the
 one top-level package (`app/`). That package's subpackages are the module
 candidates.
->>>>>>> 26ac8f8
 Loose-script directories without an `__init__.py` (`tools/`, `bin/`) beside
 the package don't count, and tests, docs, scripts, examples, migrations,
 virtualenvs, hidden, build and unreadable directories are ignored when it
 decides. It prints the directory it chose. Pass a directory
 (`modulith audit app`) to audit exactly that directory instead: its
 subdirectories become the module candidates, and a file path is rejected
-with exit code 1. As in `modulith verify`, files directly in the audited
-directory (`main.py`) belong to no module, so their imports are not listed,
-and a `tests/` directory inside a module is checked as part of it. A
-`tests/` directory directly in the audited directory is skipped, a package
-too: `myapp/tests/` is test code, not a module, for discovery and
-`modulith verify` as well. The report
-names files relative to the audited directory, so it can be committed and
-diffed. The report holds:
+with exit code 1. The report names files relative to the audited directory,
+so it can be committed and diffed. The report holds:
 - A proposed module structure based on your folder layout
 - A list of cross-module imports, and how many of them `modulith verify`
   flags: private names, and types that live outside `contracts`. An import
@@ -187,14 +146,6 @@ suite to verify nothing broke. **At this point modupy is doing nothing
 yet — you've just reorganized files.**
 
 ## Step 3 — Generate baseline and add CI verification
-
-If your package has another name than `[project] name`, tell modupy first:
-
-```toml
-# pyproject.toml
-[tool.modulith]
-package = "app"
-```
 
 ```bash
 modulith verify --mode=ratchet --update-baseline
@@ -379,25 +330,12 @@ modulith migrate
 ```
 
 Pass `--url <sqlalchemy url>` to migrate another database, and a revision
-<<<<<<< HEAD
-(`modulith migrate <revision>`) to stop short of `head`. It only upgrades: on a
-database already past that revision it changes nothing and says so. The chain
-creates the outbox tables and also the `broker_*` tables of the database
-broker. It records its revision in its own `modulith_alembic_version` table, so
-it can share a database with your application's Alembic history in
-`alembic_version`.
-||||||| 4145127
-(`modulith migrate <revision>`) to stop short of `head`. The chain creates the
-outbox tables and also the `broker_*` tables of the database broker. The chain
-records its revision in its own `modulith_alembic_version` table, so it can
-share a database with your application's Alembic history in `alembic_version`.
-=======
 (`modulith migrate <revision>`) to stop short of `head`; it only upgrades, so a
 database already past that revision is left as it is, with exit 1. The chain creates the
-outbox tables and also the `broker_*` tables of the database broker. The chain
+outbox tables and also the `broker_*` tables of the database broker. It
 records its revision in its own `modulith_alembic_version` table, so it can
 share a database with your application's Alembic history in `alembic_version`.
->>>>>>> 26ac8f8
+Tables that `Base.metadata.create_all` already made keep their rows.
 
 `alembic revision --autogenerate` proposes to drop every table your metadata
 does not list, and dropping modupy's tables destroys every undelivered event.
@@ -411,18 +349,8 @@ still dropped.
 your project is not protected, and when one of its revisions already drops a
 modupy table.
 
-On MySQL and MariaDB, run `modulith migrate` again after upgrading modupy if
-you already have the outbox tables. Revision `0009` widens their timestamp
-columns from `DATETIME` to `DATETIME(6)`; before it, those servers stored the
-outbox timestamps in whole seconds and rounded a fraction up or down.
-On SQLite, run `modulith migrate` too: revision `0010` adds two indexes over the
-incomplete outbox rows, without which every page of `outbox failing` and
-`outbox dead-letter` reads the completed rows too, and the last page the whole
-table. A table `create_all` makes from this release on has them already; one
-it made before needs `modulith migrate` as well. Postgres needs no change.
-Going back to 0.13.2 after that takes one SQL statement if you run its
-`modulith migrate`; see **Rolling back to 0.13.2** in
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#durable-single-process-outbox-pattern).
+Run `modulith migrate` again after each upgrade of modupy. It does nothing
+when the tables are up to date.
 
 Run each transaction in a `transaction()` block, given your SQLAlchemy
 sessionmaker. The end of the block commits, before the route returns, and an
@@ -522,20 +450,9 @@ listener you have since
 builds. `sqlite_wal = true` switches a SQLite `outbox_url` database to
 WAL journal mode, so readers no longer block a commit. It is off by default, is
 ignored for other databases, persists in the database file, and cannot be used
-<<<<<<< HEAD
-on network filesystems. Any other key in the table is rejected at startup with
-a `ConfigurationError` that lists the valid keys and suggests the closest one. An application that
-binds its own store, as the manual wiring below does, passes these settings to
-`outbox.configure()` as keyword arguments.
-||||||| 4145127
-on network filesystems. Any other key in the table is accepted and ignored. An
-application that binds its own store, as the manual wiring below does, passes
-these settings to `outbox.configure()` as keyword arguments.
-=======
 on network filesystems. Any other key in the table is rejected at startup. An
 application that binds its own store, as the manual wiring below does, passes
 the settings of the first list to `outbox.configure()` as keyword arguments.
->>>>>>> 26ac8f8
 
 The raw Alembic command remains the alternative to `modulith migrate`. modupy
 ships its alembic config *inside* the installed package (your project needs no
@@ -602,47 +519,6 @@ outbox.configure(
 
 The `transaction()` blocks above are the same either way.
 
-<<<<<<< HEAD
-||||||| 26ac8f8
-### Upgrading to 0.11.0: sync bound-method listener ids
-
-A sync `def` method registered as a bound method (`listener(Service().on_order)`)
-now gets the same stored outbox listener id an `async def` method already had:
-`<module package>:<class module>.<ClassName>.<method>`. Before, the
-`<module package>:` prefix was missing. Plain functions, callable instances and
-`functools.partial` keep their ids.
-
-An outbox row stored under the old, unprefixed id no longer matches any
-listener after the upgrade. Drain the outbox first: stop publishing, then let
-the retry sweep deliver (or clear) every pending and failed row for such
-listeners before you deploy. A row left behind is never delivered to the
-method. In a single-process app each sweep logs `no registered listener` and
-counts a failed attempt until the row dead-letters (after 10 attempts by
-default). In a process-per-module worker the sweep skips the row as belonging
-to another worker, so it stays pending with no attempts and no error recorded.
-
-=======
-### Upgrading to 0.11.0: sync bound-method listener ids
-
-A sync `def` method registered as a bound method (`listener(Service().on_order)`)
-now gets the same stored outbox listener id an `async def` method already had:
-`<module package>:<class module>.<ClassName>.<method>`. Before, the
-`<module package>:` prefix was missing. Plain functions, callable instances and
-`functools.partial` keep their ids.
-
-An outbox row stored under the old, unprefixed id no longer matches any
-listener after the upgrade. Deploy the new version with a line that maps each
-old id to the new one, and the sweep delivers those rows:
-
-```toml
-[tool.modulith.outbox_options.renamed_listeners]
-"app.orders.service.Service.on_order" = "app.orders:app.orders.service.Service.on_order"
-```
-
-[Renaming or moving a listener](docs/DEPLOYMENT.md#renaming-or-moving-a-listener)
-says what happens to such rows without it.
-
->>>>>>> 081e4a9
 ---
 
 ## Step 6 (optional) — Process-per-module (when one module needs more CPU)
@@ -725,12 +601,12 @@ listener shapes behave differently:
 
 Keep listeners inside module packages.
 
-Direct cross-module function calls you have left still run, but not where
-they did. A worker imports the module it calls, so the callee runs inside the
-caller's worker, not in the callee module's own worker, and it sees that
-process's copy of the callee's in-memory state: a cache or a setting that the
-callee's own routes change in its worker never reaches the caller. That is the
-cliff `modulith doctor` was warning about. Migrate such calls to events first.
+Direct function calls between modules still run, but not where they did. A
+worker imports the module it calls, so the function runs in the caller's
+worker and sees that process's copy of the other module's in-memory state: a
+cache or a counter that the other module's own worker changes never reaches
+it. That is what `modulith doctor` measures as process-split readiness. Turn
+such calls into events first, or keep the state in your database.
 
 ### Local SHM state and durability
 
@@ -896,356 +772,147 @@ people give it credit for.
 
 ## Upgrading modupy
 
-### Upgrading to 0.11.0: sync bound-method listener ids
+The steps of every release are in the [CHANGELOG](CHANGELOG.md). Start with the
+[upgrade checklist](CHANGELOG.md#upgrade-checklist) of the release you upgrade to.
+This chapter holds what does not fit there.
+
+### From 0.13.2: event values
+
+Read this if you use the outbox or a broker. An event is written as JSON there,
+and a listener gets an object that was built back from it. The JSON of most
+events is unchanged, and 0.13.2 and this release read each other's. Three things
+are different.
+
+**1. Listeners get real objects in more places.** 0.13.2 rebuilt a `list` or a
+`dict` from its annotation, and handed these over as plain JSON:
+
+| Field | 0.13.2 delivered | This release delivers |
+|---|---|---|
+| `Sequence[Item]`, `Iterable[Item]`, `Mapping[str, Item]` with a dataclass `Item` | dicts, read as `event.lines[0]["price"]` | `Item` objects, read as `event.lines[0].price` |
+| `Sequence[Refund \| Charge]` | dicts | `Refund` and `Charge` objects |
+| `Mapping[str, Decimal]`, and the values of a `TypedDict` | `"1.50"` | `Decimal("1.50")` |
+| `collections.abc.Set[int]` | a list | a `frozenset` |
+| a `NamedTuple` | a list | the named tuple |
+| `type Money = Annotated[Decimal, "EUR"]` | `"1.50"` | `Decimal("1.50")` |
+| `list[int] \| list[str]` holding `["1", "2"]` | `[1, 2]` | `["1", "2"]` |
+| `dict[int \| None, str]` with the key `None` | the key `"null"` | the key `None` |
+| `int` holding `1.5` | `1` | `1.5` |
+
+Find the listeners that read such a field and change them. To run one listener on
+both releases while you deploy, let it accept both forms:
+
+```python
+line = event.lines[0]
+price = line["price"] if isinstance(line, dict) else line.price
+```
+
+A single number, date or `Decimal` in a union below such a type, as in
+`Sequence[Decimal | str]`, still arrives as text. Annotate a `list` to keep it.
+
+**2. `publish()` refuses a value that no listener could get back.** It raises
+`TypeError` in the code that published the event, and names the field:
+
+```text
+cannot JSON-serialize shop.contracts.OrderPaid.customer: it is annotated uuid.UUID | None and holds a value of type str, 'nope', which cannot be read back as uuid.UUID | None. Annotate the type it holds, or convert it before publishing (ValueError: badly formed hexadecimal UUID string)
+```
+
+It happens for:
+
+- a value that does not fit its annotation, such as text that is no number in a
+  `Decimal` field. On 0.13.2 most of these failed in the listener's process, but
+  under `X | None` or in a `Sequence` they arrived as text, so you may not know you
+  have them
+- an object of a subclass that has no `@dataclass` of its own
+  (`class Premium(Plan): pass` in a `Plan` field). Add `@dataclass(frozen=True)` to it
+- a `dict` with two keys that become one, such as `"07"` and `"7"` in a `dict[int, X]`,
+  or a `date` and its text
+- an event class whose constructor does not take its stored fields, such as a
+  pydantic model that only accepts aliases (set `populate_by_name=True`)
+- an event that nests lists and dicts more than 200 deep
+
+A value that arrives as another type than it was published, such as a `datetime`
+under `Any`, is sent and logs one WARNING that names the field.
+
+**3. A 0.13.2 process does not understand a few new forms.** While both releases
+run, a listener that is still on 0.13.2 gets
+`{"__modulith_union_type__": "shop.contracts.Charge", "value": {...}}` in place of
+the plain dict for a dataclass in `Sequence[Refund | Charge]`, for an object of a
+dataclass subclass in `Sequence[Item]`, and for a union behind a `type` alias. So
+update the processes that listen before the ones that publish.
+
+#### Check the events that are waiting
+
+Rows and messages that 0.13.2 stored are read as before, except those that hold a
+value from the list in point 2: these fail, and become dead letters. One more case
+needs a look: 0.13.2 did not record the class of a dataclass in
+`Sequence[Refund | Charge]`, so a stored `Charge` arrives as a `Refund` when its
+fields fit one.
+
+To check the outbox before you deploy, install this release in a second virtual
+environment next to your application's dependencies, and run this script with it
+from your project folder. It only reads:
+
+```python
+# check_stored_events.py
+import asyncio
+import sys
+
+from modulith.serializers import JsonEventSerializer
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+sys.path.insert(0, ".")
+
+
+async def main(url: str) -> None:
+    engine = create_async_engine(url)
+    async with engine.connect() as connection:
+        rows = await connection.execute(
+            text("SELECT id, event_type, payload FROM event_publications WHERE completed_at IS NULL")
+        )
+        waiting = rows.all()
+    await engine.dispose()
+    bad = 0
+    for row_id, event_type, payload in waiting:
+        try:
+            print(JsonEventSerializer(allowed_event_types={event_type}).deserialize(payload, event_type))
+        except Exception as error:
+            bad += 1
+            print(f"CANNOT READ {row_id}: {error}")
+    print(f"{len(waiting)} waiting, {bad} cannot be read")
+
+
+asyncio.run(main(sys.argv[1]))
+```
+
+```bash
+python check_stored_events.py postgresql+asyncpg://user:pass@localhost/mydb
+```
+
+If it reports a row, let 0.13.2 finish first: stop what publishes, wait until
+`modulith outbox status` shows `incomplete: 0`, then deploy.
+
+### From a release before 0.11.0: sync bound-method listener ids
 
 A sync `def` method registered as a bound method (`listener(Service().on_order)`)
-now gets the same stored outbox listener id an `async def` method already had:
-`<module package>:<class module>.<ClassName>.<method>`. Before, the
+has the same stored outbox listener id as an `async def` method:
+`<module package>:<class module>.<ClassName>.<method>`. Before 0.11.0, the
 `<module package>:` prefix was missing. Plain functions, callable instances and
 `functools.partial` keep their ids.
 
 An outbox row stored under the old, unprefixed id no longer matches any
-listener after the upgrade. Drain the outbox first: stop publishing, then let
-the retry sweep deliver (or clear) every pending and failed row for such
-listeners before you deploy. A row left behind is never delivered to the
-method. In a single-process app each sweep logs `no registered listener` and
-counts a failed attempt until the row dead-letters (after 10 attempts by
-default). In a process-per-module worker the sweep skips the row as belonging
-to another worker, so it stays pending with no attempts and no error recorded.
+listener after the upgrade. Deploy the new version with a line that maps each
+old id to the new one, and the sweep delivers those rows:
 
-### Upgrading from 0.13.2: JSON event serializer
+```toml
+[tool.modulith.outbox_options.renamed_listeners]
+"app.orders.service.Service.on_order" = "app.orders:app.orders.service.Service.on_order"
+```
 
-**Find these before upgrading.** `serialize` now raises `TypeError`, naming
-the event type and the field, for an event no consumer of this release could
-decode, where 0.13.2 wrote it. The publish fails at the producer instead of
-the row dead-lettering at every consumer. 0.13.2 consumers delivered these
-events to the listener, with the value unchanged:
+[Renaming or moving a listener](docs/DEPLOYMENT.md#renaming-or-moving-a-listener)
+says what happens to such rows without it.
 
-- In an `Optional[X]` field other than `Optional[int]` or `Optional[float]`,
-  a value `X`'s decode rejects: a string that is not a UUID, an ISO
-  `datetime` or an ISO `date`, a non-member of an Enum, a dataclass whose
-  fields `X`'s dataclass does not take, or a string `int()` rejects in an
-  `Optional[list[int]]`. This release decodes `Optional[X]` like `X` (see
-  below), so its consumers raise on such a value.
-- Inside an abstract collection that names no class but Enums and plain
-  types (`Sequence[Status]`, `Sequence[int]`, `Mapping[str, Decimal]`), an
-  item, or a `Mapping` key whose key type is no union, that its type's
-  decode rejects: a non-member of the Enum, a string `int()` rejects (`1.5`
-  or `True` as a `Mapping[int, X]` key), a string that is not a number.
-  0.13.2 consumers delivered the parsed JSON; this release decodes such a
-  collection like a `list` or `dict` (see below), so its consumers raise on
-  it.
-- Under a `type` alias of an `Annotated` type (`type Quantity =
-  Annotated[int, "units"]`), a value that type's decode rejects. This release
-  decodes such a field as the type (see below).
-- A dict two of whose keys would arrive as one: two JSON writes as one
-  string, such as a `UUID` and its string, an Enum member and its value or a
-  `date` and its ISO string, anywhere but directly under `Any` or in a bare
-  `dict` field, where 0.13.2 refused them already, and two float `NaN` keys
-  (each written `"NaN"`) anywhere; or two the key type
-  decodes as one key, such as `"07"` and `"7"` in a `dict[int, X]` (or
-  `dict[Optional[int], X]`), `"1.0"` and `"1"` in a
-  `dict[float, X]` or `dict[Decimal, X]`, a dashed and an undashed UUID
-  string in a `dict[UUID, X]`, or `"01"` and `"1"` in a `dict[int | str, X]`,
-  wherever decode reads the key type: in an abstract collection too,
-  whatever class it names (a `Mapping[int, X]`, a `Mapping[int, Item]` or
-  `Mapping[int, Item | int]` for a dataclass `Item`, a
-  `Sequence[dict[int, Item]]`), and in a `TypedDict` (its `dict[int, int]`
-  field). Such a dict is still sent only under `Any`, `object` or no
-  annotation, or inside an annotated class that is neither a dataclass nor
-  a `TypedDict`, where decode reads no key type.
-  What 0.13.2 consumers delivered, and what this release's consumers do
-  with such a stored row (see below):
-  - Two keys JSON wrote as one string: the dict with one entry, the last.
-    This release's consumers read the row the same way.
-  - Two keys the key type decodes as one, in a concrete `dict` (also inside
-    a `list`, a `tuple`, an `Optional`, a union, a dataclass or another
-    `dict`): the dict with one of the two entries dropped. This release's
-    consumers raise on the row, so it dead-letters: drain such rows before
-    upgrading.
-  - Two keys the key type decodes as one, inside an abstract collection,
-    whatever it names, or a `TypedDict` (a `Mapping`, `MutableMapping`,
-    `defaultdict` or `OrderedDict` field, an `Optional` one, a dict inside a
-    `Sequence` or `Iterable`, a `Mapping` inside a `dict`, a dataclass or
-    `TypedDict` inside a `Sequence`, a `TypedDict` field): both entries, with
-    their string keys. This release's consumers deliver the row the same
-    way, with a WARNING, also where a union in it holds the dict and its
-    other members reject it (`Sequence[dict[int, X] | int]`). Where another
-    member takes the dict as it is (`str` in a `Sequence[dict[int, X] | str]`,
-    or a `dict[str, X]` member), they deliver it the same way without a
-    WARNING, as that member takes any dict the other one rejects.
-- In a field declared as a dataclass, or in an item, a value or a
-  `TypedDict` key declared as one, a value of a subclass of it that
-  `@dataclass` did not decorate itself and that is not marked `@event`,
-  itself or through a base (`class Premium(Plan): pass`). 0.13.2 wrote its
-  subclass tag and its consumers built it, running the subclass's own code;
-  in an abstract collection (`Sequence[Plan]`, `Mapping[str, Plan]`) it wrote
-  the dict of its fields and its consumers delivered that dict, and in a
-  `TypedDict` its consumers delivered the tagged dict. This release's
-  consumers refuse that tag (see below).
-  Decorate such a subclass `@dataclass`, which changes neither its tag nor
-  its fields, before upgrading consumers, so stored rows keep decoding.
-- A string with hour 24 (`"2024-05-06T24:00:00"`) in a `datetime` or `date`
-  field, item or key. 0.13.2 consumers on Python 3.14 delivered the next
-  midnight and those on 3.11 to 3.13 raised; this release's consumers raise
-  on every version (see below).
-- An event that nests lists and dicts more than 200 deep, the event's own
-  dict counted. `serialize` raises `TypeError` for it, naming the event type
-  and the field, or `RecursionError` where encoding it runs out of stack
-  first. For a class
-  that nests itself, 200 is the event and 199 more below it through an
-  `Optional[Node]` field (a dict a level), 99 more through a `list`,
-  `Sequence`, `dict` or `Mapping` of it (a list or dict and the node's dict a
-  level), and 66 more through a `list` or `Sequence` of `Node | int` (a list,
-  the union tag's dict and the node's dict a level). 0.13.2 wrote events as
-  deep as its stack went, up to 714
-  levels on Python 3.11 (about 495 for most shapes) and 993 on 3.12 to 3.14,
-  and its consumers decoded them while their stack lasted, or failed every
-  attempt. Decode sets no limit, so a row 0.13.2 wrote deeper still decodes
-  on this release while the stack lasts, but the event it decodes to cannot
-  be published again. An event 200 deep takes at most 606 frames to encode,
-  and 536 to decode on Python 3.11 (405 on 3.12 to 3.14), so a consumer
-  decodes it with 350 of the default 1,000 frames used, on any Python
-  version and in a process meeting its classes first. A worker hosting
-  several modules does not fail the publish of such an event where it sends
-  one only in case a module in another process listens (when it is not told
-  which events those consume) or to retry a failed listener: it keeps the
-  event for its own listeners and logs one WARNING per event type.
-
-Every 0.13.2 consumer already failed to decode these, which are refused too:
-
-- A non-dataclass event whose `__init__` does not accept its stored attributes
-  by name. One whose `__init__` takes `**kwargs` is still sent, so pydantic
-  events keep working, with field aliases (given `populate_by_name` or
-  `validate_by_name`) and with a `cached_property` already read too. A pydantic
-  event that only takes its aliases is sent and dead-letters, as in 0.13.2.
-- A value its field's type would reject on decode: `Decimal("1.5")` or
-  `"abc"` in an `int` field, a non-member in an Enum field, an unparseable
-  string or a dict in a `datetime`, `date`, `UUID`, `Decimal`, `int` or
-  `float` field, an int, list or bool in a `UUID` field, or a dataclass or
-  dict whose fields its declared dataclass does not take.
-- A dict key its key type would reject on decode, such as `"a"`, or `True`
-  (which JSON writes as `"true"`), in a `dict[int, X]`. Under a union or
-  `Optional` key type, a key none of its members decodes (`"abc"` in a
-  `dict[Optional[int], X]`) is sent and reaches the listener as its string,
-  as in 0.13.2.
-
-Inside an abstract collection that names a class other than an Enum, a
-`TypedDict`, an `Optional[int]` or `Optional[float]` field, under `Any`,
-`object` or no annotation, or in a dict under an annotated class that is not
-a dataclass, which deliver such a value unchanged, it is still sent. A worker
-that several modules share fails the publish of such an event when a module
-in another process consumes it; it no longer keeps the event for its own
-listeners with a WARNING. A publish outside a transaction that the broker
-route refuses, or whose payload exceeds the configured `max_payload_bytes`
-(`broker_options` or `MODULITH_BROKER_MAX_PAYLOAD_BYTES`), now fails before
-any local listener runs, as one inside a transaction did, so a retry does not
-repeat a listener's side effects. Two copies still fail after the listeners,
-as in 0.13.2: one a broker you build in code with a smaller cap of its own
-refuses at the send, and the copy a worker hosting several modules sends only
-to retry a failed listener. That copy is encoded before the listeners, but its
-target, its size and any error encoding it raised (a `BaseException` such as
-`CancelledError` included) are checked only once a listener has failed, so
-they fail that publish after the listeners ran, in place of the listener's
-error, and never a publish whose listeners all succeed; one the JSON wire
-format refuses stays with the worker's listeners, with a WARNING. A
-`KeyboardInterrupt` or `SystemExit` raised while encoding it stops the publish
-at once, before any listener runs. The broker
-copy of a publish outside a transaction is now the event as published: 0.13.2
-encoded it after the local listeners ran, so a listener that changed a
-mutable event changed what other processes received, in the copy a worker
-hosting several modules sends to retry a failed listener too.
-
-Every other event 0.13.2 delivered is still sent, and its bytes are unchanged
-wherever 0.13.2 decoded the value back equal. Upgrade consumers before
-producers: a few shapes that did not survive the round trip on 0.13.2 are
-now written so the new consumer rebuilds them, and a consumer still on 0.13.2
-reads them differently:
-
-- A dataclass subclass instance inside an abstract collection (a
-  `Sequence[Item]` holding a `SpecialItem`) or under a declared class that is
-  not a dataclass (an ABC) now carries the subclass tag that a nested
-  dataclass field already used,
-  `{"__modulith_union_type__": "<module>.<qualname>", "value": {...}}`. A
-  0.13.2 consumer hands its listener that tagged dict instead of the dict of
-  fields. A subclass `@dataclass` did not decorate itself and no `@event`
-  marks is refused under a declared dataclass (see "Find these before
-  upgrading") and still sent untagged under a declared class that is not a
-  dataclass, since no consumer builds it from its tag.
-- A dataclass in a union inside an abstract collection (a `Charge` in a
-  `Sequence[Refund | Charge]` or a `Mapping[str, Refund | Charge]`), and a dict
-  in one whose union names a dataclass (`Sequence[Item | dict]`), now carries
-  the tag of its member, as in a `list`:
-  `{"__modulith_union_type__": "<module>.Charge", "value": {...}}`. A 0.13.2
-  consumer hands its listener that tagged dict instead of the dict of fields.
-- In a union of members of one class, such as `list[int] | list[str]`, the
-  tag names the member the items match, so `["1", "2"]` is tagged
-  `list[str]`. A 0.13.2 consumer then decodes it as `["1", "2"]` instead of
-  `[1, 2]`, and `["a"]` instead of failing.
-- A value under a `type` alias of an `Annotated` union (`type Reply =
-  Annotated[Accepted | Refused, "reply"]`) now carries the tag of its member,
-  as under the union itself, which 0.13.2 wrote without one. A 0.13.2 consumer
-  hands its listener the tagged dict.
-
-Rows already stored decode as before, except:
-
-- A field declared through a `type` alias of an `Annotated` type
-  (`type Money = Annotated[Decimal, "EUR"]`) decodes as that type, where 0.13.2
-  delivered the parsed JSON (`"1.50"`).
-- An abstract collection's elements decode by their annotation
-  (`Sequence[Item]` or `Iterable[Item]` as `Item` instances, `Sequence[int]`
-  holding `["7"]` as `[7]`, `Mapping[str, Decimal]` or
-  `DefaultDict[str, Decimal]` values as `Decimal`, `Set[int]` as a
-  `frozenset`), and a `TypedDict` field's values by
-  its annotations, where 0.13.2 delivered the parsed JSON. Where the
-  annotation names a class other than an Enum, a stored value whose elements
-  do not decode that way, such as a subclass 0.13.2 wrote untagged into a
-  `Sequence[Base]`, is still delivered as parsed JSON, with one WARNING per
-  annotation; any other abstract collection raises on it, like a `list`,
-  except on two keys its key type decodes as one (see below).
-- A `date` field holding a `datetime`, and an Enum whose member values JSON
-  lacks, now decode where 0.13.2 raised.
-- A nested subclass tag that two imported subclasses carry now decodes where
-  0.13.2 raised `ValueError` ("carried by 2 subclasses"), as the one its
-  module binds under its qualname, or else as the only one left after one
-  garbage collection. A class `@dataclass(slots=True)` replaced is never
-  built, so a `@dataclass(slots=True)` subclass decodes with no gc cycle
-  (0.13.2 raised until one ran), also one that something keeps the replaced
-  class alive for, where 0.13.2 raised even after a gc cycle: a base that
-  keeps a registry of its subclasses, or, on Python before 3.14, a method
-  calling zero-arg `super()`. After a redefinition or
-  `importlib.reload` the newest class decodes, even for a payload an older
-  one wrote (0.13.2 raised even after a gc cycle). Several live classes,
-  none bound there (a class a function defines, made twice and both kept),
-  still raise.
-- A `datetime` or `date` string with hour 24 raises `ValueError` on every
-  Python version, so the consumer dead-letters the row, where a 0.13.2
-  consumer on Python 3.14 delivered the next midnight (on 3.11 to 3.13 it
-  raised too). In a key of a union key type such as `dict[datetime | str, X]`
-  it stays its string on every version.
-- An `int` field holding `1.5` decodes as `1.5`, where 0.13.2 truncated it to
-  `1`, and a fixed-length tuple keeps items past its declared length, where
-  0.13.2 dropped them.
-- An untagged union value (a row stored before union tags) decodes as a
-  member that takes it unchanged before one that would parse it: `int | str`
-  keeps `"7"` a string and `list[int] | list[str]` keeps `["1"]`, where 0.13.2
-  made them `7` and `[1]`. A `list[str]` value that 0.13.2 tagged `list[int]`
-  (it always named the first member of one class) decodes as `["1", "2"]`
-  instead of `[1, 2]`. An untagged value no member decodes raises instead of
-  reaching the listener raw.
-- An untagged union value is built once, as the member decode picks for it
-  before it builds any object, though picking can run a class hook such as
-  an Enum's `_missing_`. When that member's own `__post_init__` or
-  `__init__` refuses it (raises `ValueError`, `TypeError` or
-  `ArithmeticError`), no other member is tried, where 0.13.2 built the next
-  one. Inside an abstract collection, whose union items 0.13.2 wrote with no
-  tag, or a `TypedDict` in a row written without union tags, the
-  collection reaches the listener as its parsed JSON, as 0.13.2 delivered
-  it, with a WARNING logged once per annotation per process, naming the
-  annotation. Anywhere else the consumer raises that error and dead-letters
-  the row, whichever writer left the tags out: a row stored before 0.9.0,
-  which wrote none (drain such rows on 0.13.2 before upgrading), or one
-  written by hand or by another producer.
-- A dataclass 0.13.2 wrote as an item of a union inside an abstract collection
-  has no tag, so it decodes as the first member its fields fit: a stored
-  `Charge(amount)` in a `Sequence[Refund | Charge]` arrives as a `Refund` when
-  `Refund`'s other fields have defaults, where 0.13.2 delivered the dict of its
-  fields. Declare the member with the fewest fields first, or drain such rows
-  on 0.13.2 before upgrading consumers if two members have the same fields.
-  Rows this release writes carry the class.
-- A value under `Optional[A]` or `A | None`, `A` an alias of a union, in a
-  dataclass field or a `list`, `tuple`, `dict` or `TypedDict`, decodes as the
-  member its tag names, where 0.13.2 raised `ValueError` ("names no
-  member"), so the row dead-lettered, and a `TypedDict` got the tagged dict.
-  `serialize` writes the bytes 0.13.2 wrote, so once consumers run this
-  release, `modulith outbox retry <event-id>` delivers such dead-lettered
-  rows. A 0.13.2 consumer still reads these rows as it did.
-- A value under an alias of a union that reaches itself with no container in
-  between (`type Hole = Hole | None`) in an abstract collection or a
-  `TypedDict`, which 0.13.2 delivered as parsed JSON, raises `RecursionError`
-  naming the alias. `serialize` refuses such a value the same way, except a
-  few it writes without reading the alias again (`5` under
-  `type X = X | int` in a `TypedDict` item), which decode then refuses.
-- The `"null"` key of a `dict[Optional[int], X]` (a `None` key, as JSON
-  writes it) decodes as `None`, where 0.13.2 delivered the string `"null"`.
-- A key a `Decimal` member of a union or `Optional` key type cannot parse
-  decodes by the next member, or as `None` for `"null"`, where 0.13.2 raised:
-  `"bogus"` in a `dict[Decimal | str, X]` as the string, the `None` key of a
-  `dict[Optional[Decimal], X]` as `None`.
-- An `Optional[X]` field decodes like an `X` field, and a `Sequence[Status]`
-  like a `list[Status]`, so a value the consumer cannot decode, such as an
-  Enum value or a nested field it does not know yet, fails to decode, so the
-  consumer dead-letters it, instead of reaching the listener as a `str` or
-  `dict`. Deploy consumers that know a new Enum member or field before
-  producers that send it.
-- A concrete `dict` whose keys its key type decodes as one key (`"07"` and
-  `"7"` in a `dict[int, X]`, also inside a `list`, a `tuple`, an `Optional`,
-  a union, a dataclass or another `dict`) raises `ValueError` naming both,
-  so the consumer dead-letters the row, where 0.13.2 delivered the dict with
-  one entry dropped. In any abstract collection (a `Mapping[int, X]`, a
-  `Sequence[dict[int, X]]`, a `Sequence[dict[int, X] | int]`) or a
-  `TypedDict`, such a row is delivered as its parsed JSON, both entries with
-  their string keys, as 0.13.2 delivered it, with one WARNING per
-  annotation; where a union member there takes the dict as it is (`str`, a
-  `dict[str, X]`), the same way but with no WARNING.
-- A nested subclass tag naming a class that `@dataclass` did not decorate
-  itself and that is not marked `@event`, itself or through a base, raises
-  `TypeError` before any of the class's code runs, with `allowed_event_types`
-  or without, so the consumer dead-letters the row, where 0.13.2 built the
-  subclass. Decorating the subclass `@dataclass` makes such rows decode.
-  Inside an abstract collection that names a class other than an Enum, or a
-  `TypedDict`, such a row is delivered as parsed JSON, with one WARNING per
-  annotation, instead.
-
-A `JsonEventSerializer` without `allowed_event_types` now refuses, with
-`TypeError`, an `event_type` in a standard-library module before importing
-it, a class the standard library defines that another module re-exports, and
-a class that is neither a dataclass nor marked `@event`, before calling it.
-A subclass of a dataclass that is not decorated `@dataclass` itself counts as
-neither unless a base is marked `@event`. Mark a plain-class event `@event`,
-as the README asks, or list it. A nested subclass tag passes the same check,
-with `allowed_event_types` or without, since the allowlist names event types
-only (see above). An event in
-a top-level package named like a standard-library
-module (see `sys.stdlib_module_names`) must be listed in
-`allowed_event_types`, which production deployments should set anyway; the
-framework's own outbox and process-per-module worker always set it.
-
-### Upgrading from 0.13.2: a `tests` package is no longer a module
-
-A `tests` or `test` package directly in the application package
-(`myapp/tests/__init__.py`) is now test code, not a module. Discovery no
-longer imports it at startup or gives it a worker under
-`topology = "processes"`, `modulith verify` no longer checks its imports,
-and `modulith audit`, `modulith docs` and `modulith extract` skip it. A
-module that is really named `tests` or `test` stops being one: its
-`@listener` functions no longer register, its `_manifest.py` is not read
-and its routes are not served. Rename it before you upgrade. After the
-upgrade, discovery logs one WARNING naming a `tests` or `test` package that
-holds a `_manifest.py`, a `@listener` or an `APIRouter`. A `tests/`
-directory inside a module is unchanged: it is part of that module.
-
-### Upgrading from 0.13.2: shapes `use-contracts` no longer flags
-
-`use-contracts` no longer flags a few rare shapes that 0.13.2 flagged, where
-FastAPI calls nothing for the type or refuses the route, because verify
-reads every name whatever the order of statements and does not run the
-app's code. Check these by hand if you relied on 0.13.2 for them:
-
-- On every Python version: a `@dataclass` with an
-  `Annotated[Gadget, Depends()]` field that no route uses as a dependency; a
-  model base that a class decorator replaces with a plain class; a model's
-  field naming a marker (`Annotated[Gadget, S()]`) that the module, or the
-  function defining the model, imports only after the `class` statement; in
-  a `from __future__ import annotations` file, a marker rebound by a function
-  that only another file calls (`global Depends`), or by the function around
-  the one that defines the model; a marker appended to `__all__` after a
-  module in an import cycle star-imported it.
-- On Python 3.13 and older: a marker imported after the endpoint, `__init__`
-  or model field that names it, at module level, in a class body or in the
-  function defining the route; a stdlib dataclass's or `NamedTuple`'s field
-  naming a marker imported after the class; with FastAPI before 0.163, a
-  `field` that only `from fastapi.params import *` would bind.
+---
 
 ## Getting help
 

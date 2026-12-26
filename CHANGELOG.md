@@ -9,252 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-<<<<<<< HEAD
-**Upgrading from 0.13.2?** The [checklist](#upgrade-notes) has every step. Most projects need these:
+**Upgrading from 0.13.2?** This is what most projects need. The [upgrade checklist](#upgrade-checklist) at the end of this section has every step, and the way back.
 
-1. Run `modulith verify`: it can report errors that 0.13.2 passed.
-2. Compare your event fields with [the shapes that changed](MIGRATION_GUIDE.md#upgrading-from-0132-json-event-serializer), and let 0.13.2 deliver the stored events this release cannot read. Then upgrade consumers before producers.
-3. Fix the `broker_options` keys and `MODULITH_BROKER_*` variables that startup now refuses.
-4. Percent-encode `@`, `/`, `?`, `#` and `[` in the user names and passwords of connection URLs.
-5. On SQLite, run `modulith migrate`.
-6. Behind nginx on the same host, set `FORWARDED_ALLOW_IPS=127.0.0.1`.
-7. Add `--force` to scripts that regenerate `k8s-manifest` or `openapi` files.
+1. Install it in a branch and run `modulith doctor`. It exits 1 and names the fix when your app would not start.
+2. Run `modulith verify` without `--mode=ratchet`. It finds more than before, above all listeners that never run because nothing imports their file.
+3. Run your tests. A `@listener` that could never run, and a `publish()` of something that is no event, now raise.
+4. If you use the outbox or a broker, look for event fields annotated `Sequence`, `Mapping`, `Set` or `TypedDict`: listeners get `Line` objects where they got dicts.
+5. If you use the outbox, run `modulith migrate`. On SQLite it adds two indexes.
+6. Update the processes that listen to events before the ones that publish them, and add no field to an event in the same deploy.
+7. If nginx runs on the same host as `modulith run --topology processes`, start modupy with `FORWARDED_ALLOW_IPS=127.0.0.1`.
 
-||||||| 26ac8f8
-=======
-### Upgrade notes
-
-There is no migration to run. Check these before you upgrade:
-
-- Boundary checks in CI: `modulith verify` finds more, so a green check can turn red. New errors are a file with listeners that nothing imports (`listener-not-imported`), a private name or a type read off a module (`from myapp import orders`, then `orders._orders`), a package without any module, and, with `auto_discover = false`, everything, because no module was looked at before. Fix what the message names, accept one line with `# modulith: ignore[<rule>]`, or take today's findings into the baseline with `modulith verify --update-baseline`. With `--fail-on-warnings`, the new warnings count too, such as `missing-init`. `strict_boundaries` only logs what it did not see before, so an app that starts keeps starting
-- Baseline: once everyone on the project has upgraded, run `modulith verify --update-baseline` and commit the file. The old format still works but accepts more than it should, and 0.13.2 rejects the new one
-- Scripts and pipelines: these commands now exit 1 where they exited 0: `modulith doctor` when the app would not start or cannot reach its database or broker, `modulith outbox retry` and `dead-letter --retry-all` when a listener failed again, `modulith migrate <revision>` on a database already past it, and `modulith dev --isolate` with `--topology single`. `modulith broker` commands that cannot reach the broker exit 1 instead of 2. The output of the two retry commands changed as well, and `outbox.force_retry()` returns `"failed"` instead of `"retried"` for a listener that failed again
-- `publish()` raises `TypeError` for what could never be delivered: a class or `None`, a dict or another builtin value, and, with the outbox or a broker, an event class defined inside a function or an event whose stored form cannot be read back. Fix the call or the field the message names
-- `@listener` refuses a handler that no event could ever run, such as `@listener(OrderCreated)`, a `yield` in the body, `event: object` or a second required parameter. The module stops importing until you fix it, so run your tests before you deploy
-- `bind_session()` raises in a `def` dependency with `yield`, where it never worked, and for an object that cannot take a row, such as a connection or a sessionmaker. `bind_session(None)` still steps out of a binding. Use `transaction()` in the route, or an `async def` dependency
-- Event fields annotated `Sequence`, `Mapping`, `Iterable`, `Set`, `NamedTuple`, `TypedDict` and the like reach a listener behind the outbox or a broker with their contents rebuilt. Change a listener that read `line["price"]` from a `Sequence[Line]` to `line.price`. If such a field holds a union, as in `Sequence[Decimal | str]`, update the workers that listen before the ones that publish: a `Decimal` in it is now stored with its type, as `{"__modulith_union_type__": "decimal.Decimal", "value": "1.5"}`, and 0.13.2 hands that dict to the listener
-- Add no field to an event in the deploy that upgrades modupy: a process still on 0.13.2 cannot read an event with a field it does not declare, even one with a default. From this version on, such a field is ignored with a WARNING
-- `redis-streams` broker: a worker runs up to 10 listeners at once instead of one. If a module's listeners must not overlap, set `dispatch_concurrency = 1` under `[tool.modulith.broker_options]` and run one worker for it
-- Process per module: a worker receives the `Host` the client sent, so `request.base_url` is the public address. If you build links from it, let only your own host names through your ingress. On Linux and macOS, a process that a worker started and left running now ends once that worker is gone, on a stop, a crash or a reload. Start one that must outlive its worker with `subprocess.Popen(..., start_new_session=True)`
-- Kubernetes and extracted services: run `modulith k8s-manifest` and `modulith extract` again. The new files carry the timeouts that stop occasional 502s behind a load balancer, and the outbox settings of your `pyproject.toml`, which manifests left out. In a pod they win over the same variable in the Secret, so change them in `pyproject.toml` and generate again
-- Kubernetes pods, extracted services and workers you start by hand send every event they publish to the broker, also one that only their own module listens to, because somebody else may listen to it. While the broker is down, such a `publish()` outside a transaction now raises after the module's own listeners have run, and a caller that tries again runs them again. Set `MODULITH_REMOTE_EVENT_TYPES` on them to the events that others listen to, or to an empty string, and every other event stays in the process. Workers of `modulith run` know this by themselves
-- Your own Alembic: the `postgres` and `database` extras now need Alembic 1.18 or newer, the first version that loads the plugin which keeps modupy's tables out of `--autogenerate`. Raise a lower pin of your own. Look for `op.drop_table('event_publications')` in revisions you already generated and delete it before they run on another database
-- `modulith doctor` no longer writes or reads its cache `.modulith-schemas.json`; delete that file. To be warned of changes that stored events cannot survive, run `modulith events --update-schemas` and commit `.modulith-event-schemas.json`, if you use the outbox or a broker
-- Tests: a `scenario` that never calls `.within()` fails instead of passing unseen, `modulith_module(mock_modules=[...])` refuses a name no module has, and `@pytest.mark.modulith_isolated` tests now get the options in `addopts`, such as `-W error`. A test that lists every published event can see more of them, because listeners of modules imported before the fixture are no longer dropped. If the top of `conftest.py` changes the FastAPI app itself, as with `app.dependency_overrides[...] = ...`, move that into a fixture: a `modulith_app` test that imports the application gets a new `app`. Settings that `conftest.py` changes still apply
-- Log filters and alerts: the lines for a failed listener, a delivery's `last_error` and the serializer's errors start with the exception's type or name the event, and the supervisor relays a worker's line without repeating its level. With one process per module, the proxy's access line ends with the worker that answered, `200 OK (orders)`, most other lines of a request, a start and a stop are at DEBUG, and a module that is still starting answers 503 where it answered 502. A failed broker delivery is logged by `modulith.adapters.shm`, `modulith.adapters.db` or `modulith.consumer`, no longer by `modulith.runtime`
-- `modulith docs`: the first run changes every page, since each now ends with a comment that lets a later run delete the page of a removed module
-
->>>>>>> 081e4a9
 ### Added
 
-<<<<<<< HEAD
-- `modulith init NAME [DIR]` writes a runnable starter project into a new `./NAME`, or into `DIR` (`modulith init myapp .` for the current directory, such as a fresh repository): the quickstart example (`examples/quickstart`) under your package name, with its three modules, two events, FastAPI app and tests, `[tool.modulith] package` set so a test may publish an event itself, and no database or broker to set up, plus a `.gitignore` and the AI skill below (an existing `.gitignore` or skill install is kept). It then prints the commands that install, test and run it. `--empty` leaves out the sample modules, `--install` creates `.venv` with the dependencies (`uv sync` when uv is on `PATH`, else pip), `--ci github` adds a GitHub Actions workflow that runs `modulith verify`, pytest and ruff, and `--no-skill` skips the skill. It refuses a name that is not a lowercase package name, is already importable, such as `modulith` or `json`, or is one of its dependencies, such as `modupy`, and never overwrites: an existing `./NAME`, or a `DIR` that already holds a `pyproject.toml`, `NAME`, `tests`, the workflow or a file where one of the project's directories goes, is refused before anything is written
-- `modulith add module NAME` adds a module to your project: its package with a router and one route, a test that requests it, and the router's import and `include_router(..., prefix="/NAME")` in your package's `main.py`, the import placed where ruff sorts it. Without a `main.py` that builds `app = FastAPI(...)`, such as an app from a factory, it prints the two lines to add instead, and the test serves the router on an app of its own. It never overwrites an existing module or test file
-- `modulith skill install` gives AI coding assistants a working knowledge of modupy. The wheel now ships an Agent Skill, a `SKILL.md` with reference files in the format Claude Code, Codex, Cursor, Gemini CLI, GitHub Copilot and OpenCode read, and the command copies it to `.claude/skills/modupy` and `.agents/skills/modupy` next to your `pyproject.toml`. `--user` installs it under your home directory for every project, and `--dir PATH` (repeatable) names other skills directories. Running it again after an upgrade replaces the skill with the new version's. It never overwrites a `modupy` that is not this skill: a symlink, a file or another skill's directory there is refused before anything is written. `modulith init` installs it in the projects it starts
-- `modulith outbox status` prints `no listener:`: the pending rows, per listener id, whose listener no module registers as it is imported (a listener registered later, such as in the app's lifespan, is listed too, with a note). A process-per-module worker also logs a WARNING, at most once a minute, for such rows of a module it hosts whose listener code is gone. Details: the paragraph "`status` also prints `no listener:`" in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#durable-single-process-outbox-pattern).
-
-### Changed
-
-- `modulith verify` reads a use of a module by attribute as the import it amounts to: after `import myapp`, `myapp.inventory._internal.secret()` is checked like the matching `from ... import`, also through a name assigned a module, `getattr(myapp, "inventory")` or a quoted annotation. A runtime `myapp.inventory.reserve()` then counts for cycle detection and `own-process-import`, and `modulith extract orders` is blocked instead of writing a service that fails with `AttributeError`. Rules: [SPEC.md §8.2](SPEC.md#82-the-ast-based-verifier).
-- A `tests` or `test` package directly in the application package (`myapp/tests/`) is test code, not a module: discovery does not import it or give it a worker, and `verify`, `audit`, `docs` and `extract` skip it. A module really named `tests` or `test` loses its listeners, manifest and routes: rename it before upgrading.
-- `modulith audit` proposes the modules `modulith verify` would check, looked up in the audited tree rather than on `sys.path`: files directly in the audited package (`main.py`) belong to no module, and a `tests/` directory goes with its module, or is skipped at the top. Scores change: the quickstart audits 100/100 (was 60/100), and a coupled src layout that is not installed no longer reads 100/100.
-- A state directory (the SHM broker's, or the per-user one modupy picks) is refused at startup when a directory above it is owned by anyone but the user modupy runs as or root, or a Linux POSIX ACL entry lets another user or group write to one (`getfacl` lists them), since that owner could swap it; 0.13.2 checked only the mode bits. The error names the directory and what to change, or the setting that moves the state (such as `MODULITH_BROKER_STATE_DIR`).
-- The process-topology proxy trusts `X-Forwarded-For` and `X-Forwarded-Proto` only from the addresses in `FORWARDED_ALLOW_IPS` (none when unset); 0.13.2 trusted 127.0.0.1, so any client on the host could set the client address and scheme workers see. Behind nginx on the same host, set `FORWARDED_ALLOW_IPS=127.0.0.1` on the `modulith run` process, or workers see the proxy as the client and `http` as the scheme.
-- Under `own_process`, when the JSON wire format refuses an event a module in another process consumes, a worker hosting several modules fails the publish with a `TypeError` naming the event type and the nearest field, before any of its listeners runs. 0.13.2 kept the event for the worker's own listeners, with a WARNING.
-- An event nested more than 200 deep that a worker hosting several modules sends only in case a module in another process listens (when the worker is not told which events those consume) or to retry a failed listener is not sent: the publish succeeds, only that worker's listeners get the event, and one WARNING per event type is logged. 0.13.2 sent it while its stack lasted.
-- Outside a transaction, the broker copy of a publish is the event as published, encoded before any local listener runs. 0.13.2 encoded it after the listeners, so a listener that changed a mutable `@externalized` event changed what other processes received. Publish a new event for such a change.
-- Every serialization refusal names the event type in full and, where there is one, the nearest field.
-- Without `allowed_event_types`, `deserialize` builds as the event only a class that `@dataclass` decorated itself or that `@event` marks, itself or through a base, and refuses any other with `TypeError` before any of its code runs. Before upgrading consumers, mark plain-class events `@event` or list them; an undecorated dataclass subclass needs `@dataclass`, `@event` or the allowlist as the event type, and `@dataclass` or `@event` in a field (neither changes its tag or fields).
-- `serialize` refuses a value of a subclass that neither `@dataclass` decorated itself nor `@event` marks (`class Premium(Plan): pass`) wherever its dataclass base is the declared type, since no consumer of this release builds it. 0.13.2 sent it, and its consumers built it or got a dict. Under a declared class that is not a dataclass it is still sent as a dict.
-- Consumers decode an abstract collection's items and a `TypedDict`'s values by annotation, where 0.13.2 delivered parsed JSON (`Sequence[Item]` items as `Item`, `["7"]` in `Sequence[int]` as `[7]`, `Decimal` values, `Set[int]` as `frozenset`). An `int` field's `1.5` stays `1.5`, a fixed tuple keeps extra items, an untagged `int | str` `"7"` stays a string, and a `dict[Optional[int], X]`'s `"null"` key is `None`. Listeners written for 0.13.2's dicts need updating; see [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md#upgrading-from-0132-json-event-serializer).
-- An untagged union value (an abstract collection's item, which `serialize` writes with no tag, or any value in a row written without union tags: stored before 0.9.0, hand-written or from another producer) is built once, as the member decode picks for it before it builds any object, though picking can run a class hook such as an Enum's `_missing_`. When that member's own `__post_init__` or `__init__` then refuses it, no other member is tried, where 0.13.2 built the next one: an abstract collection or `TypedDict` reaches the listener as its parsed JSON, as 0.13.2 delivered it, with one WARNING per annotation per process, naming the annotation, and anywhere else the error propagates, so the consumer dead-letters the row. Two classes with the same fields that only their own code tells apart are told apart by their tag in a `list`, a `dict`, a `TypedDict` or a union field.
-- Encoding an event takes less time than in 0.13.2 in more than 250 of the 270 cases measured (90 shapes on Python 3.11, 3.13 and 3.14): a flat event 0.15 to 0.5 times 0.13.2's time, a `list`, `tuple` or `dict` of 100 dataclasses of its declared class 0.05 to 0.12 times, and a `Sequence` or `Mapping` of the class it names 0.4 to about 1.0 times. An abstract collection's item of a class it does not name can take longer, as each is now checked against its annotation: an `int` in a `Sequence[float]` or `Mapping[str, float]`, a `datetime` in a `Sequence[date]` or a dataclass or `UUID` subclass instance up to 1.7 times on 3.11 and 1.4 on 3.13 and 3.14, and a `str` Enum member in a `Sequence[str]` 3.3 to 3.6 times on 3.11, 1.1 on 3.13 and as long as 0.13.2 on 3.14. Shapes not measured can differ.
-- modupy requires pluggy 1.4 or newer (was 1.3): with 1.3, bootstrap failed with `AttributeError` whenever a plugin was disabled.
-- The `postgres` extra requires psycopg 3.3.9 or newer (was 3.1): with older psycopg, a cancel during the new connection test raises `ProgrammingError: can't change 'autocommit' now` instead of cancelling. If you pin psycopg lower, upgrade or set `pool_pre_ping = false`.
-- The `test` extra requires pytest-asyncio 0.23.4 or newer (was 0.23): 0.23.0 to 0.23.3 install beside pytest 8 and 9, where they crash collecting a test package.
-- The `database` extra allows cryptography 51 (`<52.0`, was `<51.0`).
-- `modulith k8s-manifest` and `modulith openapi` refuse to replace an existing `--output` file unless `--force` is given, so scripts that regenerate one need it. 0.13.2 overwrote it.
-
-### Fixed
-
-#### Verifier and tooling
-- `use-contracts` reads as a runtime use of a type, not a type use, each class FastAPI builds for a route parameter: `Depends(Svc)` in `Annotated[...]` metadata, `Annotated[Svc, Depends()]`, `svc: Svc = Depends()`, `Security()`, a generic model (`Page` in `Page[Item]`) and the fields of a dependency class. An `Optional`, a union or a class quoted inside the annotation still counts as a type use. Exact rules: rule 4 in [SPEC.md §8.1](SPEC.md#81-the-default-rules).
-- `from myapp.inventory import __version__` and `import myapp.inventory.__main__` are no longer `no-internal-imports` errors: a `__dunder__` name is not private.
-- A submodule name matches by exact case, as the import system does, so `from pkg import Item` beside `item.py` is an attribute import on a case-insensitive filesystem too.
-- A contracts module discovery skips (a single `contracts.py`, or a directory without `__init__.py`) is checked: importing an application module from it breaks `contracts-is-sink` and closes cycles.
-- A `.py` file `modulith verify` cannot read or parse (a dangling Emacs lock file, no read permission, source nested too deep) is a `parse-error` violation instead of a crash with exit code 2; `audit`, `docs` and `doctor` count it as a parse failure, and `extract` lists it as a blocker. A directory named like `legacy.py/` no longer crashes `verify`.
-- `modulith doctor` on a database whose outbox tables were never created says a table is missing and to run `modulith migrate`, instead of `check raised:` with the SQL statement.
-- `modulith docs` draws the event flows of modules without a manifest from their `publish(...)` calls and listeners (0.13.2 drew none for the quickstart), and names an event by its own class, also when it is imported under another name, passed as `publish(event=...)` or named in a quoted annotation. A module's canvas lists only the event classes it publishes.
-- `modulith openapi` prefixes a `$ref` under a response header, an encoded property or a component named `x-…`; 0.13.2 took it for a specification extension and left it dangling.
-- A plugin's `wrapper=True` hookimpl on an observe hook that raises no longer stops the listener and fails `publish()`.
-- Under `topology = "processes"`, `modulith run` no longer hangs when a module's import calls `sys.exit()` while another module's import left a thread running.
-- `modulith verify` and `modulith doctor` warn when they discover no module.
-- `modulith docs` and `modulith audit` read module subpackages named `build`, `dist` or `venv`, and skip a virtualenv inside a module.
-
-#### CLI and configuration
-- The broker store line and `modulith migrate`'s success line mask the user name and the whole query and fragment (`postgresql+psycopg://***@db.example.com:5432/app?***`); 0.13.2 showed the user name, every query value not named like a secret (such as `access_key`) and the part of a password after a raw `@`.
-- A connection URL its driver would misread fails at startup, naming the setting but not the URL: in one line with exit 1 from every CLI command and from a worker run by plain uvicorn, with uvicorn's traceback from an app run by plain uvicorn, and naming the class from a `DatabaseBroker` or `RedisStreamsBroker` built in code. In 0.13.2 the driver reached the wrong host and printed part of the password or a secret query value (`failed to resolve host 'SECb@127.0.0.1'`). Which URLs: Connection URLs under Upgrade notes.
-- A worker run by plain uvicorn (`uvicorn modulith._worker:create_app --factory`, as `modulith extract`'s Dockerfile runs it) refuses in one line with exit 1 a durable outbox it can't bind and a broker URL its bootstrap can't use, where 0.13.2 printed a traceback; errors from the application's modules or plugins keep theirs.
-- A Redis URL redis-py can't parse is one line with exit 1 that quotes no part of the URL, not a traceback; for "Invalid IPv6 URL" it says to percent-encode `[` and `]` in the user name and password.
-- A database name written with `%40` for an `@` works on SQLAlchemy 2.0 as on 2.1; on 2.0, 0.13.2 passed it on undecoded (`database "app%40db" does not exist`).
-- `modulith migrate` reports a failure, a missing driver included, in one line, with the lock hint for a SQLite lock, and migrates a `mysql+asyncmy` URL through `mysql+pymysql`.
-- `modulith k8s-manifest` accepts a database broker URL with a raw `[` or `]` in its password, as the broker does; 0.13.2 exited 2 with `ValueError: Invalid IPv6 URL`.
-- `modulith run` and `modulith dev` with `--topology single` run the app in one process even when `pyproject.toml` sets `topology = "processes"`; 0.13.2 printed the single-process banner while the app booted the process topology.
-- Under the single topology, `modulith run` refuses invalid `--workers` JSON and warns about the process-only flags it ignores.
-- `--port` outside 0-65535 exits 1 with a message before anything starts.
-- The store commands (`modulith outbox …`, `modulith broker dead-letter`) report in one line with exit 1, not a traceback: a database that refuses connections, an asyncpg URL with `sslmode` (saying asyncpg takes `ssl=require`), an outbox never migrated (saying to run `modulith migrate`), a locked SQLite or SHM store and, on `redis-streams`, a Redis timeout. Run as a database user without privileges on modupy's tables, they and `modulith doctor` report the database's refusal in a line or a few, where 0.13.2 printed a long traceback (and the store commands exited 2). Under the process topology a `redis://` broker URL with no broker named asks for `redis-streams`.
-- `modulith doctor`: a check that raises reports its error and where it was raised, with the traceback only at `--log-level debug`. Doctor no longer fails in a folder it cannot write, and reports a schema cache that is not an object as corrupt.
-- A misspelled `broker_options` key for a built-in broker, or a misspelled `MODULITH_BROKER_*` variable, stops startup with a hint naming the closest key, instead of being ignored; correct or remove each one the error names.
-- `modulith migrate` leaves alone an application's own `alembic_version` row whose revision id matches one of modupy's (such as `0001_initial`), also beside tables `create_all` made. 0.13.2 took such a row for its own: it moved the row into `modulith_alembic_version` and dropped the application's `alembic_version` table if no other row was left, then failed if the outbox tables did not exist yet (on Postgres, rolling the move back). If you ran `modulith migrate` on 0.13.2 in a database your application migrates with Alembic, check that its `alembic_version` table still holds your revision. `modulith migrate` also adopts outbox tables `create_all` made, keeping their rows, where 0.13.2 failed.
-- `modulith outbox purge` checks `--older-than` before it connects, and refuses an age that reaches before year 1 instead of crashing.
-
-#### Outbox
-- An outbox row whose timestamp or attempt count another writer stored in a form the SQL store cannot read (such as `2026-02-30` as text on SQLite, a zero MySQL date, or `infinity` on Postgres) no longer makes every sweep fail or sits undelivered, and no longer breaks the `outbox failing` and `outbox dead-letter` listings or its archiving. Such a timestamp reads as unset and such a count as 0; see **Values another writer stored** in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#reference-outbox-details).
-- `outbox retry` delivers a dead-lettered row that still carries a claim, and one the SQL store dead-lettered before `dead_letter_after_attempts` was raised past its count. 0.13.2 said another dispatcher held the row and exited 1 (for the second, under the default `lease` strategy), and the sweep never took the second.
-- On SQLite, `outbox failing` and `outbox dead-letter` no longer skip rows that share a publish time another writer stored in a shorter form than the store's (no fraction, as `CURRENT_TIMESTAMP` writes, or fewer than six fractional digits).
-- A listener that raises `CancelledError` itself counts as a failed attempt, and no longer ends the outbox retry loop, a sweep, or a broker consumer's poll loop.
-- The outbox dispatch span always ends, also when `stop()` cancels the listener or recording its failure fails.
-- A failed duplicate delivery no longer brings back a row the `delete` or `archive` completion mode removed. `outbox.configure()` warns when the store can still do so: when it has no `record_attempt` method and the claim strategy is `none`, or `lease` with no `claim_batch` method.
-- Under the `none` and `advisory_lock` claim strategies, a sibling worker's backlog no longer hides this worker's rows, rows waiting out their backoff no longer crowd a due row out of the batch, and a backlog larger than a batch drains without waiting `retry_interval_seconds` per batch. Both read `claim_batch_size` rows per sweep instead of a fixed 100.
-- A listener registered after bootstrap receives durable events.
-- A row with an unreadable `trace_context`, or on SQLite a listener id stored as bytes, no longer blocks the sweep.
-- A listener error the database cannot store (such as one holding a NUL) is recorded escaped instead of failing the attempt's record, and an error whose `str()` raises is recorded by its class name instead of stalling the sweep.
-- Two sweepers archiving one publication no longer log a failed completion: the second archive completes and keeps the first record.
-
-#### Database connections
-- Outbox store on asyncpg, aiomysql or asyncmy: when two event loops share the store's engine (`publish_sync()` beside `await publish()`, say), no call, the application's own sessions included, gets a pooled connection the other loop opened. That raised `attached to a different loop` or `another operation is in progress`, and with asyncpg could crash the process. See Event loops under Upgrade notes.
-- Outbox store on every driver, SQLite included: a store call from a second event loop that has to wait for a free pooled connection no longer raises `RuntimeError: <Queue> is bound to a different event loop` or stalls for up to `pool_timeout`, because the store's calls from that loop use a pool of its own. If a SQLAlchemy or Python release lacks or changes the private internals this needs, the store logs a WARNING naming the release and the internal and shares the engine's pool, as 0.13.2 did; SQLAlchemy 2.0.0 to 2.1.8 on Python 3.11 to 3.14 have them.
-- `outbox.shutdown()` closes the pool of the engine it built from `outbox_url` before it disposes the store, so each connection, `publish_sync()`'s included, closes on its own event loop; with asyncpg it logged a SQLAlchemy ERROR with a traceback for each. For a store you bind yourself, dispose the engine before the store, as docs/DEPLOYMENT.md now shows.
-- Database broker and outbox on PostgreSQL and MySQL: the first call after a database restart or failover no longer fails on a connection the server closed (`connection is closed`, `Lost connection`, `AdminShutdown`). The engines modupy builds from the broker URL and `outbox_url` test a pooled connection each time a call takes one, about one extra round trip per call. The new `pool_pre_ping = false` in `broker_options` (`MODULITH_BROKER_POOL_PRE_PING=false`) or `outbox_options` turns it off, and a value that is not a boolean is refused at startup; `modulith run` and `modulith k8s-manifest` pass the broker setting to workers. An engine you build yourself is used as built.
-- Database broker and outbox on PostgreSQL and MySQL: a call cancelled during the connection test or a query, such as by a request timeout, gives its pool slot back at once; on SQLAlchemy before 2.0.55 and 2.1.5, asyncpg and aiomysql could hold it until garbage collection, so other calls waited `pool_timeout` and failed. If a SQLAlchemy release lacks or changes the private pool internals this needs, both engines keep SQLAlchemy's own pool and log a WARNING naming the release and the internal; 2.0.0 to 2.1.8 have them.
-- Database broker and outbox store on PostgreSQL and MySQL after `os.fork()`, such as in a fork-started `multiprocessing` or `ProcessPoolExecutor` child: the child's calls no longer use, end or close the connections it copied from the parent. On asyncpg and aiomysql such a call could fail in the child and broke the parent's next call (asyncpg hung or failed, aiomysql timed out or lost its session); with psycopg the child's queries ran in the parent's session; and the child's broker calls no longer time out when the parent's loop ran on another thread. The child opens connections of its own and leaves the copied ones untouched until it exits; see **After `os.fork()`** in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#a-sqlite-database-broker-zero-infrastructure).
-
-#### Database broker
-- SQLite database broker: a call cancelled mid-statement releases its lock at once; it held the lock until garbage collection, and other writers failed with `TimeoutError`.
-- Database and SHM brokers: a dead letter is logged at ERROR once its write commits, also when a cancel lands after the commit was sent; the row used to go dead with no ERROR line.
-- SQLite database broker: every in-memory URL keeps its database for the broker's lifetime, across reconnects and cancelled calls, and an acknowledged publish is no longer lost when a consumer claims at the same time. `uri=1` and `uri=yes` no longer fail at startup with `TypeError`.
-- SQLite: a write blocked by a shared-cache table lock retries for the 2 s lock budget instead of failing at once, and a burst of writes no longer fails with a bare `TimeoutError`: the wait for a connection has its own 30 s limit, and a timeout says which wait ran out.
-- Database broker: a broker URL that cannot be used fails when the broker is built, with a `ConfigurationError` that, like any exception chained to it, holds no query value or part of the password, and gives the real cause when it lies outside the query (such as a missing driver). 0.13.2 raised SQLAlchemy's, the driver's or SQLite's own `ValueError`, `TypeError` or `ArgumentError`, often printing a query value such as a token; code that caught those must catch `ConfigurationError`. A value the driver checks only when it connects (asyncpg's `command_timeout`, MySQL's `init_command`) can still appear in the first connection's error, as in 0.13.2.
-- Database broker: when another event loop takes over from a stopped or closed owner loop, the old pool's idle SQLite, asyncpg and aiomysql sessions end at once instead of at garbage collection.
-- Database broker on PostgreSQL: when a peer reclaims a row and dead-letters it while the owner's `fail()` runs, the dead letter is logged once, and the owner's `fail()` returns False.
-- Database broker: a polling consumer no longer runs a row a second time beside its own still-running listener after a peer's reclaim; the SHM broker never claims a delivery its own consumer still runs either.
-- Database broker: a call from another event loop is limited to 30 s only until the owning loop starts it, so the `wait` policy keeps its full timeout.
-- Database broker under the `store` policy: a consumer restart replays only the retained messages its group lacks.
-- Database broker: a stop during a row's start-of-dispatch renewal, or during its ack or dead-letter, hands the row back uncharged.
-
-#### Redis Streams
-- A stream whose read or reclaim keeps failing no longer slows the consumer's other streams or logs a traceback per failure: each stream backs off on its own, 0.05 s doubling to 5 s. See Redis Streams under Upgrade notes for the log lines.
-- An idle subscribed stream no longer limits a busy one to 10 messages a second: the consumer reads all its streams in one `XREADGROUP`.
-- `modulith broker dead-letter --retry-all` no longer trims the stream, also from a CLI with a smaller `MODULITH_STREAM_MAXLEN` than the workers'. It re-adds dead letters only while the entries the group has not read and acknowledged stay within half of `max_stream_len`, 1000 and, where Redis must copy them to count them (on Redis 6.2, say), 4 MiB, then keeps the rest dead and exits 1: run it again once the consumers catch up. The stream can then sit above `MODULITH_STREAM_MAXLEN` by the entries re-added until the next publish trims it.
-- A message whose event type names a listened class by an older path that still re-exports it is delivered; 0.13.2 acknowledged it unread on `redis-streams` and dead-lettered it on the database and SHM brokers.
-- Calling a broker consumer's `start()` twice, or while `stop()` runs, no longer runs two poll loops (Redis, database and SHM brokers).
-- A Redis URL with `?protocol=3` (RESP3) delivers events at once instead of 60 s later through reclaim.
-- A deployment whose stream prefix extends another's with a dot no longer lists or retries the other's dead letters (dead letters written by older releases excepted).
-
-#### SHM broker
-- A publish refused by a full SHM store no longer makes that process's later publishes, acks and claims fail with "database is locked".
-- SHM pruning works on SQLite builds limited to 999 bound variables, and with any cold-store prune limit.
-- The SHM hint file is allocated up front, so a full disk can no longer crash a publisher with SIGBUS (Linux).
-- `ShmBroker.publish` raises `TypeError` for a payload that is not bytes, instead of stalling the consumer group.
-- `close()` no longer leaves a reopened SHM store behind when a call arrives from another event loop.
-- Concurrent SHM publishers no longer hide a hint below the ring's peak.
-- A relative `shm_name` with a folder part is no longer nested twice.
-
-#### Proxy and supervisor
-- The process-topology proxy closes an idle worker connection after 4 s, before the worker's keep-alive timeout can close it as it is reused (a spurious 502); the workers `modulith run` starts keep idle connections 30 s whatever `UVICORN_TIMEOUT_KEEP_ALIVE` says.
-- The proxy answers 499 for an upload the client abandons mid-body, instead of logging an ERROR traceback.
-- The proxy no longer adds httpx's `User-Agent`, `Accept` and `Accept-Encoding` headers to forwarded requests, and proxied responses carry one `Date` and one `Server` header.
-- The proxy forwards every HTTP method instead of answering 405, and answers `CONNECT` with 405.
-- On Python 3.11, a worker that died while its liveness poll was ending is respawned, and `stop()` no longer waits out its full timeout.
-- With `worker_liveness_timeout_seconds` set, a signal sent to the whole process group no longer gets draining workers SIGKILLed and in-flight requests answered 502.
-- Workers that exit on a shutdown signal are no longer respawned while the proxy drains.
-- A SIGTERM or SIGINT that arrives just before the proxy's uvicorn takes over the signals is no longer dropped.
-
-#### Publishing
-- A `publish()` outside a transaction whose broker route fails before sending (an `@externalized` event the JSON wire format refuses, a target naming no registered broker, a payload over the configured `max_payload_bytes`) fails before any local listener runs, as inside a transaction; 0.13.2 ran the listeners first, so a retry repeated their side effects. Two copies are still checked after the listeners, as in 0.13.2; see [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md#upgrading-from-0132-json-event-serializer).
-- A plain `def` listener that raises `StopIteration` fails `publish()` with a `RuntimeError` naming the listener. On Python 3.11 it hung forever and wedged broker consumers.
-- `publish_sync()` keeps working after a listener raises `SystemExit` or `KeyboardInterrupt`, which the caller now receives. Called from an `atexit` handler registered before its first use, it runs async listeners, where 0.13.2 waited out its timeout; a plain `def` listener fails there at once with `RuntimeError`, because Python has shut its thread pools down.
-- A plain `def` listener that returns a coroutine is awaited instead of silently dropped.
-- The publish span's `event.module` names the module that called `publish_sync()`, as for `publish()`.
-
-#### Serialization
-- Two dict keys that JSON writes as one string (a `UUID` and its string, an Enum member and its value, a `date` and its ISO string, a `Decimal` and its string, two `NaN` floats) fail `serialize` with a `TypeError` naming both keys, the event type and the nearest field; 0.13.2 sent most such dicts, and its consumers got one of the two entries.
-- Decoding a concrete `dict` two of whose keys its key type reads as one (`"07"` and `"7"` in a `dict[int, X]`) raises `ValueError` naming both, where 0.13.2 consumers dropped one entry, and `serialize` refuses such a dict wherever decode reads its key type.
-- A string with hour 24 (`"2024-05-06T24:00:00"`) is no time of day on any Python version: decode raises `ValueError`, and `serialize` refuses one in a `datetime` or `date` field, item or key; under a union with `str` such a key stays a string. 0.13.2 consumers on Python 3.14 read it as the next day's midnight.
-- A nested subclass tag in a payload builds only a class that `@dataclass` decorated itself or that `@event` marks, itself or through a base; any other raises `TypeError` before any of its code runs, with `allowed_event_types` set or not. 0.13.2 built an undecorated subclass of a field's dataclass from a forged tag and ran its `__init__`, even with the allowlist set.
-- A nested subclass tag that two live classes carry (after a class redefinition, a module reload or `@dataclass(slots=True)`) decodes as the class its module binds under its qualified name. When none is bound there, decode runs one garbage collection and builds the only one left, or raises `ValueError` ("carried by N subclasses") if several are alive. 0.13.2 consumers raised for such a tag until a gc cycle ran, and in some cases even after.
-- A dict key under a union or `Optional` key type with a `Decimal` member that the `Decimal` cannot parse (`"bogus"` in `dict[Decimal | str, X]`) decodes by the next member, or as `None` for `"null"`; 0.13.2 consumers raised `InvalidOperation`.
-- A dict under `Any` with a non-string key such as a `UUID`, directly in the field, is written with the key as its string, as one nested deeper already was; 0.13.2 raised `TypeError`.
-- A class whose annotations, or a `type` alias whose value, a process reads for the first time close to the recursion limit (at the deepest leaf of a tree an event nests, in a consumer that has not decoded that class yet) raises `RecursionError` when reading them runs out of stack. 0.13.2 took that for an annotation that does not resolve and delivered the field undecoded, with no error: a `datetime` as its stored string. On Python 3.14 a class with an annotation that does not resolve (a `TYPE_CHECKING`-only name) can still have a field delivered that way, as the standard library's `FORWARDREF` reading keeps one it ran out of stack on.
-- `serialize` refuses an event that nests lists and dicts more than 200 deep, its own dict counted, with a `TypeError` naming the event type and the field (or `RecursionError`, where encoding it runs out of stack first). 0.13.2 wrote an event as deep as its stack went, up to 714 levels on Python 3.11 and 993 on 3.12 to 3.14, some deeper than its consumers decoded, which failed every attempt with `RecursionError`: on Python 3.13 and 3.14, a dataclass whose field is a `tuple`, `set` or `frozenset` of another one holding the dataclass. An event 200 deep takes at most 606 frames to encode, and 536 to decode on Python 3.11 (405 on 3.12 to 3.14), so a consumer decodes it with 350 of the default 1,000 frames used, also in a process meeting its classes first. Deeper rows still decode; see **Find these before upgrading** in [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md#upgrading-from-0132-json-event-serializer).
-- When encoding an event for a hookimpl outside modulith that receives publications raises a `BaseException` that is not an `Exception` (such as `CancelledError`), the event reaches its listeners with an empty payload, as for an `Exception`, and the error is logged at DEBUG; 0.13.2 failed the publish or delivery. A `KeyboardInterrupt` or `SystemExit` there still stops the publish, and now fires `modulith_on_publish_error`.
-- A value under `Optional[A]` or `A | None`, where `A` is a `type` alias (or `TypeAliasType`) of a union such as `int | str`, decodes in a dataclass field and in a `list`, `tuple`, `dict` or `TypedDict`. `serialize` writes the bytes 0.13.2 wrote, those of the union written out: the tag of the member holding the value (`{"__modulith_union_type__": "builtins.int", "value": 5}`), and for `None` the first member's tag with `null`. 0.13.2 consumers read such a tag against `A` alone and raised `ValueError` ("union type tag … names no member") on every such row, `None` included, so the event dead-lettered; a `TypedDict` got the tagged dict. Those rows decode now, so retry them with `modulith outbox retry`; a 0.13.2 consumer still reads the rows this release writes as it did, so upgrade consumers first.
-- A `type` alias of a union that reaches itself with no container in between (`type Hole = Hole | None`, `type X = Y | None` with `type Y = X | None`, `type X = X | int`) makes `serialize` and `deserialize` raise `RecursionError` naming the alias as soon as a value comes back to it, wherever the alias sits (as a dict key, `serialize` refuses it with its usual `TypeError`, which names the alias). 0.13.2 raised `RecursionError` there only once the stack ran out, naming nothing, and passed such a value in an abstract collection or `TypedDict` through as parsed JSON; this release reads those by their annotations, so it raises there too, at publish and on a stored row. A recursive alias with a container in between (`type Tree = Sequence[Tree | None] | Leaf`) decodes as usual.
-
-#### pytest plugin
-- `modulith_app` also removes the app modules it purges from their parent package, so a later test's `from pkg import mod` gets a fresh copy.
-- `Scenario.call` runs a sync trigger in the caller's context.
-- `@pytest.mark.modulith_isolated` tests run in the folder pytest was started in, as the rest of the session does, also outside the rootdir, and get the ini `addopts` minus the options unsafe in the child. The child no longer nests xdist, writes run reports, truncates the parent's log file or `--debug` trace, or fails on `--lf`, `--ff`, `--nf` or `--sw` in `PYTEST_ADDOPTS`; `--json-report` no longer aborts the session, report readers see an isolated test's skip, xfail and xpass, and Ctrl-C ends the session.
-
-#### Examples
-- `examples/marketplace` refuses an order whose quantity is zero or negative (422), keys notifications by order and kind, and passes the order id to the payment gateway as an idempotency key; `examples/demo_app` answers two racing orders for one id with 409 instead of 500.
-
-### Security
-
-- The process-topology proxy no longer turns a worker redirect to `//host/...` into an open redirect; it stays on the client's own host.
-- modupy refuses a `pyproject.toml` above the working directory that another user owns or that anyone else can write (its folder, a group-writable file, a symlink on the way, a Linux POSIX ACL write grant included), wherever it reads its configuration from one: the CLI, module discovery and app startup. The error names the file and what to change. The working directory's own `pyproject.toml` is always trusted, and the CLI's `--help` and `--version` still work.
-
-### Upgrade notes
-
-Before you upgrade from 0.13.2, check each of these:
-
-1. Serialization: find the event shapes this release refuses at publish (events nested deeper than 200 lists and dicts among them, where 0.13.2 wrote up to 714 on Python 3.11 and 993 on 3.12 to 3.14), drain the stored rows it can no longer decode, and upgrade consumers before producers (below).
-2. Mark plain-class events `@event`, or list them in `allowed_event_types` (Changed).
-3. Rename a module named `tests` or `test` (Changed).
-4. Run `modulith verify` (below). To grandfather what you can't fix yet, record it with `modulith verify --update-baseline` and run `modulith verify --mode=ratchet` in CI ([SPEC.md §8.3](SPEC.md#83-ratcheting-mode)).
-5. Percent-encode the URL characters listed below, and rename a SQLite file or database whose name holds a `%`.
-6. On SQLite, run `modulith migrate` after upgrading (below).
-7. Allow for more database connections, twice as many with `claim_strategy="advisory_lock"`, where `publish_sync()` and `await publish()` share an outbox engine (below).
-8. Behind nginx on the same host, set `FORWARDED_ALLOW_IPS=127.0.0.1` (Changed).
-9. Make sure you or root own every directory above the state directory, or move the state (Changed).
-10. Add `--force` to scripts that regenerate `k8s-manifest` or `openapi` output (Changed).
-11. Fix the misspelled `broker_options` keys and `MODULITH_BROKER_*` variables that startup now names (Fixed).
-12. If you pin psycopg below 3.3.9, upgrade it or set `pool_pre_ping = false` (Changed).
-13. If you ran `modulith migrate` on 0.13.2 where your application migrates with Alembic, check that its `alembic_version` table still holds your revision (Fixed).
-14. If a listener reads a `Sequence[Item]`, `Mapping` or `TypedDict` field, expect `Item` objects and typed values where 0.13.2 delivered parsed JSON (Changed).
-15. If a `pyproject.toml` above the working directory belongs to another user or is writable by others, fix that: startup refuses it (Security).
-16. If you pin pluggy below 1.4 or pytest-asyncio below 0.23.4, raise the pin (Changed).
-17. Update alerts that match error text holding a URL (below).
-
-- Boundary verification: `modulith verify` can report errors on code 0.13.2 passed: an attribute use that reaches another module's private names (`orders._orders.clear()` after `from myapp import orders`, in a module's own tests too), is an undeclared dependency, closes a cycle or uses a type only in annotations; a type imported beside a submodule whose name differs only in case and used only in annotations; and an application import in a single-file `contracts.py` or a contracts directory without `__init__.py`.
-- Boundary verification: `use-contracts` no longer flags a few rare shapes 0.13.2 flagged, where FastAPI calls nothing for the type or refuses the route. If you relied on 0.13.2 for them, check the shapes [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md#upgrading-from-0132-shapes-use-contracts-no-longer-flags) lists by hand.
-- Durable outbox: on SQLite, run `modulith migrate` after upgrading. Revision `0010_outbox_sqlite_pending` adds two indexes `create_all` makes only for a table it creates, without which each page of `outbox failing` and `outbox dead-letter` also reads the completed rows, and the last one the whole table (1 to 3 s at a million rows). It changes nothing on Postgres, MySQL and MariaDB.
-- Durable outbox: a timestamp another writer stored now reads as unset, so it no longer holds a row back, when SQLite holds it in another ISO form (with a `T`, an offset, or a date only) or at hour 24, or when Postgres holds a time after `9999-12-31 00:00 UTC` (such as a "never" sentinel) or before `0001-01-02 00:00 UTC`.
-- Connection URLs: a database URL is now read as SQLAlchemy reads it, and a Redis URL as redis-py does. One its driver would misread, or that reads the same as such a URL, fails at startup naming the setting, such as a raw `@` in a database password or a raw `?` in one with an `=` after it (`app:p?a=b@db`). Percent-encode `@`, `/`, `?`, `#` and `[` in user names and passwords (`%40`, `%2F`, `%3F`, `%23`, `%5B`), and an `@` anywhere after the host. Which URLs are refused: **Binding the store from configuration** in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#durable-single-process-outbox-pattern).
-- Connection URLs, a `%` in a name: a database name or SQLite path is now decoded on SQLAlchemy 2.0 as on 2.1, so write a literal `%` as `%25` (`%2525` with `uri=true`). If only the file as written exists (`lit%40.db`), startup fails, where 0.13.2 opened it on 2.0 and created a new, empty `lit@.db` on 2.1. If both exist, modupy opens `lit@.db` with a WARNING naming both, so on 2.0 the other's pending rows stay undelivered, as do those of a server database whose name holds a `%`. Before upgrading, rename such a file or database to its decoded name, or write each `%` it really holds as `%25`.
-- Error messages: a URL in an error message prints with its user name and password masked (`redis://***@cache:6379/0`), and the rest of the message is hidden from the first `?` or `#` after it (`?***`). Alerts that match error text holding a URL may need updating. Exact rules: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#urls-in-error-messages).
-- Error reports: an exception with an empty message shows its class name wherever modupy reports a listener or broker error (stored last errors, log lines, span status, consumer health), and a failed `modulith doctor` check shows the class name, not its `repr()`.
-- Event loops: when two event loops share an outbox store's engine, the store's calls from the second loop use a pool of their own: allow up to `pool_size + max_overflow` more server connections per such loop, twice that with `claim_strategy="advisory_lock"`, which gives each such loop a lock pool of that size too. The store ends the sessions of a closed loop's idle connections when it next makes a pool for a loop and when it is disposed; with psycopg and SQLite, the next loop takes them over instead, unless a call on the closed loop had to wait for one. With asyncpg, aiomysql and asyncmy, a loop that is stopped but not closed keeps its connections open until it runs again or Python frees them, so close each loop, as `asyncio.run()` does.
-- Event loops, the application's own sessions: they still share the engine's pool. On asyncpg, aiomysql and asyncmy, a call that would get another loop's connection opens a new one, so two loops that keep alternating hold up to twice the pool's connections. On every driver, a session from a second loop that has to wait for a connection raises `RuntimeError: <Queue> is bound to a different event loop` or stalls, as in 0.13.2, so keep them on one loop. Details: **One event loop per engine** in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#reference-outbox-details).
-- Database broker: `sqlite+aiosqlite:///:memory:?cache=shared` now gets a private database; outside URI mode SQLite ignores `cache=shared`, so it was never shared. To share one within a process, name it: `sqlite+aiosqlite:///file:<name>?mode=memory&cache=shared&uri=true`. A shared-cache in-memory URI whose path does not start with `file:` is refused: SQLite opened it as a file, whose rows outlived the broker.
-- pytest plugin: an isolated test that opens a relative path from the rootdir, while pytest starts in another folder, now resolves it from the folder pytest started in.
-- Serialization: before upgrading, find the shapes **Find these before upgrading** in [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md#upgrading-from-0132-json-event-serializer) lists, which 0.13.2 sent and this release refuses at publish, and drain on 0.13.2 the stored rows that section says no longer decode: consumers dead-letter them, the brokers at once and the outbox after `dead_letter_after_attempts`.
-- Serialization: upgrade consumers before producers, and deploy consumers that know a new Enum member or field first. Two shapes reach a 0.13.2 consumer differently from this release's producers: a dataclass subclass in `Sequence[Item]` or under a non-dataclass base arrives as the tagged dict, and a `list[int] | list[str]` field holding strings (`["1", "2"]`) arrives as strings, where a 0.13.2 producer's tag made it `[1, 2]`.
-- Redis Streams: a read or reclaim that keeps failing logs its traceback once, then at most one ERROR a minute (`… failed for <target> N times in a row, …`) and an INFO line when it recovers, where 0.13.2 logged a traceback per failure. Match alerts on `failed for <target>`, where `<target>` is the stream key without its prefix. Exact lines: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#recovering-from-broker-failure).
-||||||| 26ac8f8
-- `modulith init NAME [DIR]` writes a runnable starter project into a new `./NAME`, or into `DIR` (`modulith init myapp .` for the current directory, such as a fresh repository): the quickstart example (`examples/quickstart`) under your package name, with its three modules, two events, FastAPI app and tests, `[tool.modulith] package` set so a test may publish an event itself, and no database or broker to set up, plus a `.gitignore` and the AI skill below (an existing `.gitignore` or skill install is kept). It then prints the commands that install, test and run it. `--empty` leaves out the sample modules, `--install` creates `.venv` with the dependencies (`uv sync` when uv is on `PATH`, else pip), `--ci github` adds a GitHub Actions workflow that runs `modulith verify`, pytest and ruff, and `--no-skill` skips the skill. It refuses a name that is not a lowercase package name, is already importable, such as `modulith` or `json`, or is one of its dependencies, such as `modupy`, and never overwrites: an existing `./NAME`, or a `DIR` that already holds a `pyproject.toml`, `NAME`, `tests`, the workflow or a file where one of the project's directories goes, is refused before anything is written
-- `modulith add module NAME` adds a module to your project: its package with a router and one route, a test that requests it, and the router's import and `include_router(..., prefix="/NAME")` in your package's `main.py`, the import placed where ruff sorts it. Without a `main.py` that builds `app = FastAPI(...)`, such as an app from a factory, it prints the two lines to add instead, and the test serves the router on an app of its own. It never overwrites an existing module or test file
-- `modulith skill install` gives AI coding assistants a working knowledge of modupy. The wheel now ships an Agent Skill, a `SKILL.md` with reference files in the format Claude Code, Codex, Cursor, Gemini CLI, GitHub Copilot and OpenCode read, and the command copies it to `.claude/skills/modupy` and `.agents/skills/modupy` next to your `pyproject.toml`. `--user` installs it under your home directory for every project, and `--dir PATH` (repeatable) names other skills directories. Running it again after an upgrade replaces the skill with the new version's. It never overwrites a `modupy` that is not this skill: a symlink, a file or another skill's directory there is refused before anything is written. `modulith init` installs it in the projects it starts
-=======
 #### Start and learn
 
 - `modulith init NAME [DIR]` writes a runnable starter project: three modules, two events, a FastAPI app and its tests, with no database or broker to set up. `--install` creates `.venv` with the dependencies, `--empty` leaves out the sample modules, `--ci github` adds a workflow that runs `modulith verify`, pytest and ruff, and `uvx --from 'modupy[cli]' modulith init myapp --install` needs nothing installed first. It never overwrites
 - `modulith add module NAME` adds a module with a router and a test, and mounts the router in `main.py`. When it cannot mount it, as with an app from a factory, it says why and prints the lines to add
-- `modulith skill install` gives AI coding assistants a working knowledge of modupy: it copies the Agent Skill that now ships in the wheel to `.claude/skills/modupy` and `.agents/skills/modupy`, where Claude Code, Codex, Cursor, Gemini CLI, GitHub Copilot and OpenCode read it. Run it again after an upgrade. `modulith init` installs it in the projects it starts
+- `modulith skill install` gives AI coding assistants a working knowledge of modupy: it copies the Agent Skill that now ships in the wheel to `.claude/skills/modupy` and `.agents/skills/modupy`, where Claude Code, Codex, Cursor, Gemini CLI, GitHub Copilot and OpenCode read it. Run it again after an upgrade
 
 #### See what your events do
 
-- `modulith events` shows, for every event, who publishes it and who receives it, with a `file:line` for each, and what is not connected: an event nobody listens to or publishes, and a listener that never runs. It needs no manifests, database or broker, and `modulith events OrderCreated` or `modulith events payments` shows only that
+- `modulith events` shows, for every event, who publishes it and who receives it, with a `file:line` for each, and what is not connected. It needs no manifests, database or broker, and `modulith events OrderCreated` or `modulith events payments` shows only that
 - `modulith dev` prints one line per published event: who handled it, how long each listener took, and what failed at which line of your code. It never prints an event's content, and `--no-events` turns it off
 - `modulith outbox log [TEXT]` shows what happened to recent events, listener by listener, and `modulith outbox log o-123` follows one order through all of them, as long as the events carry its id
 - `modulith dev --topology processes` reloads: a changed file restarts every worker, and code that does not import prints its error and waits for the next change
@@ -262,147 +37,259 @@ Before you upgrade from 0.13.2, check each of these:
 #### Never lose an event
 
 - `transaction()` from `modulith.builtin.outbox` opens a session, binds it to the outbox, commits and unbinds in one block: `async with transaction(sessionmaker) as session:`, or `with` for sync SQLAlchemy. `bind_session` and `unbind_session` keep working
-- `modulith events --update-schemas` records the fields of every event in `.modulith-event-schemas.json`. Commit it, and `modulith verify` fails on a change that events already stored cannot survive, and names the safe way (`event-schema`). Both, and `modulith doctor`, import a file that defines an event even when the application does not
+- `modulith events --update-schemas` records the fields of every event in `.modulith-event-schemas.json`. Commit it, and `modulith verify` fails on a change that events already stored cannot survive, and names the safe way (`event-schema`)
 - `renamed_listeners` under `[tool.modulith.outbox_options]` delivers the events saved for a listener you have since renamed or moved: `"myapp.payments.charge" = "myapp.payments.charge_card"`
+- `modulith outbox status` counts the waiting events whose listener no module registers any more (`no listener:`)
 - `modulith outbox dead-letter --event OrderCreated` and `--listener payments` narrow the list and `--retry-all`, and `modulith outbox purge --dry-run` counts what a purge would delete
-- `pool_size` and `max_overflow` under `[tool.modulith.outbox_options]` size the connection pool of the outbox, and `PostgresPublicationStore.dispose()` takes a `timeout`
-- `EventPublication.is_dead_lettered`. A custom store may add two optional methods, `find_recent` (for `outbox log`) and `count_purgeable` (for `purge --dry-run`), a `listeners` keyword on `find_incomplete`, and a `retry_cutoffs` keyword on `find_incomplete` and `claim_batch`, which leaves out the events that still wait for their retry
-- A `redis-streams` worker logs an ERROR with the number of events that `max_stream_len` trimmed before the module read them (Redis 7), and `dispatch_concurrency` applies to this broker too
+- `pool_size`, `max_overflow` and `pool_pre_ping` under `[tool.modulith.outbox_options]` set up the outbox's connection pool. `pool_pre_ping` also works in `broker_options` of the `database` broker
+- `EventPublication.is_dead_lettered`, and optional methods and keywords that a store of your own can add. [STABILITY.md](docs/STABILITY.md) lists them
 
 #### Run and deploy
 
 - `modulith run` and `dev` with one process per module say when the application is up, `ready on http://127.0.0.1:8000 after 2.4s: every worker answers`, which workers a slow start or stop still waits for, and when a restarted worker answers again
-- A request for a module whose worker is still starting waits for it, up to 10 seconds, and then gets `503` with `Retry-After: 2`. It got `502 backend unreachable` within a second. A worker that crashes twice in a row is not waited for
+- A request for a module whose worker is still starting waits for it, up to 10 seconds, and then gets `503` with `Retry-After: 2`. It got `502 backend unreachable` within a second
 - Kubernetes manifests let a stopping pod serve for 5 more seconds, through a `preStop` hook, until the ingress and the nodes have taken it off their lists. Requests that arrived in those seconds failed on every deploy. The hook runs `python`, so an image of your own needs it on its `PATH`
-- A broker from a plugin can implement `subscriber_groups(targets)`. Together with a consumer that skips the copies its own module sent (the `publisher_module` header), an event then reaches other processes even when the module that publishes it listens to it as well. Without the method everything works as in 0.13.2, and a worker logs one WARNING that names the events it keeps in memory. The cookbook has both parts in section 11
+- A `redis-streams` worker logs an ERROR with the number of events that `max_stream_len` trimmed before the module read them (Redis 7)
+- A broker from a plugin can implement `subscriber_groups(targets)`, so that an event reaches other processes also when its publisher listens to it. Without it a worker logs one WARNING that names the events it keeps in memory. The [cookbook](docs/COOKBOOK.md) has the code in section 11
 
 #### Check and automate
 
-- `# modulith: ignore[<rule>]` at the end of a line accepts one violation of that rule on that line. It works for every rule and in the strict start, and one that silences nothing is a warning (`unused-ignore`)
-- `modulith verify` fails on a file with listeners that nothing imports (`listener-not-imported`), whose events were dropped while every check passed, and names the import to add. It only warns when a computed import, an entry point or Celery's task autodiscovery may load the file. It also warns about a directory with Python files and no `__init__.py` (`missing-init`), which is no module, so its imports passed unseen
-- `--json` on `verify`, `doctor`, `info`, `events`, `broker dead-letter` and `outbox status`, `log`, `failing` and `dead-letter` prints one JSON document on stdout, with the same exit code. The cookbook has a CI step that turns it into annotations on a pull request
-- `modulith doctor` connects to the configured broker and outbox database, for at most five seconds each, and checks that the workers can start. It used to say `overall: ok` for a server that does not answer or a missing driver
-- A misspelled `broker_options` key, an unknown `[tool.modulith.verify]` key, a near miss of a `MODULITH_*` variable and a `[tool.modulith.subscriptions]` key that names no module are logged as a warning that says which one you meant. They were ignored without a word
-- `modulith run` and `dev` with one process per module also warn about routes that `main.py` leaves out and workers make public, API docs it turns off, URLs that answer 404 there, and WebSocket routes, which the proxy does not forward. `modulith k8s-manifest` and `extract` warn about a login check, middleware or exception handler in `main.py` that no pod or extracted service runs
-- `modulith extract` warns when the application's broker works on one host only, or when a modupy plugin that your project uses is missing from the generated dependencies. The generated README says when the application itself must change to one process per module, without which it exchanges no event with the service
-- `modulith openapi --output -` and `modulith audit --output -` write to stdout
-- `modulith --help` groups the commands by what they are for: start a project, develop, check, deploy, operate
+- `# modulith: ignore[<rule>]` at the end of a line accepts one violation of that rule on that line, in `verify` and in the strict start. One that silences nothing is a warning (`unused-ignore`)
+- `modulith verify` fails on a file with listeners that nothing imports (`listener-not-imported`), whose events were dropped while every check passed, and names the import to add. It warns about a directory with Python files and no `__init__.py` (`missing-init`), which is no module, so its imports passed unseen
+- `--json` on `verify`, `doctor`, `info`, `events`, `broker dead-letter` and `outbox status`, `log`, `failing` and `dead-letter` prints one JSON document on stdout, with the same exit code
+- `modulith doctor` also connects to the configured broker, and exits 1 when it does not answer within five seconds or when a worker could not start. It exited 0 with a broker that was down
+- A misspelled `broker_options` key, an option of another broker, an unknown `[tool.modulith.verify]` key, a near miss of a `MODULITH_*` variable and a `[tool.modulith.subscriptions]` key that names no module are logged as a WARNING that says which one you meant. They were ignored without a word
+- `modulith run`, `dev`, `k8s-manifest` and `extract` warn about what one process per module changes: a login check, middleware or exception handler in `main.py` that no worker runs, routes that become public, URLs that answer 404 there, and WebSocket routes, which the proxy does not forward
+- `modulith openapi --output -` and `modulith audit --output -` write to stdout, and `modulith docs` takes `--output`
 
 #### Tests and editors
 
-- A `scenario` that misses its event says why: the likely cause, then each published event, who received it and what became of it. It used to say only `expected event X not seen within Ns`
-- One `scenario` can run several steps, each ending in `.within()`. The second step used to repeat the trigger and the filter of the first
-- `modulith_app`, `scenario` and `configure()` are typed: `expect_event(PaymentReceived).within(2)` is a `PaymentReceived` for a type checker, and a misspelled `configure()` keyword is flagged. An `@externalized` class keeps its type, where Pyright saw `Any`
+- A `scenario` that misses its event says why: the likely cause, then each published event, who received it and what became of it. One `scenario` can run several steps, each ending in `.within()`
+- `modulith_app`, `scenario` and `configure()` are typed: `expect_event(PaymentReceived).within(2)` is a `PaymentReceived` for a type checker. An `@externalized` class keeps its type, where Pyright saw `Any`
 
 ### Changed
 
 #### Events and listeners
 
-- `sys.exit()` in a listener is a failure of that listener: `publish()` raises, and an outbox or broker delivery is retried and then dead-lettered. It used to stop the server or worker, which met the same event again at every restart
-- A failed listener's log line names its module and the exception's type and carries the traceback, and each failed outbox attempt logs a WARNING. Before, a `KeyError` showed a bare key, and an outbox event failed ten times without a log line
-- A listener that fails on a broker delivery is one line per attempt, `listener myapp.inventory.reserve failed for OrderCreated (attempt 1 of 5, next try in 50 ms): KeyError: 'sku'`, with the traceback once, on the first attempt. It was two lines each time. The outbox's lines say when the next try is too, and `redis-streams` reports a dead letter as the other brokers do, with the command that resubmits it
+- Listeners behind the outbox or a broker get real objects in fields annotated `Sequence`, `Mapping`, `Iterable`, `Set`, `TypedDict`, `NamedTuple` or a `type` alias, where they got plain JSON. An `int` field keeps `1.5`, where it became `1`. The table is in [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md#from-0132-event-values)
+- With the outbox or a broker, `publish()` raises `TypeError` for an event that no listener could read back, and names the field: a value that does not fit its annotation, an object of a subclass without its own `@dataclass`, two `dict` keys that become one, an event nested more than 200 deep, or a constructor that does not take the stored fields. It was sent, and failed or changed where nobody looked. A value that arrives as another type, such as a `datetime` under `Any`, logs one WARNING
+- `publish()` also raises `TypeError` for what is no event: a class in place of an object, `None`, and a dict or another builtin value that no listener takes
+- `@listener` refuses a function that no event could ever run: a `yield` in the body, a second required parameter, `event: object`, or `@listener(OrderCreated)`
+- `configure()` raises for a name it does not know, at the call
+- A `publish()` outside a transaction that the broker would refuse, such as one over `max_payload_bytes`, fails before any listener runs, so a retry repeats nothing. What is sent is the event as you published it, also when a listener changes it
+- `sys.exit()` in a listener is a failure of that listener: `publish()` raises `RuntimeError`, and an outbox or broker delivery is retried and then dead-lettered. It used to stop the server or worker, which met the same event again at every restart. A listener's own `CancelledError` is a failure of the same kind
+- An exception that a plugin raises in `modulith_after_event_published` is logged. It failed a publish whose listeners had already run. To refuse an event, raise in `modulith_before_event_published`
+- A listener that fails logs one line per attempt, `listener myapp.inventory.reserve failed for OrderCreated (attempt 1 of 5, next try in 50 ms): KeyError: 'sku'`, with the traceback on the first. It is an ERROR with a broker, and a WARNING with the outbox. An outbox event used to fail ten times without a log line
 - With the outbox on, the first event of each type published outside a transaction logs a WARNING: it is delivered at once and not saved
-- The startup banner is three lines: the modules, then `package=myapp, outbox=memory, broker=memory, topology=single`, and a line about the outbox when it is off. `detected application package 'myapp'` and `ready` are gone
-- An event field that reaches listeners as another type than the one you published, such as a `datetime` under `Any`, is named in one WARNING per process. The errors for a value that cannot be stored or read back name the event and the path to the field
 - One commit's events are delivered at most `pool_size` at a time (5 unless set). A commit with hundreds of events used to open a connection for each, and some listeners then ran twice
-- Without `[tool.modulith] package`, a test that publishes an event no longer becomes "the application package": modupy uses `[project] name` when that package can be imported
+- The startup banner is three lines: the modules, then `package=myapp, outbox=memory, broker=memory, topology=single`, and a line about the outbox when it is off. `ready` is no longer logged
+- A test suite inside the application package (`myapp/tests/`) is no longer imported at startup or given a worker. A module that is only named `tests` stays one
+- Storing an event that holds a list of 20 dataclasses takes a twentieth of the CPU time it did, and reading it back about a thirteenth (Python 3.13)
 
 #### Verifier and tools
 
+- `modulith verify` also follows a use through a module object (`from myapp import orders`, then `orders._orders`), an alias, a quoted annotation and a single-file `contracts.py`, and it reads a type that FastAPI builds (`Depends(X)`) as used at run time. `strict_boundaries` only logs what 0.13.2 did not see, so an app that starts keeps starting
+- `verify` says what it read (`✓ no boundary violations (4 modules, 12 files)`), reports one violation per imported name, each at its own line, and says what to write instead. Test suites inside the package, hidden directories and virtualenvs are no longer checked. A file that cannot be read or parsed is a violation (`parse-error`), no longer a crash
 - The ratchet compares what is coupled to what instead of the text of the message. Moving an import, renaming its file, reordering names or fixing one of several no longer turns `verify --mode=ratchet` red; one more name, or the same name in one more file, does
-- `verify` says what it read (`✓ no boundary violations (4 modules, 12 files)`), reports one violation per imported name, each at its own line, and says what to write instead. Test suites inside the package, hidden directories and virtualenvs are no longer checked
 - `modulith doctor` prints the problems first, each with its next step, then one line per check that passed
-- A refused setting names the file, variable or call that set it and suggests the nearest accepted value. A wrong package name, a malformed database or broker URL, a missing driver, an unreachable server and a missing table are one line that says what to do, with the password hidden, instead of up to 240 lines of traceback
-- `modulith outbox retry`, `purge` and `dead-letter --retry-all` first print which database they are about to change, without the password
+- A refused setting names the file, variable or call that set it and suggests the nearest accepted value. A wrong package name, a malformed URL, a missing driver, an unreachable server and a missing table are one line that says what to do, instead of up to 240 lines of traceback
+- `modulith k8s-manifest` needs `--force` to replace a file. `modulith openapi` replaces its own document without it, and refuses to replace anything else
+- `modulith outbox retry`, `purge` and `dead-letter --retry-all` first print which database they are about to change, and the retry commands exit 1 when a listener failed again
 - `modulith docs` draws the events and imports it finds in the code, with or without manifests, and deletes the page of a removed module unless you edited it
 - `modulith audit` audits `[tool.modulith] package`, no longer counts `main.py` as a module, and says how many imports `verify` flags. A finished modupy project scores 100 instead of 60 or less
-- `modulith dev` and `run` refuse an app without its attribute (`modulith dev shop`) and show a full one. `dev` used to print uvicorn's error and wait forever
+- `modulith dev` and `run` refuse an app without its attribute (`modulith dev shop`) and show a full one, and `--topology single` wins over `pyproject.toml`
 
 #### Processes and brokers
 
+- The proxy of the process topology believes `X-Forwarded-For` and `X-Forwarded-Proto` only from the addresses in `FORWARDED_ALLOW_IPS`, and from nobody when it is unset. 0.13.2 believed every client on the same host. It logs one WARNING when it ignores such a header
+- A worker receives the `Host` the client sent, so `request.base_url` is the public address
+- `redis-streams`: a worker runs up to `dispatch_concurrency` listeners at once (10 unless set) instead of one, reads each stream on its own and renews its claim while a listener runs. `XINFO CONSUMERS` lists a consumer named `modulith:released`, which holds failed and handed-back events until a worker takes them; leave it in place
 - Every broker logs an outage the same way: one traceback when it starts, one line a minute while it lasts and one when the broker answers again. Before, every retry logged a traceback, thousands of lines a minute
-- With one process per module, a request is one log line, the proxy's, and it ends with the worker that answered: `"GET /orders/ord-1 HTTP/1.1" 200 OK (orders)`. A worker that does not answer is a WARNING for the first request and DEBUG for the next ones. The lines of the supervisor, the workers' servers and httpx about each start, stop and request are at DEBUG; `--log-level debug` prints them all. A worker without a supervisor, in a pod or an extracted service, logs as before
+- With one process per module, a request is one log line, the proxy's, and it ends with the worker that answered: `"GET /orders/ord-1 HTTP/1.1" 200 OK (orders)`. An ERROR in a worker is an ERROR in the output of `modulith run`, and `--log-level` also sets the loggers of your own modules
+- `modulith run` and `dev` with one process per module refuse to start when another program holds a worker's port, with the port, the module and `--worker-port-base` in the message. They restarted the workers in a loop
 - `modulith run` keeps an idle client connection open for 75 seconds instead of 5, and generated containers for 620, so a load balancer in front no longer reuses a connection that was just closed. `UVICORN_TIMEOUT_KEEP_ALIVE` sets another value
-- Ctrl-C and SIGTERM end `modulith run` after at most 30 seconds and `modulith dev` after at most 3 while a stream or another request is still open. An open server-sent-events connection used to keep the process alive for as long as the client stayed
-- A listener that never returns on the `redis-streams` broker turns `/health` to 503 after ten times `reclaim_min_idle_ms`. While a listener runs, its claim is renewed, so no other worker starts the same event. `XINFO CONSUMERS` lists a consumer named `modulith:released`, which holds failed and handed-back events until a worker takes them; leave it in place
-- The `database` broker runs its transactions in READ COMMITTED on PostgreSQL and MySQL. A MySQL server with `binlog_format=STATEMENT` refuses that level: the broker then logs a warning and stays on REPEATABLE READ, so set `binlog_format=ROW` there
-- `retention_age_seconds` on the `database` broker counts from when a delivery was handled or dead-lettered, not from when its event was published, so a dead letter of an old event stays for the full time
-- `modulith k8s-manifest` writes the outbox, observability and strictness settings that your `pyproject.toml` changes from their default, reads the broker options from the environment too, and names each setting that only the image's `pyproject.toml` can carry. The settings it does not write are up to the pods' Secret: `MODULITH_OUTBOX=postgres` there turns the outbox on
-- The proxy keeps at most 20 idle connections per worker, which lowers its CPU time per request by about a fifth at 200 concurrent clients, waits up to 30 seconds for a busy worker to accept a connection, and adds no headers the client did not send
-- A worker runs in a process group of its own, so a terminal's Ctrl-C reaches only the supervisor. On Linux and macOS, what is left of that group when the worker is gone gets SIGTERM, and SIGKILL a second later, so the child of a fork-started pool no longer keeps the port from the next worker. The start line counts every worker process and shows a port range for a module with several
-- Storing an event takes about half the CPU time it did, reading one back about a quarter, and `modulith verify` on an application of 2,000 files about half
-- The `postgres` and `database` extras need Alembic 1.18 or newer; it was 1.13
+- Ctrl-C and SIGTERM end `modulith run` after at most 30 seconds and `modulith dev` after at most 3 while a stream or another request is still open. On Linux and macOS, a process that a worker started ends with it
+- The `database` broker runs its transactions in READ COMMITTED on PostgreSQL and MySQL. On a MySQL server with `binlog_format=STATEMENT`, which refuses that level, it logs a WARNING and stays on REPEATABLE READ
+- `retention_age_seconds` on the `database` broker counts from when a delivery was handled or dead-lettered, not from when its event was published
+- `modulith k8s-manifest` writes the outbox, observability and strictness settings that your `pyproject.toml` changes from their default, and names each setting that only the image's `pyproject.toml` can carry
+- The engines that modupy builds for the outbox and the `database` broker test a pooled connection before each use, one more round trip, so the first call after a database restart no longer fails. `pool_pre_ping = false` turns it off
+
+#### Dependencies
+
+- The `postgres` and `database` extras need Alembic 1.18 (it was 1.13), `postgres` needs psycopg 3.3.9 (3.1), modupy itself pluggy 1.4 (1.3), and `test` pytest-asyncio 0.23.4 (0.23). `database` accepts cryptography 51
 
 ### Fixed
 
 #### Events that were lost or stuck
 
 - **Your own `alembic revision --autogenerate` no longer drops modupy's tables.** It proposed `op.drop_table('event_publications')`, and applying that destroyed every undelivered event. modupy now registers an Alembic plugin that leaves its tables out of the revision, and `modulith migrate` and `modulith doctor` warn when the protection is missing or a revision already drops one
-- Under the process topology, an event whose publisher listens to it as well no longer stops reaching other modules. A listener in a plugin, or in a shared file that the publishing module imports too, runs once per event instead of once per worker. When only other modules import the shared file, its listener still runs once in each of their workers. This holds for the built-in brokers, and for one from a plugin that implements `subscriber_groups()`
+- **`modulith migrate` leaves your application's own `alembic_version` table alone.** When your revision had the name of one of modupy's, such as `0001_initial`, 0.13.2 moved it to `modulith_alembic_version` and dropped your table
+- Under the process topology, an event whose publisher listens to it as well no longer stops reaching other modules, and a listener in a shared file runs once per event instead of once per worker that imports the file
 - On MySQL and MariaDB, the `database` broker failed about 4 % of publishes with a deadlock while events were consumed at the same time, and without an outbox those events were lost
-- `modulith k8s-manifest` says so when the outbox is configured only in the shell you run it in, and names the two places from which the pods read it. They ran with the in-memory outbox and nothing told you
-- Without a configured package, a first `publish()` from a background task, or a `bootstrap()` in a `main.py` beside the package, made modupy take `starlette` or `main` for the application, and every event was dropped
-- A session that went away without `unbind_session()` kept taking the events published after it, and `session.expunge_all()` before the commit removed the events but kept the rows. The events are now delivered, and a WARNING names a forgotten unbind. When `expunge_all()` also removes changes that were not flushed yet, the commit saves neither them nor their events, as before, and a WARNING says so: call `session.flush()` first
-- Events saved through a synchronous SQLAlchemy session are delivered right after the commit, instead of up to a minute later
-- The outbox retry loop no longer stops at an error text the database cannot store, nor when a listener raises `asyncio.CancelledError`. It works off a backlog without a pause, where it delivered at most 100 events per 30 seconds, and it runs on the server's event loop, where a first publish from a `def` route could break every delivery on Postgres and MySQL
-- An event with a field the running version does not declare is delivered without that field and with a WARNING, instead of failing during a rolling deploy or after a rollback
-- Stored values that could never be read back now arrive: a `Literal` beside another type, an enum with values of different types, a dict keyed by a `float` enum. Retry such dead letters with `modulith outbox retry`. A union stored under Python 3.13 or older also loads under 3.14, and the reverse
-- `modulith outbox retry` and `dead-letter --retry-all` now reach an event that died under a lower `dead_letter_after_attempts` than today's
-- With one process per module and `claim_strategy = "advisory_lock"` or `"none"`, a stopped module with 100 or more undelivered events no longer keeps the other modules' events from being retried
-- The outbox delivers an event that is due even when a hundred or more older ones wait for their next retry. New events stayed behind such a backlog until its retries came round. A store of your own needs the `retry_cutoffs` keyword for it
-- `modulith outbox dead-letter --retry-all`, `modulith outbox retry` and their functions delivered an event a second time when another process had delivered it after they read it. A dead letter is now reopened only while it still is one, and the line of such an event says `not attempted: another process has already retried it`
-- `modulith outbox retry` and `outbox.force_retry()` deliver an event whose process died as soon as its claim has ended (`claim_lease_seconds`, 60). They reported it as held by another dispatcher until the retry loop took it, for ever when no application was running
-- A worker on the `shm` broker that was stopped while the store was busy could turn an event into a dead letter without the ERROR line that reports it
+- `modulith k8s-manifest` says so when the outbox is configured only in the shell you run it in. The pods ran with the in-memory outbox and nothing told you
+- Without a configured package, a first `publish()` from a background task, a test, or a `bootstrap()` in a `main.py` beside the package made modupy take `starlette` or `main` for the application, and every event was dropped
 - An event whose listener was registered after the first publish, for example by a file a route imports, was saved and then dead-lettered as "not in the allowed event types"
+- A session that went away without `unbind_session()` kept taking the events published after it, and `session.expunge_all()` before the commit removed the events but kept the rows
+- Events saved through a synchronous SQLAlchemy session are delivered right after the commit, instead of up to a minute later
+- The outbox retry loop no longer stops at an error text, a timestamp or a trace context it cannot store or read, nor when a listener raises `asyncio.CancelledError`. It works off a backlog without a pause, where it delivered at most 100 events per 30 seconds, and neither older events that wait for their retry nor another module's events hold up one that is due
+- An event with a field the running version does not declare is delivered without that field and with a WARNING, instead of failing during a rolling deploy or after a rollback. A new field in a class inside the event still fails, so update the processes that listen first
+- Stored values that could never be read back now arrive: a `Literal` beside another type, an enum with values of different types, a `datetime` in a `date` field, a union behind a `type` alias. Retry such dead letters with `modulith outbox retry`
+- `modulith outbox retry` and `dead-letter --retry-all` reach an event that died under a lower `dead_letter_after_attempts` than today's, and one whose process died, as soon as its claim has ended (60 seconds). They never deliver an event a second time because another process has just retried it
+- `modulith outbox purge` deletes 5,000 rows at a time. Publishers waited for as long as one large delete took, up to 28 seconds on MySQL, and failed on SQLite
+- On a Postgres engine set to `SERIALIZABLE`, the outbox's own transactions run at `READ COMMITTED`, so most deliveries no longer fail once and wait for a retry
+- On `redis-streams`, `modulith broker dead-letter --retry-all` no longer trims events that nobody has read. It stops at half of `max_stream_len`, exits 1 and says so: run it again once the workers have caught up
 - `outbox_url` without `outbox`, `outbox` without `outbox_url`, a retry loop that nothing started, missing outbox tables, a session on another database than `outbox_url`, and events saved for a listener that no longer exists each log one line that says what to do
 
 #### Hangs and crashes
 
 - The first `publish()` could freeze the whole process when another thread was importing one of the application's modules at that moment
 - `publish_sync()` calls no longer block one another under load, and one listener that called `sys.exit()` no longer breaks every later call. On Python 3.11, a `def` listener whose `next()` found nothing made `publish()` wait for ever
-- A database server that accepts connections but does not answer no longer blocks `publish()` on the `database` broker for ever: it raises `TimeoutError` after 60 seconds, and the worker's `/health` reports `degraded` after 30
+- Two event loops can share an outbox, as `publish_sync()` beside `await publish()` does. On asyncpg and the MySQL drivers that failed with `attached to a different loop` or crashed the process
+- A child of `os.fork()`, such as a fork-started `multiprocessing` worker, no longer uses its parent's database connections, which broke the next call of both
+- A PostgreSQL or MySQL server that stops answering no longer blocks a `publish()` on the `database` broker, or the outbox's retry loop, for ever: the call fails with `TimeoutError` after 60 seconds, and a worker's `/health` reports `degraded` after 30
 - A `redis-streams` worker opens its port at once and works off its backlog afterwards, and stopping it hands unfinished events back without counting a delivery, so repeated deploys no longer dead-letter a healthy event
-- With redis-py 8, more than 100 publishes at the same time no longer fail with `Too many connections`, and the `database` broker no longer fails the first publishes after a quiet period
-- An `async def` listener stuck in a call without a timeout no longer keeps the server from stopping: it is cancelled after 10 seconds, and its event is delivered again after the restart. Python cannot stop a plain `def` listener: the server still exits only when it returns, and another process may run it again meanwhile. An `async def` listener that catches the cancellation and carries on also holds up the stop. Give calls that can hang a timeout of their own
-- Several workers starting together on an empty PostgreSQL or MySQL database no longer make one of them exit
-- A burst of publishes on a SQLite `database` broker waits up to 30 seconds for its turn instead of failing after 2, and the `shm` broker prunes everything that is due, where a busy store with `completion_mode = "mark"` filled up
-- The `database` broker works on a SQLite file with SQLAlchemy 2.0.0 to 2.0.37
+- With redis-py 8, more than 100 publishes at the same time no longer fail with `Too many connections`, and a URL with `?protocol=3` delivers events at once instead of a minute later
+- An `async def` listener stuck in a call without a timeout no longer keeps the server from stopping: it is cancelled after 10 seconds, and its event is delivered again after the restart. Python cannot stop a plain `def` listener, so give calls that can hang a timeout of their own
+- Several workers starting together on an empty database, or on a new state directory of the `shm` broker, no longer make one of them exit
+- A burst of publishes on a SQLite `database` broker waits up to 30 seconds for its turn instead of failing after 2. The `shm` broker keeps working after a publish that its full store refused, and prunes everything that is due
 
 #### Proxy and commands
 
 - Requests no longer fail now and then with a 502 from a healthy worker: after a few seconds without traffic, when another request to the module raised, or while the proxy was under heavy load
-- `modulith run` and `dev` with one process per module refuse a configuration that no worker can start with, with the message and the fix `modulith doctor` gives: an outbox without `outbox_url`, a broker that nothing installed delivers, a subscription written for another broker. Every worker crashed six times instead, behind a proxy that answered 502
-- `modulith run` and `dev` with one process per module no longer wait for ever at startup when importing the application starts a process that keeps running, such as a `multiprocessing.Manager()` at the top of a module, and a broker that cannot be reached is one line that names its address instead of a traceback of about 150
-- The traceback of a worker's ERROR line was relayed as WARNING, so `--log-level error` cut it off
-- `modulith dev` in one process printed its banner twice
-- Without the server packages, `modulith run`, `dev` and a worker name the command that installs them (`pip install 'modupy[fastapi]'`) instead of ending in a traceback, and `modulith doctor` fails on the same. `run` and `dev` also say when the `uvicorn` they start belongs to another environment, which may not see your application
+- `modulith run` and `dev` with one process per module refuse a configuration that no worker can start with, with the message and the fix `modulith doctor` gives. Every worker crashed six times instead, behind a proxy that answered 502
+- `WEB_CONCURRENCY` no longer multiplies the servers inside each worker, and the proxy forwards every HTTP method, where it answered some with 405
+- `modulith run` and `dev` no longer wait for ever at startup when importing the application starts a process or thread that keeps running, or when a signal arrives during the import
+- Behind a proxy that terminates TLS, redirects from a module keep the public address instead of the worker's private one
 - `modulith k8s-manifest --output -` writes the manifest and nothing else to stdout. What the application printed while it was imported came first, and `kubectl apply -f -` refused the result
-- Behind a proxy that terminates TLS, redirects from a module keep the public address instead of the worker's private one. An upload over the body limit logs a warning that names `MODULITH_PROXY_MAX_BODY_BYTES`
-- The startup warning about a login check in `main.py` no longer goes missing when `main.py` builds the app in a factory, wraps it in middleware or calls `configure()`
-- `configure()` at the top of the package's `__init__.py`, as the documentation shows it, broke every `modulith` command and the process topology. It now counts in all of them
-- A module that calls `sys.exit()` when it is imported ended every `modulith` command with exit code 0 and no output
+- `configure()` at the top of the package's `__init__.py`, as the documentation shows it, broke every `modulith` command and the process topology
+- A module that calls `sys.exit()` when it is imported ended every `modulith` command with exit code 0 and no output, so CI passed
 - `modulith` commands no longer end in a `UnicodeEncodeError` on a Windows code page or with `LC_ALL=C`, and `run` and `dev` work from any directory inside the project
-- Ctrl-C with a request in flight no longer stops the workers first and restarts them during the shutdown. A worker port that another program holds is named at the start
-- The README of an extracted service creates its tables where the service reads them
-- One unreadable file or a very long expression no longer crashes `verify` and the strict start, and `verify` no longer reports gettext's `_`, a class in `Depends(X)`, or imports under `else` of `if not TYPE_CHECKING:`. `owns_tables` tells tables of the same name in two schemas apart (write `orders.items` when the schema is set on the `MetaData`), and `declared_dependencies` warns about a name that is no module
-- `modulith doctor` no longer reports an error for a healthy application in a read-only directory, and `modulith docs` no longer writes diagrams that Mermaid cannot parse
-- `modulith doctor` fails on everything that `strict_boundaries` refuses to start with, a warning and a violation in the baseline included, and counts the listeners that are registered, where it read `0 declared listener(s), all registered`
-- `modulith outbox` commands say, when no durable outbox is on, that it is off and which two settings turn it on
-- The OpenTelemetry span of an event published with `publish_sync()` carries the publishing module in `event.module`, which was `unknown`
-- `modulith openapi --help` shows where the default of `--version` comes from; it read `default: .version`
-- `modulith openapi` and a worker name the import to add when a module's routes are in `router.py`, instead of crashing
-- `modulith broker dead-letter` and `modulith doctor` no longer include another application whose `stream_prefix` begins with this one's
+- `modulith extract`: the generated Dockerfile and `pyproject.toml` follow your `requires-python`, and the README creates the tables where the service reads them
+- `owns_tables` tells tables of the same name in two schemas apart (write `orders.items` when the schema is set on the `MetaData`), and `declared_dependencies` warns about a name that is no module
+- `declare_module(owns_tables=("orders"))`, with the comma missing, now names the table `orders`, with a WARNING. It was read letter by letter, so the ownership check found nothing to check
 
-#### Listeners, manifests and tests
+#### Tests
 
-- `listener(Service().method)` in a module whose import failed on the first try ran twice for every event afterwards
-- The errors for common `@listener` and `@externalized` mistakes name the right cause, such as an event imported only under `if TYPE_CHECKING:`, and a quoted annotation works with `from __future__ import annotations`
-- `declare_module(owns_tables=("orders"))`, with the comma missing, was read letter by letter, so the ownership check found nothing to check
 - `from shop.main import app` at the top of a test file or `conftest.py` works beside `modulith_app` and `scenario` tests, in any order, and so do applications whose tables cannot be defined twice, such as every SQLModel application
-- pytest started above the project reads the `[tool.modulith]` of each test's project, and `breakpoint()` works in an isolated test
+- `@pytest.mark.modulith_isolated` tests get the options, the ini file and the working directory of the run, `breakpoint()` works in them, and Ctrl-C ends the session
 - A test no longer leaves its outbox store, its database connections or an unloaded library behind for the next one, and the time modupy needs to start no longer counts against `.within()`
-- A test suite that turns `ResourceWarning` into an error no longer fails now and then with `unclosed database` when a test ends while the outbox opens a connection to SQLite
->>>>>>> 081e4a9
+
+### Security
+
+- The process-topology proxy no longer lets any client on the same host choose the client address and scheme that workers see (`FORWARDED_ALLOW_IPS`, under Changed)
+- A worker's redirect to `//evil.example/` no longer leaves your host: the proxy sent it to the client as it was
+- modupy refuses a `pyproject.toml` above the working directory that somebody else could have put there: one that belongs to, or can be written by, a user who has no such right on the working directory. It decides which package is imported. The working directory's own file is always trusted
+- modupy refuses a state directory for the `shm` broker when another user owns a directory above it or may write there through an ACL
+- A stored event or a broker message can no longer make a worker build a class that is neither a dataclass nor marked `@event`, whatever type name it carries, with or without `allowed_event_types`
+- User names, passwords and the whole query of a database or broker URL are masked in every message, `postgresql+psycopg://***@db.example.com:5432/app?***`. 0.13.2 showed the user name, most query values, and the end of a password that holds an `@`
+
+### Upgrade checklist
+
+From 0.13.2. Steps 1 to 5 run in a branch and change no data.
+
+**1. Install.** Raise your own pins of `alembic` (1.18), `psycopg` (3.3.9), `pluggy` (1.4) and `pytest-asyncio` (0.23.4) if they are lower.
+
+```bash
+pip install -U 'modupy[fastapi,cli]'   # with the extras you use; uv: uv sync --upgrade-package modupy
+```
+
+**2. Check that it starts:**
+
+```bash
+modulith doctor
+```
+
+`overall: error` names what stops the app and what to type. New reasons are:
+
+- a connection URL that its driver would misread. Write `@` as `%40`, `/` as `%2F`, `?` as `%3F`, `#` as `%23` and `[` as `%5B` in user names and passwords, and a `%` in a database or file name as `%25`
+- a `@listener` that could never run
+- a `pyproject.toml` or state directory that another user controls
+
+A WARNING about an unknown option or variable means that it never did anything. Correct the name, or delete it. An option of the broker shows up only with that broker configured, so run this with the settings of production, not of your laptop.
+
+**3. Check the boundaries**, first without the baseline:
+
+```bash
+modulith verify
+```
+
+Read `listener-not-imported` first: those listeners never ran, and adding the import starts them. Do not leave this to `--mode=ratchet`. It stays green with a baseline that 0.13.2 wrote, and only a note says how many violations are new. For a line you want to keep, end it with `# modulith: ignore[<rule>]`. With `auto_discover = false`, or a package in which it found no module, 0.13.2 checked nothing and passed; both are checked now.
+
+**4. Check your event fields**, if you use the outbox or a broker:
+
+```bash
+grep -rnE 'Sequence\[|Mapping\[|Iterable\[|Set\[|TypedDict|NamedTuple|^type ' myapp/contracts*
+```
+
+Change each listener that reads such a field as JSON: `line["price"]` becomes `line.price`. [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md#from-0132-event-values) has the full table, and a script that finds stored events which this release cannot read. Let 0.13.2 deliver those before you deploy.
+
+**5. Run your tests.**
+
+```bash
+pytest
+```
+
+**6. Deploy.** Run the migration first. 0.13.2 keeps working on the migrated database, so nothing has to stop.
+
+```bash
+modulith migrate
+```
+
+Then update the processes that listen to events, and after them the ones that publish. Until all of them run this release, add no field to an event: 0.13.2 cannot read an event with a field it does not know.
+
+**7. When everybody on the project has upgraded:**
+
+```bash
+modulith verify --update-baseline   # only if you have a baseline; commit it. 0.13.2 cannot read the new format
+modulith events --update-schemas    # only with the outbox or a broker; commit .modulith-event-schemas.json
+rm -f .modulith-schemas.json        # the cache of the old doctor
+```
+
+**Going back to 0.13.2.** It runs on the migrated tables and delivers the events that wait there, except those that hold one of the [new forms](MIGRATION_GUIDE.md#from-0132-event-values). Restore `.modulith-baseline.json` and the listeners you changed in step 4 from git. Only its `modulith migrate` fails, with `Can't locate revision identified by '0010_outbox_sqlite_pending'`. If your deploy runs it, run this SQL first (after `modulith migrate --schema orders`, the table is `orders.modulith_alembic_version`):
+
+```sql
+UPDATE modulith_alembic_version SET version_num = '0009_outbox_ts_microseconds';
+```
+
+When you upgrade again, `modulith migrate` is all it takes.
+
+#### Check these only if they apply to you
+
+Scripts and pipelines
+
+- These exit 1 where they exited 0: `modulith doctor` when the app would not start or its broker does not answer, `modulith outbox retry` and `dead-letter --retry-all` when a listener failed again, `modulith migrate <revision>` on a database already past it, and `modulith verify` for a package without modules. `modulith broker` commands that cannot reach the broker exit 1 instead of 2
+- Add `--force` to scripts that write `modulith k8s-manifest --output` over a file
+- `outbox.force_retry()` returns `"failed"` instead of `"retried"` for a listener that failed again
+
+Logs and alerts
+
+- The startup line `ready` is gone. Wait for `ready on http://...` with one process per module, and for uvicorn's `Application startup complete` otherwise
+- The lines for a failed listener, a delivery's `last_error` and the serializer's errors start with the exception's type or name the event. A failed broker delivery is logged by `modulith.adapters.shm`, `modulith.adapters.db` or `modulith.consumer`, no longer by `modulith.runtime`
+- The supervisor relays a worker's line at its own level, `ERROR:  [orders] myapp.orders: ...`, where it was a WARNING. Most lines about each start, stop and request are at DEBUG
+
+Outbox and database
+
+- `bind_session()` raises in a `def` dependency with `yield`, where it never worked, and for an object that cannot take a row, such as a connection or a sessionmaker. Use `transaction()` in the route, or an `async def` dependency
+- Your own Alembic: look for `op.drop_table('event_publications')` in revisions you already generated, and delete it before they run on another database. If you ran `modulith migrate` of 0.13.2 in that database, check that your `alembic_version` table still holds your revision
+- `publish_sync()` and `await publish()` in one process use a connection pool each. Allow for twice the connections on the server
+- A slow listener takes a large commit in turns of `pool_size`. Raise `pool_size` to run more at once
+- `JsonEventSerializer()` without `allowed_event_types` builds only dataclasses and classes marked `@event`. Mark the others, or list them
+
+Processes and brokers
+
+- `redis-streams`: if a module's listeners must not overlap, set `dispatch_concurrency = 1` under `[tool.modulith.broker_options]` and run one worker for it
+- `FORWARDED_ALLOW_IPS` takes the addresses or networks of your ingress. Without it workers see the proxy as the client and `http` as the scheme
+- If you build links from `request.base_url`, let only your own host names through your ingress
+- A process that must outlive the worker that started it needs `subprocess.Popen(..., start_new_session=True)`
+- Two modupy apps on one machine need their own `--worker-port-base`
+- Kubernetes and extracted services: run `modulith k8s-manifest --force` and `modulith extract` again. The new files carry the timeouts that stop occasional 502s behind a load balancer, and the outbox settings of your `pyproject.toml`. In a pod they win over the same variable in the Secret, so change them in `pyproject.toml` and generate again
+- Kubernetes pods, extracted services and workers you start by hand send every event they publish to the broker, also one that only their own module listens to, because somebody else may listen to it. While the broker is down, such a `publish()` outside a transaction raises after the module's own listeners have run. Set `MODULITH_REMOTE_EVENT_TYPES` on them to the events that others listen to, or to an empty string, and every other event stays in the process
+
+Tests
+
+- A `scenario` that never calls `.within()` fails instead of passing unseen, `modulith_module(mock_modules=[...])` refuses a name like `inventory` or `myapp.inventry` when the module is `myapp.inventory`, and `@pytest.mark.modulith_isolated` tests get the options in `addopts`, such as `-W error`
+- A test that lists every published event can see more of them, because listeners of modules imported before the fixture are no longer dropped
+- If the top of `conftest.py` changes the FastAPI app itself, as with `app.dependency_overrides[...] = ...`, move that into a fixture: a `modulith_app` test that imports the application gets a new `app`
 
 ## [0.13.2] — 2026-10-22
 
