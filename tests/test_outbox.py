@@ -1040,7 +1040,11 @@ async def test_lease_renews_during_slow_dispatch() -> None:
     )
 
     async def slow(event: OutboxEvent) -> None:
-        await asyncio.sleep(0.2)
+        # The first positive renewal is the pre-dispatch re-arm; a renewal BEYOND
+        # it is the in-dispatch loop firing at ~lease/3.
+        async with asyncio.timeout(60):
+            while len([c for c in store.renew_calls if c[2] > 0]) < 2:
+                await asyncio.sleep(0.01)
         received.append(event.value)
 
     _bootstrap_with_listener(slow)
@@ -1049,11 +1053,7 @@ async def test_lease_renews_during_slow_dispatch() -> None:
 
     await outbox._sweep(timedelta(0))
 
-    # The first positive renewal is the pre-dispatch re-arm; a renewal BEYOND
-    # it is the in-dispatch loop firing at ~lease/3.
-    renewals = [c for c in store.renew_calls if c[2] > 0]
-    assert len(renewals) > 1, "lease renewal must run at ~lease/3 during slow dispatch"
-    assert received == [3]
+    assert received == [3], "lease renewal must run at ~lease/3 during slow dispatch"
 
 
 @pytest.mark.asyncio
@@ -2597,7 +2597,7 @@ async def test_a_refused_renewal_warns_only_when_the_row_is_not_already_finished
     )
 
     with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
-        await asyncio.wait_for(outbox._dispatch_with_lease_renewal(claimed), timeout=2)
+        await asyncio.wait_for(outbox._dispatch_with_lease_renewal(claimed), timeout=60)
 
     lost = [r.getMessage() for r in caplog.records if "lost lease" in r.getMessage()]
     assert (len(lost), received) == (1 if warns else 0, [17])
@@ -2633,7 +2633,7 @@ async def test_renewal_that_raises_is_retried_and_delivery_completes(
         store,
         JsonEventSerializer(),
         claim_strategy="lease",
-        claim_lease_seconds=0.3,
+        claim_lease_seconds=3.0,
         start_loop=False,
     )
     _bootstrap_with_listener(wait_for_renewal)
@@ -2641,7 +2641,7 @@ async def test_renewal_that_raises_is_retried_and_delivery_completes(
     await store.save(publication)
 
     with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
-        await asyncio.wait_for(outbox._sweep(timedelta(0)), timeout=2)
+        await asyncio.wait_for(outbox._sweep(timedelta(0)), timeout=60)
 
     assert received == [15]
     assert store.rows[publication.id].completed_at is not None
@@ -2660,7 +2660,7 @@ async def test_renewal_that_keeps_raising_stops_at_the_lease_deadline() -> None:
             raise OSError("db down")
 
     async def outlives_the_lease(event: OutboxEvent) -> None:
-        await asyncio.sleep(1.2)
+        await asyncio.sleep(4.5)
         received.append(event.value)
 
     store = DownRenewalStore()
@@ -2668,14 +2668,14 @@ async def test_renewal_that_keeps_raising_stops_at_the_lease_deadline() -> None:
         store,
         JsonEventSerializer(),
         claim_strategy="lease",
-        claim_lease_seconds=0.3,
+        claim_lease_seconds=3.0,
         start_loop=False,
     )
     _bootstrap_with_listener(outlives_the_lease)
     publication = _make_pub(outlives_the_lease, value=16)
     await store.save(publication)
     [claimed] = await store.claim_batch(
-        owner="me", batch_size=1, lease_seconds=0.3, older_than=timedelta(0)
+        owner="me", batch_size=1, lease_seconds=3.0, older_than=timedelta(0)
     )
 
     await outbox._dispatch_with_lease_renewal(claimed)

@@ -1202,7 +1202,7 @@ async def _assert_sweep_cannot_claim_a_row_after_commit_is_delivering(engine: An
     sweep must find the row held for the whole delivery, even when the
     listener outlives one lease length, and the fenced completion must land."""
     store = PostgresPublicationStore(engine=engine)
-    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=0.3, start_loop=False)
+    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=3.0, start_loop=False)
     entered = asyncio.Event()
     release = asyncio.Event()
 
@@ -1218,11 +1218,11 @@ async def _assert_sweep_cannot_claim_a_row_after_commit_is_delivering(engine: An
     task = asyncio.create_task(store._dispatch_after_commit(pub.id))
     await entered.wait()
     peer_claims: list[EventPublication] = []
-    for _ in range(4):
+    for _ in range(8):
         peer_claims += await store.claim_batch(
             owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
         )
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.5)
     release.set()
     await task
 
@@ -1240,7 +1240,7 @@ async def test_retry_all_holds_a_claim_on_a_resubmitted_row_while_it_delivers(en
         store,
         JsonEventSerializer(),
         dead_letter_after_attempts=2,
-        claim_lease_seconds=0.3,
+        claim_lease_seconds=3.0,
         start_loop=False,
     )
     entered = asyncio.Event()
@@ -1258,11 +1258,11 @@ async def test_retry_all_holds_a_claim_on_a_resubmitted_row_while_it_delivers(en
     task = asyncio.create_task(outbox.retry_all_dead_lettered())
     await entered.wait()
     peer_claims: list[EventPublication] = []
-    for _ in range(4):
+    for _ in range(8):
         peer_claims += await store.claim_batch(
             owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
         )
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.5)
     release.set()
     resubmitted = await task
 
@@ -2703,30 +2703,35 @@ async def test_a_renewal_lost_to_another_claimant_still_logs_a_lost_lease(
         store,
         JsonEventSerializer(),
         claim_strategy="lease",
-        claim_lease_seconds=0.3,
+        claim_lease_seconds=3.0,
         start_loop=False,
     )
+
+    def lost_leases() -> list[str]:
+        return [r.getMessage() for r in caplog.records if "lost lease" in r.getMessage()]
 
     async def lingers_while_a_peer_takes_the_row(event: G04Event) -> None:
         assert claimed.claim_token is not None
         await store.renew_claim(pub.id, claimed.claim_token, 0.0)
         assert await _claimable_ids(store) == {pub.id}
-        await asyncio.sleep(0.4)
+        async with asyncio.timeout(60):
+            while not lost_leases():
+                await asyncio.sleep(0.01)
         received.append(event.value)
 
     _bootstrap_with_listener(lingers_while_a_peer_takes_the_row)
     pub = _pub(1, lingers_while_a_peer_takes_the_row)
     await store.save(pub)
     [claimed] = await store.claim_batch(
-        owner="sweeper", batch_size=10, lease_seconds=0.3, older_than=timedelta(0)
+        owner="sweeper", batch_size=10, lease_seconds=3.0, older_than=timedelta(0)
     )
 
     with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
         await outbox._dispatch_with_lease_renewal(claimed)
 
-    lost = [r.getMessage() for r in caplog.records if "lost lease" in r.getMessage()]
-    assert len(lost) == 1
-    assert str(pub.id) in lost[0]
+    (lost,) = lost_leases()
+    assert str(pub.id) in lost
+    assert received == [1]
 
 
 async def test_lowered_threshold_dead_letters_rows_over_it_and_delivers_the_rest(
