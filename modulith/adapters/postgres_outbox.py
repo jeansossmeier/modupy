@@ -334,7 +334,9 @@ _ANSWER_TIMEOUT_S = 60.0
 # one cut off doubles the limit of the next, up to this many times the limit.
 _SWEEP_TIMEOUT_FACTOR = 10.0
 # The same for what a shutdown waits for: closing a pool, and a cancelled call.
-_CLOSE_TIMEOUT_S = 5.0
+# Up to four of them follow the outbox's 10 s grace period, and a supervisor
+# usually kills after 30 s.
+_CLOSE_TIMEOUT_S = 3.0
 
 # How many ids ``purge_completed`` reads at a time, how many rows it deletes per
 # transaction, and per statement: SQLite before 3.32 takes at most 999 parameters.
