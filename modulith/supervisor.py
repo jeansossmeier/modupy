@@ -44,6 +44,7 @@ import contextlib
 import copy
 import errno
 import functools
+import importlib.util
 import json
 import logging
 import os
@@ -246,6 +247,18 @@ def _port_in_use_error(port: int) -> Exception:
     from .config import ConfigurationError
 
     return ConfigurationError(f"port {port} is already in use; choose another --port")
+
+
+def require_server_packages() -> None:
+    """Raise ConfigurationError unless the proxy and the workers have what they run on."""
+    from .config import ConfigurationError
+
+    needed = ("fastapi", "uvicorn", "httpx")
+    if missing := [name for name in needed if importlib.util.find_spec(name) is None]:
+        raise ConfigurationError(
+            "the process topology needs packages this environment does not have: "
+            f"{', '.join(missing)}. Run: pip install 'modupy[fastapi]'"
+        )
 
 
 # Parent-death signal support (Linux only). libc is resolved in the *parent*

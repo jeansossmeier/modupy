@@ -397,9 +397,14 @@ def create_app() -> FastAPI:
     if supervised:
         _let_the_supervisor_speak()
 
-    from fastapi import FastAPI, Request
-    from fastapi.responses import JSONResponse
-    from starlette.routing import Match
+    try:
+        from fastapi import FastAPI, Request
+        from fastapi.responses import JSONResponse
+        from starlette.routing import Match
+    except ModuleNotFoundError as exc:
+        raise ConfigurationError(
+            f"a worker needs {exc.name}, which is not installed. Run: pip install 'modupy[fastapi]'"
+        ) from None
 
     from . import ModuleInfo, bootstrap, configure
     from ._shutdown import DEFAULT_STOP_TIMEOUT_S, cancel_and_wait

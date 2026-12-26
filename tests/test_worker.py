@@ -102,6 +102,14 @@ def _set_worker_env(monkeypatch, module: str, package: str = "fakeapp") -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_a_worker_without_fastapi_names_the_command_that_installs_it(monkeypatch) -> None:
+    _set_worker_env(monkeypatch, "orders")
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+
+    with pytest.raises(ConfigurationError, match=r"needs fastapi.*pip install 'modupy\[fastapi\]'"):
+        create_app()
+
+
 def test_missing_env_raises(monkeypatch) -> None:
     monkeypatch.delenv("MODULITH_MODULE", raising=False)
     monkeypatch.delenv("MODULITH_APP_PACKAGE", raising=False)

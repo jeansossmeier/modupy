@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import socket
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -157,6 +158,29 @@ def test_an_unreadable_proxy_limit_is_an_error(
 
     assert result.exit_code == 1
     assert "MODULITH_PROXY_MAX_BODY_BYTES must be a positive integer" in result.output
+
+
+@pytest.mark.parametrize("package", ["fastapi", "uvicorn", "httpx"])
+@pytest.mark.parametrize("command", ["run", "dev", "doctor"])
+def test_a_missing_server_package_is_one_line_with_the_command_that_installs_it(
+    project: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    silent_port: int,
+    command: str,
+    package: str,
+) -> None:
+    project('topology = "processes"\nbroker = "shm"\n')
+    monkeypatch.setitem(sys.modules, package, None)
+    # A port in use, so that a command which tries to start all the same comes back.
+    serve = [] if command == "doctor" else ["fakeapp.main:app", "--port", str(silent_port)]
+
+    result = runner.invoke(app, [command, *serve])
+
+    assert result.exit_code == 1, result.output
+    line = next((line for line in result.output.splitlines() if "pip install" in line), "")
+    assert f"does not have: {package}. Run: pip install 'modupy[fastapi]'" in line
+    if command != "doctor":
+        assert result.output.strip() == line
 
 
 def test_a_worker_on_the_default_port_of_run_is_a_warning(project: Callable[..., None]) -> None:

@@ -374,6 +374,7 @@ def _check_workers(rt: Runtime) -> HealthCheck:
         _env_positive_int,
         derive_specs_from_config,
         discover_module_names,
+        require_server_packages,
     )
 
     cfg = rt.config
@@ -402,6 +403,7 @@ def _check_workers(rt: Runtime) -> HealthCheck:
     attempt(lambda: derive_specs_from_config({**config, **workers}))
     attempt(lambda: derive_specs_from_config({**config, **own_process}))
     if needed:
+        attempt(require_server_packages)
         for variable in ("MODULITH_PROXY_MAX_BODY_BYTES", "MODULITH_PROXY_MAX_CONNECTIONS"):
             attempt(partial(_env_positive_int, variable, 1))
         for name in names:

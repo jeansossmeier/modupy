@@ -661,6 +661,12 @@ def _exec_uvicorn(argv: list[str]) -> None:
     exit 2 reserved for internal bugs.
     """
     _prefer_sibling_uvicorn()
+    if importlib.util.find_spec("uvicorn") is None and (found := shutil.which("uvicorn")):
+        typer.echo(
+            f"note: uvicorn is not installed in this environment, so {found} runs the "
+            "application. If it cannot import it, run: pip install 'modupy[fastapi]'",
+            err=True,
+        )
     try:
         os.execvp("uvicorn", argv)
     except OSError as exc:
@@ -1321,12 +1327,22 @@ def _run_process_topology(
     the caller) and the level forwarded to every worker subprocess, so one
     flag governs the whole deployment's verbosity.
     """
-    from .supervisor import Restart, derive_specs_from_config, run_supervised
+    from .supervisor import (
+        Restart,
+        derive_specs_from_config,
+        require_server_packages,
+        run_supervised,
+    )
 
     # Argument validation precedes environment preconditions (bootstrap).
     workers_map: dict[str, Any] | None = None
     if workers_json:
         workers_map = _parse_workers_json(workers_json)
+    try:
+        require_server_packages()
+    except ConfigurationError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
 
     # _configure_process_runtime already resolved the configuration and
     # guaranteed a package (explicit, or derived from app_module), so the
@@ -3705,8 +3721,8 @@ def migrate(
         from sqlalchemy.exc import SQLAlchemyError
     except ImportError:
         typer.echo(
-            "error: modulith migrate needs Alembic and SQLAlchemy. Install "
-            "'modupy[postgres]' or 'modupy[database]'.",
+            "error: modulith migrate needs Alembic and SQLAlchemy, which are not installed. "
+            "Run: pip install 'modupy[postgres]' (for MySQL or SQLite: 'modupy[database]')",
             err=True,
         )
         raise typer.Exit(code=1) from None
