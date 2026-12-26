@@ -4370,7 +4370,7 @@ async def test_a_failing_early_release_costs_one_row_not_the_batch(
     _bootstrap_with_listener(record)
     now = datetime.now(UTC)
     waiting = [
-        _pub(i, published_at=now - timedelta(minutes=10 - i), attempt_count=3, last_attempt_at=now)
+        _pub(i, published_at=now - timedelta(minutes=10 - i), attempt_count=9, last_attempt_at=now)
         for i in (1, 2)
     ]
     ready = _pub(3, published_at=now - timedelta(minutes=1))
