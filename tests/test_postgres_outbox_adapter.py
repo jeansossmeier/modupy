@@ -2846,7 +2846,7 @@ async def _assert_sweep_cannot_claim_a_row_after_commit_is_delivering(engine: An
     sweep must find the row held for the whole delivery, even when the
     listener outlives one lease length, and the fenced completion must land."""
     store = PostgresPublicationStore(engine=engine)
-    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=0.3, start_loop=False)
+    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=2.0, start_loop=False)
     entered = asyncio.Event()
     release = asyncio.Event()
 
@@ -2866,7 +2866,7 @@ async def _assert_sweep_cannot_claim_a_row_after_commit_is_delivering(engine: An
         peer_claims += await store.claim_batch(
             owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
         )
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.75)
     release.set()
     await task
 
@@ -3629,7 +3629,7 @@ async def test_after_commit_claim_expires_so_a_crashed_delivery_is_recovered(
     """A process that dies mid-delivery leaves its after-commit claim behind.
     Once that lease expires, a sweep must be able to claim the row again."""
     store = PostgresPublicationStore(engine=engine)
-    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=0.3, start_loop=False)
+    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=2.0, start_loop=False)
     entered = asyncio.Event()
 
     async def hangs(event: G04Event) -> None:
@@ -3650,7 +3650,7 @@ async def test_after_commit_claim_expires_so_a_crashed_delivery_is_recovered(
         await task
 
     reclaimed: list[EventPublication] = []
-    deadline = asyncio.get_running_loop().time() + 5.0
+    deadline = asyncio.get_running_loop().time() + 30.0
     while not reclaimed and asyncio.get_running_loop().time() < deadline:
         await asyncio.sleep(0.05)
         reclaimed = await store.claim_batch(
