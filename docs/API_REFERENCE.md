@@ -599,11 +599,11 @@ sweeper whose duplicate delivery failed inserts again a record its peer
 already delivered and removed; that record is then delivered again until
 it dead-letters. ``count_unknown_listeners(known) -> dict[str, int]``
 counts the pending records of each listener id outside ``known``
-(broker-route records aside), so ``modulith outbox status`` and a
-process-per-module worker can report records whose listener no module
-registers as it is imported. ``find_untaken_listeners(idle)`` names the
-listeners whose records nobody tried for ``idle``, which a worker reports
-too. ``reopen(publication_id) -> bool`` gives a dead-lettered record a
+(broker-route records aside), so ``modulith outbox status`` can report
+records whose listener no module registers as it is imported.
+``find_untaken_listeners(idle)`` names the listeners whose records nobody
+tried for ``idle``, which a process-per-module worker reports.
+``reopen(publication_id) -> bool`` gives a dead-lettered record a
 fresh attempt budget only while it is still dead-lettered, in place of a
 ``save``. ``find_recent(since)`` and ``count_purgeable(older_than)`` serve
 the ``modulith outbox`` commands. ``find_incomplete``
