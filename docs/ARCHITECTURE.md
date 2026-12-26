@@ -760,9 +760,10 @@ without closing costs one call and does not hold the retry loop for good. A
 sweep may have a large table to read: each one that was cut off doubles the
 limit of the next, up to ten times, until one finishes within 60 s. The
 `modulith outbox` commands limit only the opening of their connection. At
-shutdown a call in flight and the closing of each connection pool get 5 s, then
-the connections are dropped with a WARNING, so a stop on a dead connection
-takes up to about 30 s.
+shutdown the closing of each connection pool gets 5 s, then its connections are
+dropped with a WARNING. A delivery the stop cancels is first released with a call
+of its own, which has the 60 s limit, so a stop with deliveries in flight on a
+dead connection can take minutes.
 
 Note what `FOR UPDATE SKIP LOCKED` does and does not buy on its own: under
 `"none"` and `"advisory_lock"` the row locks taken by the sweep query are
