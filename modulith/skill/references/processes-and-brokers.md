@@ -56,7 +56,7 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 - **API docs** are per module, on the public port: `/<module>/docs`, `/<module>/redoc`, `/<module>/openapi.json`. `/docs` is a 404.
 - **Crashes:** the supervisor restarts a crashed worker after 1, 2, 4, 8, then 16 seconds (`worker orders exited with code 1; restarting in 2.0s`). After six crashes in a row it stops: `worker orders crashed 6 times in a row with no healthy run in between (last exit code 1) — giving up; not respawning.` A run of 60 seconds resets the count. Meanwhile the proxy answers `502 {"detail":"backend unreachable"}` for that module.
 - **Logs:** the supervisor prints every worker line with the worker's name in front, such as `[orders]`.
-- **Stop:** Ctrl-C or SIGTERM to the main process stops the proxy, which finishes the requests in flight, then every worker; a worker still alive after 30 seconds is killed. A second Ctrl-C kills everything at once. Under systemd set `KillMode=mixed`, or the workers get the SIGTERM too and leave before the proxy is done.
+- **Stop:** Ctrl-C or SIGTERM to the main process stops the proxy, which finishes the requests in flight, then every worker; a worker still alive after 30 seconds is killed. A process a worker started ends once the worker is gone (Linux and macOS), also after a crash, unless it was started with `start_new_session=True`. A second Ctrl-C kills everything at once. Under systemd set `KillMode=mixed`, or the workers get the SIGTERM too and leave before the proxy is done.
 - **A worker port already in use** when it starts logs `worker orders: port 9002 is already in use, ...`; the other modules still start. Free the port, or move the range with `--worker-port-base`.
 
 ## What never reaches a worker

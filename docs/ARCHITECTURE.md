@@ -616,7 +616,8 @@ A background retry loop drives redelivery:
     `multiprocessing` or `ProcessPoolExecutor` child: it keeps a copy of the
     lock connection's socket, so the session and its locks outlive the process
     for as long as that descendant lives. An orphaned `ProcessPoolExecutor`
-    worker does not exit on its own, so it must be killed to free the locks.
+    worker does not exit on its own, so it must be killed to free the locks;
+    under `--topology processes` the supervisor does that.
     Start such children with the `spawn` or `forkserver` method
     (`multiprocessing.get_context("spawn")`, passed as `ProcessPoolExecutor`'s
     `mp_context`), which does not inherit the connection.
@@ -1328,7 +1329,10 @@ split-readiness with 80%/95% thresholds.
   **exponential backoff (1 s doubling to 16 s)** plus a crash-loop breaker that
   gives up after six consecutive crashes. On POSIX each worker leads a process
   group of its own, so a terminal's Ctrl-C reaches the supervisor only and the
-  workers outlive the proxy's drain. On shutdown: POSIX `SIGTERM`s all
+  workers outlive the proxy's drain. Once a worker is gone, crashed or
+  stopped, the supervisor ends what is left in its group (`SIGTERM`, a second
+  later `SIGKILL`), because a forked child would hold the worker's port and
+  database connections. On shutdown: POSIX `SIGTERM`s all
   workers, waits, then `SIGKILL`s stragglers; Windows has no signal delivery on
   `subprocess.Popen` — `terminate()`/`kill()` both call `TerminateProcess`, an
   immediate, unmaskable hard kill with no graceful pass, so the SIGKILL step

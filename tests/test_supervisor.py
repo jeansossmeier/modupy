@@ -23,6 +23,7 @@ import os
 import re
 import signal
 import socket
+import subprocess
 import sys
 import time
 from collections.abc import Iterator
@@ -34,6 +35,7 @@ from fastapi import Request
 from modulith.supervisor import (
     Supervisor,
     WorkerSpec,
+    _end_descendants,
     _env_flag,
     _exited,
     _port_held,
@@ -1350,11 +1352,14 @@ async def test_stop_sigkills_only_the_worker_still_alive_at_timeout() -> None:
 
 
 # A worker that starts a helper subprocess inheriting its stdout and stderr,
-# records the helper's pid, then either exits at once or keeps running.
+# records the helper's pid, then either exits at once or keeps running. The helper
+# has left the worker's process group, so it outlives the worker.
 # argv: pid file, helper sleep seconds, "exit" | "stay".
 _DESCENDANT_WORKER = """
 import os, subprocess, sys, time
-helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(%s)" % sys.argv[2]])
+helper = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(%s)" % sys.argv[2]], start_new_session=True
+)
 with open(sys.argv[1], "a") as f:
     f.write("%d\\n" % helper.pid)
 if sys.argv[3] == "exit":
@@ -1527,9 +1532,161 @@ async def test_exited_passes_on_a_cancellation_aimed_at_its_caller() -> None:
         await task
 
 
+# A worker with a child in its own process group, which records its pid once it is
+# set up. SIGTERM ends the worker as its default action does, or, with "tell",
+# after it told the child to finish and waited for it.
+# argv: pid file, child source, "exit" | "stay" | "tell".
+_PARENT_WORKER = """
+import os, signal, subprocess, sys, time
+child = subprocess.Popen(
+    [sys.executable, "-c", sys.argv[2], sys.argv[1]], stdin=subprocess.PIPE
+)
+def tell(*_):
+    time.sleep(0.5)
+    child.communicate(b"finish")
+    os._exit(0)
+if sys.argv[3] == "tell":
+    signal.signal(signal.SIGTERM, tell)
+while not (os.path.exists(sys.argv[1]) and str(child.pid) in open(sys.argv[1]).read().split()):
+    time.sleep(0.02)
+print("child started", flush=True)
+if sys.argv[3] == "exit":
+    os._exit(3)
+time.sleep(60)
+"""
+_NOTE_PID = "import os, signal, sys, time\nopen(sys.argv[1], 'a').write('%d ' % os.getpid())\n"
+_CHILD = _NOTE_PID + "time.sleep(600)"
+_STUBBORN_CHILD = (
+    "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + _NOTE_PID + "time.sleep(600)"
+)
+_FINISHING_CHILD = _NOTE_PID + "sys.stdin.read(); open(sys.argv[1] + '.finished', 'w')"
+
+
+def _parent_builder(pid_file: Any, child: str, then: str) -> Any:
+    return lambda spec, port: [sys.executable, "-c", _PARENT_WORKER, str(pid_file), child, then]
+
+
+def _running(pid: int) -> bool:
+    """Whether ``pid`` runs; a zombie nobody has reaped yet does not."""
+    done = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return done.stdout.strip()[:1] not in ("", "Z")
+
+
+async def _children(caplog: pytest.LogCaptureFixture, pid_file: Any, count: int) -> list[int]:
+    """The pids of the first ``count`` children, once their workers know of them."""
+    deadline = time.monotonic() + 60.0
+    while len(_messages(caplog, "child started", logging.INFO)) < count:
+        assert time.monotonic() < deadline, "the worker never started its child"
+        await asyncio.sleep(0.02)
+    return [int(pid) for pid in pid_file.read_text().split()[:count]]
+
+
+_PROCESS_GROUPS = pytest.mark.skipif(sys.platform == "win32", reason="needs process groups")
+
+
+@pytest.mark.real_process
+@_PROCESS_GROUPS
+@pytest.mark.parametrize("child", [_CHILD, _STUBBORN_CHILD], ids=["default", "ignores SIGTERM"])
+async def test_stop_ends_what_a_worker_left_running(
+    tmp_path, caplog: pytest.LogCaptureFixture, child: str
+) -> None:
+    caplog.set_level(logging.INFO, logger="modulith.supervisor")
+    pid_file = tmp_path / "children"
+    sup = Supervisor(
+        [WorkerSpec("orders", "fakeapp", 9001)],
+        command_builder=_parent_builder(pid_file, child, "stay"),
+    )
+    await sup.start()
+    try:
+        (pid,) = await _children(caplog, pid_file, 1)
+        assert _running(pid)
+
+        await sup.stop()
+
+        assert not _running(pid)
+    finally:
+        _kill_descendants(pid_file)
+        await sup.stop()
+
+
+@pytest.mark.real_process
+@_PROCESS_GROUPS
+async def test_stop_leaves_a_worker_the_time_to_finish_its_own_children(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="modulith.supervisor")
+    pid_file = tmp_path / "children"
+    sup = Supervisor(
+        [WorkerSpec("orders", "fakeapp", 9001)],
+        command_builder=_parent_builder(pid_file, _FINISHING_CHILD, "tell"),
+    )
+    await sup.start()
+    try:
+        await _children(caplog, pid_file, 1)
+
+        await sup.stop()
+
+        assert (tmp_path / "children.finished").exists()
+    finally:
+        _kill_descendants(pid_file)
+        await sup.stop()
+
+
+@pytest.mark.real_process
+@_PROCESS_GROUPS
+async def test_what_a_crashed_worker_left_running_ends_before_the_respawn(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="modulith.supervisor")
+    pid_file = tmp_path / "children"
+    still_running: list[bool] = []
+
+    def build(spec: WorkerSpec, port: int) -> list[str]:
+        if pid_file.exists():
+            still_running.append(_running(int(pid_file.read_text())))
+        command: list[str] = _parent_builder(pid_file, _CHILD, "exit")(spec, port)
+        return command
+
+    sup = Supervisor(
+        [WorkerSpec("orders", "fakeapp", 9001)],
+        command_builder=build,
+        restart_initial_delay=0.01,
+        max_restarts=1,
+    )
+    try:
+        await sup.start()
+        last = (await _children(caplog, pid_file, 2))[1]
+        assert still_running == [False]  # the first child, when its worker was respawned
+
+        deadline = time.monotonic() + 60.0
+        while not _messages(caplog, "giving up", logging.ERROR):
+            assert time.monotonic() < deadline, "the supervisor never gave up"
+            await asyncio.sleep(0.02)
+        assert not _running(last)
+    finally:
+        _kill_descendants(pid_file)
+        await sup.stop()
+
+
+@pytest.mark.real_process
+@_PROCESS_GROUPS
+def test_a_group_id_that_belongs_to_another_process_by_now_is_left_alone() -> None:
+    stranger = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    try:
+        assert list(_end_descendants(stranger.pid)) == []
+
+        assert stranger.poll() is None
+    finally:
+        stranger.kill()
+        stranger.wait()
+
+
 # A worker that listens on its port the way asyncio's create_server does. The
-# first run hands its listening socket to a helper that holds it for
-# argv[3] seconds, then dies; later runs serve, or exit 3 when the bind fails.
+# first run hands its listening socket to a helper outside its process group that
+# holds it for argv[3] seconds, then dies; later runs serve, or exit 3 when the
+# bind fails.
 # argv: port, pid file (also the first-run marker), helper hold seconds.
 _PORT_SHARING_WORKER = """
 import os, socket, subprocess, sys, time
@@ -1544,7 +1701,9 @@ except OSError as exc:
 sock.listen()
 if not os.path.exists(pid_file):
     helper = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(%s)" % hold], pass_fds=[sock.fileno()]
+        [sys.executable, "-c", "import time; time.sleep(%s)" % hold],
+        pass_fds=[sock.fileno()],
+        start_new_session=True,
     )
     with open(pid_file, "w") as f:
         f.write("%d\\n" % helper.pid)
@@ -1805,11 +1964,12 @@ async def test_stop_still_forwards_a_workers_final_lines(caplog) -> None:
     assert forwarded == [f"[orders] final-line-{i}" for i in range(500)]
 
 
-# A worker that hands its pipes to a helper which outlives it, then stays up.
+# A worker that hands its pipes to a helper outside its process group, which
+# outlives it, then stays up.
 # argv: pid file, helper source.
 _PIPE_HOLDING_WORKER = """
 import subprocess, sys, time
-helper = subprocess.Popen([sys.executable, "-c", sys.argv[2]])
+helper = subprocess.Popen([sys.executable, "-c", sys.argv[2]], start_new_session=True)
 with open(sys.argv[1], "a") as f:
     f.write("%d\\n" % helper.pid)
 time.sleep(30)
@@ -1875,7 +2035,9 @@ _PARTIAL_LINE_WORKER = """
 import subprocess, sys, time
 sys.stdout.write("last words")
 sys.stdout.flush()
-helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+helper = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+)
 with open(sys.argv[1], "a") as f:
     f.write("%d\\n" % helper.pid)
 time.sleep(30)

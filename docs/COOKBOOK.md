@@ -685,7 +685,8 @@ the process dies on a live host, unless a descendant forked from it is still
 running. A fork-started `multiprocessing` or `ProcessPoolExecutor` child keeps
 a copy of the lock connection's socket, so the locks stay held for as long as
 that child lives. An orphaned `ProcessPoolExecutor` worker does not exit on
-its own, so it must be killed to free the locks. Start such children with the
+its own, so it must be killed to free the locks; under `--topology processes`
+the supervisor does that. Start such children with the
 `spawn` or `forkserver` method. After a host loss or a network partition
 they stay locked until Postgres drops the dead session through TCP
 keepalive, about 2 h 11 min with stock Linux defaults. Lower the server's

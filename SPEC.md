@@ -922,6 +922,7 @@ hook whose scheme or destination is empty.
 - Stdout/stderr stream back with module-name prefixes
 - The proxy keeps an idle client connection open for 75 s (`UVICORN_TIMEOUT_KEEP_ALIVE`), longer than a load balancer does
 - SIGTERM and Ctrl-C stop the proxy first and the workers after it, and a second Ctrl-C kills them; crashed workers restart with exponential backoff
+- On POSIX, what a worker started in its process group ends once the worker is gone, before any restart
 - A crash is a process that exits. A worker that hangs without exiting is detected only with `worker_liveness_timeout_seconds` set (off by default): the supervisor then polls each worker's `/health` and kills one that has not answered for that long, which restarts it like a crash
 - Topology changes (worker count, module isolation) without app code changes
 

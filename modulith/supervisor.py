@@ -52,7 +52,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from types import FrameType
 from typing import TYPE_CHECKING, Any
@@ -270,6 +270,42 @@ else:
 _OWN_GROUP: dict[str, Any] = (
     {} if sys.platform == "win32" else {"process_group": 0, "stdin": subprocess.DEVNULL}
 )
+# How long what a worker left running gets to end after a SIGTERM, and after the
+# SIGKILL that follows.
+_GROUP_TIMEOUT = 1.0
+
+
+def _signal_group(leader: int, sig: int) -> bool:
+    """Send ``sig`` to the process group a dead process led; whether anything is left of it.
+
+    The system hands out no process id that still names a group. A process that
+    has this one is therefore a stranger, and the group is gone.
+    """
+    with contextlib.suppress(ProcessLookupError):
+        os.getpgid(leader)
+        return False
+    try:
+        os.killpg(leader, sig)
+    except OSError:  # nothing is left, or on macOS only zombies are
+        return False
+    return True
+
+
+def _end_descendants(leader: int) -> Iterator[None]:
+    """End what ``leader`` left running in its process group; the caller sleeps at each step.
+
+    For a process that this one started as the leader of a group and has reaped.
+    SIGTERM comes first, because a ``multiprocessing`` resource tracker frees the
+    shared memory of the others once they are gone.
+    """
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        deadline = time.monotonic() + _GROUP_TIMEOUT
+        left = _signal_group(leader, sig)
+        while left and time.monotonic() < deadline:
+            yield
+            left = _signal_group(leader, 0)
+        if not left:
+            return
 
 
 # ---------------------------------------------------------------------------
@@ -527,6 +563,8 @@ class Supervisor:
         )
         # Keyed by instance name (module_name, or module_name-N for replicas).
         self._processes: dict[str, asyncio.subprocess.Process] = {}
+        # Workers that lead a process group which has not been ended yet.
+        self._group_leaders: set[asyncio.subprocess.Process] = set()
         self._monitor_tasks: list[asyncio.Task[None]] = []
         # A set with drop-on-done callbacks: every (re)spawn adds two log
         # forwarders, so pruning only in stop() would grow this without bound
@@ -622,7 +660,8 @@ class Supervisor:
         exit while the proxy still drains, taking the modules an in-flight
         request may need. In a group of its own it stops when ``stop()`` tells
         it to, as after a SIGTERM. Its stdin is empty, because the terminal
-        would suspend a background group that reads from it. Windows can only
+        would suspend a background group that reads from it. What the worker
+        started ends with it (see ``_end_group``). Windows can only
         end a process that ignores Ctrl-C the hard way, so workers there keep
         getting it, and ``hold_restarts`` keeps them from being respawned.
         """
@@ -638,6 +677,8 @@ class Supervisor:
             **_OWN_GROUP,
         )
         self._processes[name] = proc  # atomic: no await before this point
+        if _OWN_GROUP:
+            self._group_leaders.add(proc)
         # Log under the INSTANCE name, not spec.module_name: with
         # worker_count > 1 every replica shares one module name, so a
         # module-name prefix would make all replicas' interleaved output
@@ -720,6 +761,18 @@ class Supervisor:
         if transport is not None:
             transport.close()
 
+    async def _end_group(self, proc: asyncio.subprocess.Process) -> None:
+        """End what the exited worker ``proc`` started and left running, once.
+
+        A fork-started pool child, say, never ends by itself and holds the
+        worker's listening socket and database connections. Once, and as soon as
+        the worker is gone: later its process id may name another group.
+        """
+        if proc in self._group_leaders:
+            for _ in _end_descendants(proc.pid):
+                await asyncio.sleep(_EXIT_POLL_INTERVAL)
+            self._group_leaders.discard(proc)
+
     async def _release_spawn(self, name: str, proc: asyncio.subprocess.Process) -> None:
         """Settle a dead spawn: drain its forwarders, then close its transport."""
         await self._drain_log_tasks(self._instance_log_tasks.pop(name, set()))
@@ -758,6 +811,7 @@ class Supervisor:
             started = time.monotonic()
             return_code = await self._exited_or_killed(name, port, proc)
             self._notify_listeners(port)
+            await self._end_group(proc)
             if self._stop_event.is_set():
                 return
             await self._release_spawn(name, proc)
@@ -891,8 +945,8 @@ class Supervisor:
         Returns whether the port was still held when the wait ended, so that a
         respawn which then fails to bind can be blamed on the holder.
 
-        A process the dead worker started (a fork-started pool child, say)
-        inherits its listening socket and can outlive it. Every respawn
+        A process the dead worker started in a group of its own can have
+        inherited its listening socket and outlive it. Every respawn
         would then fail to bind, and each failure would count as a crash,
         so a hold of a few tens of seconds would make the breaker abandon the
         module for good. Waiting here costs no crash. Past the bound the
@@ -1040,8 +1094,9 @@ class Supervisor:
         (so a monitor mid-respawn finishes registering its process); they're
         cancelled only as a timeout backstop. A final reap sweep then waits
         for every tracked process to exit, including any spawned during
-        shutdown. A process whose pipes a surviving descendant still holds
-        counts as exited: stop() neither waits for nor kills that descendant.
+        shutdown. What an exited worker left running in its process group is
+        ended too (POSIX only). A descendant that left the group is neither
+        waited for nor killed, whatever pipes of the worker it still holds.
         """
         self._stopping = True
         self._stop_event.set()  # wakes any monitor mid-restart-backoff
@@ -1072,8 +1127,13 @@ class Supervisor:
             for proc in self._processes.values():
                 if proc.returncode is None:
                     proc.kill()
+
+        async def settle(proc: asyncio.subprocess.Process) -> None:
+            await _exited(proc)
+            await self._end_group(proc)
+
         await asyncio.gather(
-            *(_exited(proc) for proc in self._processes.values()), return_exceptions=True
+            *(settle(proc) for proc in self._processes.values()), return_exceptions=True
         )
 
         await self._drain_log_tasks(self._log_tasks)
