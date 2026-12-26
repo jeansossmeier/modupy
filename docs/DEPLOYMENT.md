@@ -573,7 +573,7 @@ the engine built from `outbox_url` follows the rules in
 
 **A database that stops answering.** On Postgres and MySQL a call of the outbox
 that gets no answer within 60 s fails with `TimeoutError: the database at ... did
-not answer within 62s`, and its connection is dropped. The retry loop logs
+not answer within 60s`, and its connection is dropped. The retry loop logs
 `outbox sweep failed — retrying on the next interval` and goes on, so delivery
 resumes by itself when the database is back. A sweep that was cut off gets twice
 as long the next time, up to ten times, so that a slow sweep of a very large table still
@@ -1271,7 +1271,7 @@ blocks a checkpoint, and keeps its largest size. A subscribe's replay commits
 in batches of 5,000 publications, so checkpoints run between batches: the
 `-wal` file measured 4.1 MiB after replaying 50,000 publications and 4.6 MiB
 after 200,000. Other processes can publish between batches, so a large replay
-no longer holds the store's write lock until it finishes.
+does not hold the store's write lock until it finishes.
 
 ---
 
@@ -2478,7 +2478,7 @@ Search this page for the words you see, without the names and numbers in them.
 | `the SQLite database broker is still busy with earlier writes` | more events than SQLite can write | use the `shm` broker, Postgres or MySQL |
 | `is bound to a different event loop` | sessions of one engine are used on two event loops | [Event loops](#reference-outbox-details) |
 | `did not answer within …`, `cannot use the …` | a database or Redis cannot be reached, or stopped answering | check the address the message names, from the machine that printed it |
-| `database broker target '…' has no subscribers` | no module that ever ran listens to the event | remove the publish, or [choose another policy](COOKBOOK.md#no-subscriber-and-orphan-replay-policies) |
+| `database broker target '…' has no subscribers` | no module that ever ran listens to the event; on the very first start also a request from before the `ready on` line | wait for that line, remove the publish, or [choose another policy](COOKBOOK.md#no-subscriber-and-orphan-replay-policies) |
 | `SHM SQLite store is full` | the default broker reached its size limit | [Sizing the Default SHM Store](#sizing-the-default-shm-store) |
 | `could not create private … directory`, `ancestor directory … is owned by`, `… is writable by other users` | modupy cannot use the state directory, or another user could replace it | [Default Broker: `shm`](#default-broker-shm), [Running as a Non-Root User](#running-as-a-non-root-user) |
 | `with no broker configured — using 'shm'` | one process per module needs a broker, and you named none | `broker = "shm"` keeps it, on one machine; [for more machines](#reference-broker-comparison) name another |
