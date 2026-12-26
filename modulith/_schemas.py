@@ -18,7 +18,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, NamedTuple, TypeGuard
 
-from ._events import _application_files, _is_event, _loaded, type_name
+from ._events import _is_event, _loaded, application_files, type_name
 from .builtin._source import shared_scan
 from .config import ConfigurationError, _find_pyproject
 from .serializers import _PLAIN, _event_hints, _hint_tag, _Shape, _tag_words
@@ -50,7 +50,7 @@ def event_classes(modules: list[ModuleInfo]) -> dict[str, EventClass]:
     """Every imported event class the application defines, by its dotted name."""
     found: dict[str, EventClass] = {}
     with shared_scan() as reader:
-        for file in _application_files(modules, reader):
+        for file in application_files(modules, reader):
             for definition in file.classes:
                 cls = _loaded(f"{file.module}.{definition.qualname}")
                 if isinstance(cls, type) and _is_event(cls):

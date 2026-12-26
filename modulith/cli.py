@@ -720,7 +720,7 @@ def _from_cwd(rt: Runtime, text: str) -> str:
         cwd = Path.cwd()
         return (path.relative_to(cwd) if path.is_relative_to(cwd) else path).as_posix()
 
-    return re.sub(r"\w+(?:/[\w.-]+)+", shown, text)
+    return re.sub(r"\w+(?:/[\w.-]+)+\b", shown, text)
 
 
 def _violation_record(rt: Runtime, violation: Violation) -> dict[str, Any]:
@@ -2202,11 +2202,12 @@ def events(
         _update_schemas_or_exit(rt)
         return
     assert rt.config is not None
-    flows = _events.event_flows(rt.modules, rt.config.contracts_module)
+    with shared_scan():
+        flows = _events.event_flows(rt.modules, rt.config.contracts_module)
+        unreadable = [file for module in rt.modules for file in scan_module(module).unreadable]
     gaps = _events.not_connected(flows)
-    for module in rt.modules:
-        for file in scan_module(module).unreadable:
-            typer.echo(_from_cwd(rt, f"warning: {file.location} {file.error}; left out"), err=True)
+    for file in unreadable:
+        typer.echo(_from_cwd(rt, f"warning: {file.location} {file.error}; left out"), err=True)
     summary = f"{len(flows)} event{'s' if len(flows) != 1 else ''}"
     if name is not None:
         modules = [module.name for module in rt.modules]

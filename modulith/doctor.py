@@ -29,7 +29,6 @@ seconds.
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import logging
 import os
@@ -580,31 +579,6 @@ def _violations(rt: Runtime, rules: set[str], baseline_path: Path) -> list[Viola
     return found
 
 
-def _count_publish_calls(rt: Runtime, module: Any) -> int:
-    """Count ``publish``/``publish_sync`` calls in a module's source."""
-    from .builtin._source import _package_dir, parsed_sources
-
-    root = _package_dir(module.package)
-    if root is None:
-        return 0
-    count = 0
-    for _path, tree in parsed_sources(root):
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            func = node.func
-            name = (
-                func.id
-                if isinstance(func, ast.Name)
-                else func.attr
-                if isinstance(func, ast.Attribute)
-                else None
-            )
-            if name in ("publish", "publish_sync"):
-                count += 1
-    return count
-
-
 def _check_split_readiness(rt: Runtime) -> HealthCheck:
     """Percentage of cross-module interactions that flow through events.
 
@@ -639,7 +613,7 @@ def _check_split_readiness(rt: Runtime) -> HealthCheck:
                 direct += 1
         direct_by_module[module.name] = direct
         direct_total += direct
-        publish_total += _count_publish_calls(rt, module)
+        publish_total += sum(file.publish_calls for file in scan_module(module).files)
 
     # Cross-module table references (a shared table another module owns)
     # are a coupling the import/publish ratio can't see: the modules never

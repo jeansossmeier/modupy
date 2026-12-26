@@ -335,6 +335,8 @@ class Definition(NamedTuple):
     # What a function's first parameter is annotated with, or None.
     parameter: str | None = None
 
+    bases: tuple[str, ...] = ()
+
 
 class Construction(NamedTuple):
     """A call of a class, or of a method on the class itself."""
@@ -370,8 +372,12 @@ class SourceFile:
     runtime_names: set[str] = field(default_factory=set)
 
     # Dynamic imports outside type-only code whose target only a run could
-    # tell, as ``(line, source)``.
+    # tell, as ``(line, source)``: also those a loader, an installed entry point
+    # or a task autodiscovery makes.
     unresolved: list[tuple[int, str]] = field(default_factory=list)
+
+    # How often it calls something named ``publish`` or ``publish_sync``.
+    publish_calls: int = 0
 
     # Each function with the last name of each of its decorators.
     functions: list[tuple[str, list[str]]] = field(default_factory=list)
@@ -486,6 +492,24 @@ _LEAVES = frozenset({ast.Constant, ast.Load, ast.Store, ast.Pass, *ast.operator.
 _SQLALCHEMY_TABLE_SYMBOLS = frozenset({"Table", "ForeignKey", "ForeignKeyConstraint"})
 _SQLALCHEMY_TABLE_MODULES = frozenset({"schema", "sql"})
 
+# Calls that import modules the source does not name, however they are reached.
+_LOADERS = frozenset(
+    {
+        "autodiscover_modules",
+        "autodiscover_tasks",
+        "entry_points",
+        "exec_module",
+        "iter_entry_points",
+        "load_entry_point",
+        "load_module",
+        "load_setuptools_entrypoints",
+        "run_path",
+    }
+)
+
+# Calls that import what their first argument names.
+_IMPORTERS_BY_NAME = frozenset({"import_string", "resolve_name", "run_module"})
+
 # A node to visit: the node, its scope, whether it ever runs, and whether it
 # sits in an annotation.
 _Visit = tuple[ast.AST, _Scope, bool, bool]
@@ -565,7 +589,8 @@ class _Scanner:
     static ``import <literal>``. A relative ``import_module(".x", package)``
     is resolved when *package* is a literal, ``__package__`` or ``__name__``.
     A target the source cannot name (a variable, a call result) produces no
-    ImportRecord; ``SourceFile.unresolved`` lists each such call.
+    ImportRecord; ``SourceFile.unresolved`` lists each such call, and each
+    call of a loader.
     """
 
     def __init__(self, file: SourceFile, submodules: Callable[[str], Collection[str]]) -> None:
@@ -657,6 +682,7 @@ class _Scanner:
             node.lineno,
             [name for name in map(origin, decorators) if name is not None],
             origin(_unquoted(parameter)),
+            tuple(name for name in map(origin, getattr(node, "bases", ())) if name is not None),
         )
 
     # -- imports ------------------------------------------------------------
@@ -735,6 +761,18 @@ class _Scanner:
 
     def _call(self, node: ast.Call, scope: _Scope, live: bool, typed: bool) -> None:
         function = _dotted_name(node.func)
+        name = getattr(node.func, "attr", getattr(node.func, "id", None))
+        if name in ("publish", "publish_sync"):
+            self.file.publish_calls += 1
+        elif live and (
+            name in _LOADERS
+            or (
+                name in _IMPORTERS_BY_NAME
+                and not _literal_strings(node.args[0] if node.args else None)
+                and (function or [""])[0] != "importlib"  # its ``resolve_name`` imports nothing
+            )
+        ):
+            self.file.unresolved.append((node.lineno, ast.unparse(node)))
         if function is None:
             return
         if function == ["__import__"] or (
