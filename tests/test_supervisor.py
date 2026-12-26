@@ -803,7 +803,7 @@ async def test_run_supervised_wires_failed_instances_into_the_health_endpoint() 
         captured["app"] = app
 
     await run_supervised(
-        [WorkerSpec("orders", "app", 9001)],
+        [WorkerSpec("orders", "app", _free_port())],
         "127.0.0.1",
         8000,
         supervisor=sup,
@@ -953,7 +953,7 @@ async def test_run_supervised_honors_the_proxy_body_cap_env_var(monkeypatch) -> 
         captured["app"] = app
 
     await run_supervised(
-        [WorkerSpec("orders", "app", 9001)],
+        [WorkerSpec("orders", "app", _free_port())],
         "127.0.0.1",
         8000,
         supervisor=_FakeSupervisor(),
@@ -1692,7 +1692,7 @@ async def test_what_a_crashed_worker_left_running_ends_before_the_respawn(
         return command
 
     sup = Supervisor(
-        [WorkerSpec("orders", "fakeapp", 9001)],
+        [WorkerSpec("orders", "fakeapp", _free_port())],
         command_builder=build,
         restart_initial_delay=0.01,
         max_restarts=1,
