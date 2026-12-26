@@ -317,9 +317,10 @@ def load_configuration(**overrides: Any) -> Configuration:
             _announce_broker_default(
                 "shm",
                 "topology='processes' with no broker configured \u2014 using 'shm', which "
-                "keeps events in the SQLite file %s in %s (unless sqlite_path names another) "
-                "on this machine only. Set [tool.modulith].broker to silence this warning: "
-                "'shm' to keep it, 'database' or 'redis-streams' to reach other machines.",
+                "keeps events on this machine only, in the SQLite file %s in %s, unless "
+                "sqlite_path names another. Set [tool.modulith].broker to silence this "
+                "warning: 'shm' to keep it, 'database' or 'redis-streams' to reach other "
+                "machines.",
                 DEFAULT_SHM_BROKER_DB_FILENAME,
                 state_dir,
             )
