@@ -1679,3 +1679,16 @@ async def test_cohosted_worker_still_sends_an_event_modulith_0_13_2_sent(
         )
     ]
     assert "cannot be sent" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "url", ["postgresql+asyncpg://u:p@127.0.0.1:1/app", "mysql+aiomysql://u:p@127.0.0.1:1/app"]
+)
+def test_an_unpooled_outbox_engine_on_a_server_keeps_no_connection(url: str) -> None:
+    from sqlalchemy.pool import NullPool
+
+    from modulith.runtime import _create_outbox_engine
+
+    engine = _create_outbox_engine(url, {"pool_size": 3, "pool_pre_ping": False}, pooled=False)
+
+    assert isinstance(engine.pool, NullPool)
