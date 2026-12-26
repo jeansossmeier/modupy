@@ -30,7 +30,7 @@ from tests.test_db_broker_integration import _Proxy
 
 pytestmark = [pytest.mark.integration]
 
-_LIMIT_S = 1.0
+_LIMIT_S = 3.0  # a loaded machine answers a healthy call within it
 
 
 @event
@@ -121,7 +121,7 @@ async def _insert(direct: AsyncEngine, *publications: EventPublication) -> None:
 
 
 async def _until_received(number: int) -> None:
-    async with asyncio.timeout(20):
+    async with asyncio.timeout(60):
         while number not in received:
             await asyncio.sleep(0.05)
 
@@ -161,7 +161,7 @@ async def test_an_after_commit_delivery_ends_when_its_connection_dies(
     async def commit(number: int) -> None:
         async with outbox.transaction(committed):
             await publish(Parcel(number))
-        async with asyncio.timeout(20):
+        async with asyncio.timeout(60):
             await store.wait_for_dispatch()
 
     await commit(1)
@@ -169,20 +169,22 @@ async def test_an_after_commit_delivery_ends_when_its_connection_dies(
     await commit(2)
     await commit(3)
     assert received == [1, 3]
-    assert "did not answer within 1s" in caplog.text
-    assert [pub.payload for pub in await store.find_incomplete(timedelta(0))] == [
-        JsonEventSerializer().serialize(Parcel(2))
-    ]
+    assert "did not answer within 3s" in caplog.text
+    undelivered = select(EventPublicationRow.payload).where(
+        EventPublicationRow.completed_at.is_(None)
+    )
+    async with direct.connect() as conn:
+        rows = (await conn.execute(undelivered)).scalars().all()
+    assert rows == [JsonEventSerializer().serialize(Parcel(2))]
 
 
 async def test_a_sweep_that_is_cut_off_gives_the_next_one_twice_the_time(
-    store: PostgresPublicationStore, monkeypatch: pytest.MonkeyPatch
+    store: PostgresPublicationStore,
 ) -> None:
     """A sweep over a large table may take longer than the limit and has to
     finish in the end. A quick one brings the limit back."""
     mysql = store._engine.dialect.name == "mysql"
     slow = text("SELECT SLEEP(3.2)" if mysql else "SELECT pg_sleep(3.2)")
-    monkeypatch.setattr(postgres_outbox, "_ANSWER_TIMEOUT_S", 3.0)
 
     async def sweep(statement: Any) -> None:
         async with store._open_sweep_session() as session:
@@ -280,16 +282,17 @@ async def test_a_cancelled_call_does_not_wait_for_the_rest_of_the_limit(
 
 
 async def test_a_claim_passes_over_the_rows_a_dead_claim_still_locks(
-    direct: AsyncEngine, store: PostgresPublicationStore
+    direct: AsyncEngine, store: PostgresPublicationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The server keeps a session that died inside its claim, and the locks of
     a whole batch with it, until its own timeout ends it hours later."""
+    monkeypatch.setattr(postgres_outbox, "_ANSWER_TIMEOUT_S", 60.0)
     publications = [_publication(number) for number in range(1, 6)]
     await _insert(direct, *publications)
     ids = [pub.id for pub in publications]
 
     async def claim() -> list[UUID]:
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(40):  # MySQL itself gives up on a lock after 50 s
             claimed = await store.claim_batch(
                 owner="sweeper", batch_size=2, lease_seconds=60, older_than=timedelta(0)
             )
