@@ -1,8 +1,10 @@
 """Randomized round trips over the field shapes an event may use.
 
 Each case makes up an annotation, publishes a value that fits it, and checks
-that the listener's copy holds equal values of the same types. The seed is
-fixed, so a failure repeats; its message holds the annotation and the bytes.
+that the listener's copy holds equal values of the same types, or that one
+WARNING says it does not: a union's value below an abstract collection carries
+no member's name, for the sake of older readers. The seed is fixed, so a failure
+repeats; its message holds the annotation and the bytes.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from uuid import UUID
 
 import pytest
 
+from modulith import serializers
 from modulith.serializers import JsonEventSerializer
 
 SEED = 20261225
@@ -223,18 +226,21 @@ def same(published: Any, arrived: Any) -> bool:
 
 
 @pytest.mark.parametrize("block", range(10))
-def test_any_supported_shape_arrives_as_it_was_published(
-    block: int, caplog: pytest.LogCaptureFixture
+def test_any_supported_shape_arrives_as_it_was_published_or_a_warning_says_not(
+    block: int, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rng = Random(SEED + block)
     caplog.set_level(logging.WARNING, logger="modulith.serializers")
     for index in range(CLASSES // 10):
         for event in make_events(rng, index):
             serializer = JsonEventSerializer(allowed_event_types=[type(event)])
+            monkeypatch.setattr(serializers, "_warned", set())
+            caplog.clear()
 
             data = serializer.serialize(event)
             arrived = serializer.deserialize(data, f"{__name__}.{type(event).__qualname__}")
 
-            if not same(event, arrived) or caplog.messages:
+            told = [m for m in caplog.messages if "below an abstract collection or a Nam" in m]
+            if same(event, arrived) is bool(told) or told != caplog.messages:
                 hints = typing.get_type_hints(type(event))
                 pytest.fail(f"{hints}\n{event}\n{data!r}\n{arrived}\n{caplog.messages}")

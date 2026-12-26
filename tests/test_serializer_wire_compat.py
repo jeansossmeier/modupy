@@ -1046,6 +1046,26 @@ class Change:
 # Cases whose bytes differ from 0.13.2's: label -> the bytes written now (or the
 # canon of the error serialize raises now).
 WIRE_CHANGES: dict[str, Change] = {
+    'A_map_union_key[0]': Change(
+        b'{"v":{"1":"a","2":"b"}}',
+        '0.13.2 refused dict keys that do not sort together; they are now sent as the text JSON makes of them, which its consumers read',
+    ),
+    'D_mixed_key[0]': Change(
+        b'{"v":{"1":1,"two":2}}',
+        '0.13.2 refused dict keys that do not sort together; they are now sent as the text JSON makes of them, which its consumers read',
+    ),
+    'D_optint_key[0]': Change(
+        b'{"v":{"1":"a","null":"n"}}',
+        '0.13.2 refused dict keys that do not sort together; they are now sent as the text JSON makes of them, which its consumers read',
+    ),
+    'D_optstr_key[0]': Change(
+        b'{"v":{"a":2,"null":1}}',
+        '0.13.2 refused dict keys that do not sort together; they are now sent as the text JSON makes of them, which its consumers read',
+    ),
+    'D_union_key[0]': Change(
+        b'{"v":{"1":1,"a":2}}',
+        '0.13.2 refused dict keys that do not sort together; they are now sent as the text JSON makes of them, which its consumers read',
+    ),
     'A_list_seq_color_bad[0]': Change(
         "'!TypeError'",
         '0.13.2 consumers delivered this value unchanged, but this release decodes Optional[X] like X and raises on it, so serialize refuses the event at publish (the upgrade note lists it)',
@@ -1248,8 +1268,12 @@ DECODE_CHANGES: dict[str, Change] = {
         '0.13.2 handed an abstract collection (or TypedDict) over as parsed JSON; its elements now decode by their annotation',
     ),
     'A_ordered[0]': Change(
-        '(\'A_ordered\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'a\\\'")\', (\'Decimal\', "Decimal(\'1\')")),))),))',
-        '0.13.2 handed an abstract collection (or TypedDict) over as parsed JSON; its elements now decode by their annotation',
+        '(\'A_ordered\', ((\'v\', (\'OrderedDict\', ((\'(\\\'str\\\', "\\\'a\\\'")\', (\'Decimal\', "Decimal(\'1\')")),))),))',
+        '0.13.2 handed an OrderedDict over as parsed JSON, a dict; it is now rebuilt, its values by their annotation',
+    ),
+    'PlainPrivEvt': Change(
+        '(\'PlainPrivEvt\', (\'dict\', ((\'(\\\'str\\\', "\\\'_cache\\\'")\', (\'dict\', ())), (\'(\\\'str\\\', "\\\'a\\\'")\', (\'int\', \'1\')))))',
+        'every 0.13.2 consumer raised on a stored field the event class does not take; it is now left out, with a WARNING',
     ),
     'A_seq_color[0]': Change(
         "('A_seq_color', (('v', ('list', (('Color', 'RED'),))),))",
@@ -1455,6 +1479,18 @@ DECODE_CHANGES: dict[str, Change] = {
 
 # Legacy rows the current decoder reads differently from 0.13.2.
 LEGACY_CHANGES: dict[str, Change] = {
+    'K_lit[0]': Change(
+        '(\'K_lit\', ((\'v\', (\'dict\', (("(\'int\', \'1\')", (\'str\', "\'a\'")),))),))',
+        'the key of a dict[Literal[1, 2], str] is read as the member it was, not as the text JSON makes of it',
+    ),
+    'K_mixed[0]': Change(
+        '(\'K_mixed\', ((\'v\', (\'dict\', (("(\'Mixed\', \'ONE\')", (\'str\', "\'a\'")), ("(\'Mixed\', \'TWO\')", (\'str\', "\'b\'"))))),))',
+        'every 0.13.2 consumer raised on a key of an Enum whose members are not all of one type',
+    ),
+    'UT_float_int[0]': Change(
+        "('UT_float_int', (('v', ('int', '1')),))",
+        'an int in a float | int field stays one: as a float, one of more than 15 digits is another number',
+    ),
     'AT_seq_color_skew[0]': Change(
         "'!ValueError'",
         'an Enum value the consumer does not know in a Sequence[Enum] raises, as in a list[Enum]; 0.13.2 delivered the parsed JSON',
@@ -1525,7 +1561,6 @@ LEGACY_CHANGES: dict[str, Change] = {
 REFUSED: dict[str, str] = {
     'A_list_seq_color_bad[0]': 'a non-member in a list[Sequence[Enum]] field: 0.13.2 consumers delivered it as parsed JSON; this release decodes it like a list and raises',
     'A_map_dec_bad[0]': 'a string that is not a number in a Mapping[str, Decimal] field: 0.13.2 consumers delivered it as parsed JSON; this release decodes it like a list and raises',
-    'A_map_union_key[0]': 'dict keys of different types do not sort; 0.13.2 refused it too',
     'A_seq_color_bad[0]': 'a non-member in a Sequence[Enum] field: 0.13.2 consumers delivered it as parsed JSON; this release decodes it like a list and raises',
     'A_seq_int_bad[0]': 'a string int() rejects in a Sequence[int] field: 0.13.2 consumers delivered it as parsed JSON; this release decodes it like a list and raises',
     'A_seq_int_color[1]': 'a string no member takes in a Sequence[int | Enum] field: 0.13.2 consumers delivered it as parsed JSON; this release decodes it like a list and raises',
@@ -1555,10 +1590,6 @@ REFUSED: dict[str, str] = {
     'DC_other_in_item[0]': 'an unrelated dataclass whose fields the declared dataclass does not take: every 0.13.2 consumer raised',
     'D_int_key_bad[0]': 'a key an int-keyed dict cannot parse: every 0.13.2 consumer raised',
     'D_int_key_bad[1]': "a bool key in an int-keyed dict, which JSON writes as 'true': every 0.13.2 consumer raised",
-    'D_mixed_key[0]': 'dict keys of different types do not sort; 0.13.2 refused it too',
-    'D_optint_key[0]': 'dict keys of different types do not sort; 0.13.2 refused it too',
-    'D_optstr_key[0]': 'dict keys of different types do not sort; 0.13.2 refused it too',
-    'D_union_key[0]': 'dict keys of different types do not sort; 0.13.2 refused it too',
     'L_uuid_not_str[0]': 'an int in a list[UUID] field: every 0.13.2 consumer raised AttributeError',
     'PlainPrivEvt': 'a non-dataclass event whose constructor rejects its stored attributes: every 0.13.2 consumer raised',
     'U_uuid_int_float[0]': 'a float in a UUID | int field, which 0.13.2 tagged as UUID: every 0.13.2 consumer raised AttributeError',
@@ -1584,11 +1615,12 @@ UPGRADE_REFUSALS: dict[str, str] = {
 
 # Events that publish but do not decode back equal (type-aware), with why.
 LOSSY: dict[str, str] = {
+    'A_map_union_key[0]': 'a union key carries no tag, so it decodes as the first member that takes its string, as on 0.13.2',
+    'D_optstr_key[0]': "an Optional[str] key cannot tell a None key from the string 'null', which JSON writes for it",
     'A_absset[0]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
     'A_defaultdict[0]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
     'A_map_any_dc[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'A_mutseq_tuple[0]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
-    'A_ordered[0]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
     'A_seq_any_bad[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'A_seq_any_dc[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'A_seq_dec_str[1]': "scalar union items inside an abstract collection carry no tag, as on 0.13.2: '1.5' takes the first member, str",
@@ -1683,7 +1715,13 @@ def test_serialize_refuses_events_0_13_2_delivered_only_where_the_upgrade_note_l
 
 
 @pytest.mark.parametrize(
-    "label", sorted(label for label in REFUSED if isinstance(GOLDEN[label][0], bytes))
+    "label",
+    # PlainPrivEvt: its consumers leave the attribute out, so its publisher has to hear of it
+    sorted(
+        label
+        for label in REFUSED
+        if isinstance(GOLDEN[label][0], bytes) and label != "PlainPrivEvt"
+    ),
 )
 def test_serialize_refuses_only_events_no_consumer_of_this_release_decodes(label: str) -> None:
     cls, _ = _BY_LABEL[label]
