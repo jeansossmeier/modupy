@@ -154,6 +154,9 @@ silently guess:
   duplicate-key collision TOML throws when a key is written as both a scalar and
   a table. Silently skipping it would revert every setting (including
   `production = true`) to defaults with no warning.
+- **A `pyproject.toml` another user could have placed raises**, and so does a
+  connection URL its driver would misread. No message or log line shows a user
+  name, a password or the query of a URL. SPEC §6.3 has both rules.
 
 **`[tool.modulith.outbox_options]`.** Config load validates these keys whenever
 they are present. When the store is bound from `outbox_url` (a
@@ -176,7 +179,7 @@ check:
 | `completion_mode` | `"update"` | `"update"`, `"delete"`, `"archive"` (§7.3) |
 | `renamed_listeners` | none | table of old listener id to new listener id (§7.2) |
 
-Three more keys are validated too but are not `configure()` settings:
+Four more keys are validated too but are not `configure()` settings:
 `bind_configured_outbox` applies them to the engine it builds. `pool_size`
 (integer > 0) and `max_overflow` (integer of 0 or more) are SQLAlchemy's
 settings of the same names and default to its 5 and 10; DEPLOYMENT.md does the
@@ -185,7 +188,9 @@ arithmetic for a whole deployment. `sqlite_wal` runs
 (off by default, so a database file's journal mode is never changed unless
 asked). It applies to SQLite only and is ignored for other databases, so one
 pyproject can serve a SQLite development setup and a Postgres deployment.
-DEPLOYMENT.md covers what WAL changes on disk.
+DEPLOYMENT.md covers what WAL changes on disk. `pool_pre_ping` (`true` by
+default) makes the pool test a PostgreSQL or MySQL connection each time it hands
+one out, and replace one the server has closed; SQLite ignores it.
 
 Any other key in the table is rejected with a `ConfigurationError` that lists
 the valid keys and suggests the closest one, so a misspelled or obsolete key
@@ -226,7 +231,8 @@ return a non-`None` list wins). The built-in implementation:
 - takes the application package the runtime resolved from the configuration, or
   detected (SPEC §6.4),
 - walks its immediate subpackages, treating each **non-underscore-prefixed**
-  subpackage as a module (`_internal/` and friends are private),
+  subpackage as a module (`_internal/` and friends are private), except a
+  `tests` package that holds a pytest suite (SPEC §5.5),
 - imports each module package so its `@listener`s register, and imports the
   module's optional `_manifest.py`.
 
@@ -274,8 +280,8 @@ serializers are "one wins" drivers: exactly one is active per app, wired
 **explicitly** at startup, in one of two ways:
 
 - **Config binding.** With a durable `outbox` and an `outbox_url`, modupy
-  builds a `PostgresPublicationStore` and the plain `JsonEventSerializer` and
-  passes them, with the `outbox_options` tuning keys (§3), to
+  builds a `PostgresPublicationStore` and a `JsonEventSerializer` that decodes
+  only the event types of the application's listeners, and passes them, with the `outbox_options` tuning keys (§3), to
   `outbox.configure()` unless the application already bound a store. Bootstrap
   does this only while `auto_discover` is on; every process-topology worker
   does it after importing its module.
@@ -314,10 +320,12 @@ the `disable` list) and entry-point plugins, and calls `pm.check_pending()` so a
 misspelled hook *name* fails at startup rather than silently never firing.
 
 The critical safety property here is the **observe-contract shield**. The
-per-listener observe hooks (`on_listener_dispatch` / `_complete` / `_error`)
-and `modulith_on_publish_error` are documented as observers that *never gate*
-dispatch. The manager enforces this: exceptions raised by those hook
-implementations are logged and swallowed.
+per-listener observe hooks (`modulith_on_listener_dispatch`,
+`modulith_on_listener_complete`, `modulith_on_listener_error`),
+`modulith_after_event_published` and `modulith_on_publish_error` are documented
+as observers that *never gate* dispatch. The manager enforces this: exceptions
+raised by those hook implementations, a `wrapper=True` one included, are logged
+and swallowed.
 A failing span exporter or a broken alerting plugin can therefore never mask a
 listener's own outcome, and — crucially — can never kill the outbox retry loop:
 an unshielded observer exception propagating out of the retry task would stall
@@ -368,11 +376,13 @@ flowchart TD
    hook is scoped to a successful publish, so the error hook is where a plugin
    closes the span it opened in step 1.
 4. Wrap each listener invocation in the lifecycle hooks
-   (`on_listener_dispatch` → listener → `on_listener_error` if it raised →
-   `on_listener_complete` either way).
+   (`modulith_on_listener_dispatch` → listener → `modulith_on_listener_error` if
+   it raised → `modulith_on_listener_complete` either way).
    On the in-memory path the listeners run inside step 2, so these hooks fire
    before the after hook, which fires even when a listener raised;
-   `publish()` then re-raises the first listener error.
+   `publish()` then re-raises the first listener error. A `CancelledError` that
+   a listener raised itself arrives as a `RuntimeError` naming the listener, so
+   that only a cancel of the publishing task looks like one.
    On the durable path they fire after commit (§7.1).
 
 On the in-memory path, which is every publish under the memory outbox, the
@@ -426,14 +436,14 @@ retries.
     bound session, as after `modulith.bootstrap()` from sync code. They start on
     the server's loop when that publish comes from a `def` route, whose thread
     can reach it, and on the daemon-thread loop otherwise.
-  - **Outbox:** an outbox `AsyncEngine` also driven by `await publish()` on the
-    app loop is shared across both loops. On Postgres and MySQL the first query
-    one loop runs on a connection the other loop opened raises `RuntimeError:
-    ... attached to a different loop`, even with idle connections in the pool;
-    an asyncpg connection is then unusable from its own loop too. On SQLite,
-    connections work from any loop, but once every pooled connection is
-    checked out, a loop that waits for one after another loop already has
-    raises `RuntimeError: <Queue> is bound to a different event loop`.
+  - **Outbox:** the outbox store may be used from both loops. The first loop
+    uses the pool of its engine, and every other loop gets a pool of its own
+    with the same settings, so a process opens up to that many more connections.
+    The application's own sessions on the engine still share the one pool. With
+    asyncpg, aiomysql and asyncmy it never hands a loop a connection that another
+    loop opened, but once all its connections are in use, a session that waits
+    for one while another loop waits too raises `RuntimeError: <Queue> is bound
+    to a different event loop`.
   - **Database broker:** the broker never shares its pool across loops. It
     submits a call from another loop to the loop that first used it and runs
     the call there, so that loop must stay running and unblocked.
@@ -497,7 +507,9 @@ sequenceDiagram
   events).
 - Dispatch happens **after commit**. The Postgres adapter registers a single
   SQLAlchemy `after_commit` listener that schedules delivery of the rows queued
-  during that transaction, `pool_size` of them at a time. The deliveries run on
+  during that transaction, `pool_size` of them at a time (one less when the pool
+  has no overflow, so that a connection is left for the application). The
+  deliveries run on
   the committing event loop; a sync session that commits in a thread without one
   hands them to the retry loop's. The listener also notes a session whose
   database or schema is named differently from the store's: when a row is then
@@ -674,7 +686,9 @@ default, because the lease columns (`claim_owner`, `claim_token`,
 `claim_until`) arrive in `0003_outbox_claim_leases`, the claim/scan indexes
 in `0005_outbox_scan_indexes`, `dispatch_started` in
 `0007_outbox_dispatch_started`, and `trace_context` in
-`0008_outbox_trace_context`. Against a schema missing any of those columns
+`0008_outbox_trace_context`. `0009_outbox_ts_microseconds` stores timestamps to
+the microsecond on MySQL and MariaDB, and `0010_outbox_sqlite_pending` indexes
+the incomplete rows on SQLite. Against a schema missing any of those columns
 the blast radius is not confined to delivery: `EventPublicationRow` maps
 every one of them unconditionally, so `save()`'s
 bound-session path enlists a row naming those columns in the caller's own
@@ -687,6 +701,9 @@ missing or from an older version`, with the `modulith migrate` command to run;
 but any publish inside a bound transaction aborts that write. The error the
 application gets then carries the same line as a note, which Python prints
 under it in the traceback.
+
+An engine built from `outbox_url` runs in READ COMMITTED, for the reason §8.4
+gives, with the same exception for `binlog_format=STATEMENT`.
 
 Timestamps are normalized to UTC-aware on write because SQLite (used by the
 fast test suite against the same code path) loses tz. The default suite runs
@@ -701,14 +718,15 @@ is `"lease"`:
 | `claim_strategy` | How it coordinates | Cost |
 |---|---|---|
 | `"lease"` (default) | `claim_batch()` selects `FOR UPDATE SKIP LOCKED` on Postgres, writes `claim_owner`/`claim_token`/`claim_until` and **commits before dispatch**. On MySQL and SQLite it claims each selected row with a conditional `UPDATE` that re-checks `completed_at IS NULL AND (claim_until IS NULL OR claim_until <= now)`, and drops a row a concurrent sweeper claimed first. The lease renews at one third of `claim_lease_seconds` while dispatch is in flight, and completion/failure writes are fenced on `claim_token` so an expired claimant cannot clobber a newer one | Postgres: one extra write per claimed batch. MySQL/SQLite: one `UPDATE` statement per candidate row |
-| `"advisory_lock"` | a per-publication `pg_try_advisory_lock` held for the duration of the dispatch. Postgres-only — a non-Postgres store, a store without `find_by_id`, or an engine on `StaticPool` or `SingletonThreadPool` (one shared connection) is rejected at `configure()` | no extra write, but a held AUTOCOMMIT connection (no open transaction) per in-flight row. Lock connections come from a separate pool sized like the engine's, so held locks never starve the listener or the store's own reads of the engine pool. With a `QueuePool` (the async engine default) a process can therefore hold up to 2×(`pool_size` + `max_overflow`) Postgres connections during a burst, and keeps up to `pool_size` idle lock connections open after it. `NullPool`, `max_overflow=-1` and `pool_size=0` bound neither pool, so a burst opens one lock connection per in-flight row. The lock pool also caps how many rows the after-commit path delivers at once: an after-commit dispatch that waits past `pool_timeout` for a lock connection logs a WARNING and leaves its row, untouched and uncharged, to the sweep, which delivers one row at a time. A sweep that itself waits past `pool_timeout` logs a WARNING and leaves the rest of its batch to the next sweep. A lock connection returns to its pool when the lock attempt found the row taken or the unlock confirmed the release; after a failed lock query or unlock it is invalidated, so a lock never outlives its dispatch |
+| `"advisory_lock"` | a per-publication `pg_try_advisory_lock` held for the duration of the dispatch. Postgres-only — a non-Postgres store, a store without `find_by_id`, or an engine on `StaticPool` or `SingletonThreadPool` (one shared connection) is rejected at `configure()` | no extra write, but a held AUTOCOMMIT connection (no open transaction) per in-flight row. Lock connections come from a separate pool sized like the engine's, so held locks never starve the listener or the store's own reads of the engine pool. With a `QueuePool` (the async engine default) a process can therefore hold up to 2×(`pool_size` + `max_overflow`) Postgres connections during a burst, and keeps up to `pool_size` idle lock connections open after it. The after-commit path holds one lock connection for each row it is delivering, so as many per commit as §7.1 says. An after-commit dispatch that waits past `pool_timeout` for a lock connection logs a WARNING and leaves its row, untouched and uncharged, to the sweep, which delivers one row at a time. A sweep that itself waits past `pool_timeout` logs a WARNING and leaves the rest of its batch to the next sweep. A lock connection returns to its pool when the lock attempt found the row taken or the unlock confirmed the release; after a failed lock query or unlock it is invalidated, so a lock never outlives its dispatch |
 | `"none"` | no coordination; two sweepers CAN dispatch the same row. Logged as a warning at `configure()` so the tradeoff is visible | none |
 
 Tuning knobs: `claim_lease_seconds` (default 60 — the lease renews every
 third of it while a listener runs, so it must exceed the longest event-loop
 stall, not your slowest listener; a lease that lapses lets a peer legitimately
 reclaim the row; it also bounds how long a crashed process's in-flight rows
-wait for recovery, see §7.2) and `claim_batch_size` (default 100 rows per claim). A
+wait for recovery, see §7.2) and `claim_batch_size` (default 100 rows per
+sweep, under every strategy). A
 renewal that raises (a database blip) is logged and retried until the lease
 expires; it never fails the delivery. Renewal stops 10 leases after dispatch
 began (600 s by default, the bound the brokers put on claim renewal), with an
@@ -755,14 +773,16 @@ path, the durable broker-route path, and the worker consumer — a pluggable
 that can originate outside the trusted boundary (a shared outbox table, a
 broker) are untrusted input: `JsonEventSerializer` takes an
 `allowed_event_types` allowlist and rejects anything else before resolving a
-class.
+class. The list names event types; a subclass tag inside a payload can only
+build a class that is decorated `@dataclass` itself or marked `@event`.
 
 The annotations of an event class are its schema: they say what each JSON value
-is read back as. `JsonEventSerializer.serialize` reads its own bytes back before
-it returns them, and refuses a class defined inside a function, which no import
-can find again, so an event no listener could ever receive raises `TypeError`
-in the publisher, inside the transaction that would have stored it, instead of
-becoming a dead letter. An event that reads back as something else (a `datetime`
+is read back as. `JsonEventSerializer.serialize` checks each value against its
+annotation while it writes it. Where one does not match, or a class has code of
+its own that runs when it is built, it reads its own bytes back before it returns
+them. So an event no listener could ever receive raises `TypeError` in the
+publisher, inside the transaction that would have stored it, instead of becoming
+a dead letter. An event that reads back as something else (a `datetime`
 under `Any` comes back as a `str`) is published, with one WARNING per field. In
 one process without the outbox nothing is serialized, so neither check runs
 there; a test that calls `serialize` runs both.
@@ -847,10 +867,15 @@ with code listening to an event it did not listen to then logs an ERROR naming
 it: another worker may keep that event in memory until `modulith run` restarts.
 A worker that several modules share (`own_process`, §10) also routes an event
 whose own listener failed during a `publish()` outside a transaction, for that
-module's consumer to retry. An event routed despite a local listener that
-cannot be JSON-serialized stays with the worker's own listeners, with a WARNING
-once per event type; an `@externalized` event, or one with no local listener,
-still fails the publish.
+module's consumer to retry.
+
+An event is encoded once, before its listeners run, so every copy the worker
+sends is the event as published. One that has no JSON form, or is larger than
+`max_payload_bytes`, fails its publish at that point, in a transaction or not,
+when a module in another process consumes it, when it is `@externalized`, or when
+it has no local listener. An event without a JSON form that is sent only because
+the worker has no list, or only to retry a failed listener, stays with the
+worker's own listeners instead, with a WARNING once per event type.
 
 The runtime resolves an event's broker target in
 priority order:
@@ -1023,8 +1048,12 @@ retry.
 
 *A server that does not answer.* Neither driver limits how long it waits, so the
 broker does: a publish or a completion write fails with `TimeoutError` after 60 s
-(`reclaim_stale_seconds` when that is longer), a claim after ten times that, and
-a prune after 6 h, since the last two may have large tables to scan. The
+(`reclaim_stale_seconds` when that is longer), and a prune after 6 h. A claim may
+have a large table to scan: it gets the same 60 s at first, twice as long after
+each claim that was cut off, up to ten times, and the plain limit again once a
+claim finishes within it. A call that reaches its limit also drops the pool's
+idle connections, since they probably died with it. Closing a connection is
+limited too: on MySQL a close waits for an answer. The
 consumer's health does not wait for the claim's limit: it reports `degraded` once
 a claim has gone unanswered for 30 s.
 
@@ -1046,7 +1075,9 @@ started), so a peer claims them on its next poll instead of after
 `reclaim_stale_seconds`. A stop that cancels a running listener also hands that
 row back uncharged (`release_interrupted_claims`, database and SHM brokers) when
 the listener ran for less than `reclaim_stale_seconds * 10`; past that the row
-stays claimed and the reclaim charges it.
+stays claimed and the reclaim charges it. A stop that lands while the consumer
+renews or completes a row hands it back too, and a listener that had already
+returned then runs again.
 
 A charged reclaim does not hand the row out at once. Like `fail()`, it puts the
 row back to `pending` for the failure backoff, with the `last_error`
@@ -1081,7 +1112,8 @@ keeps starting rows. Past the deadline the claim lapses, so a peer's claim
 reclaims the stuck row, charges it and, after the failure backoff, delivers it
 again while the first call may still be running; the first call's completion is
 then fenced off and its result discarded. The consumer's own claims skip the rows
-its listeners still run (`exclude_ids` on `claim_batch`), so it never runs a
+its listeners still run (`exclude_ids` on `claim_batch`), also after a peer's
+charge put them back to `pending`, so it never runs a
 listener twice beside itself, and without a peer the row waits for its listener
 or a restart.
 The consumer's health reports `degraded`, naming the stuck event type, target
@@ -1158,6 +1190,9 @@ parallel as on Postgres/MySQL. Every connection uses WAL journaling and
 "database is locked". The writes of one process take turns: each waits up to
 30 s for the ones before it, so a burst of publishes is slowed down rather than
 refused, and only a longer queue fails, with a `TimeoutError` that says so.
+A child started with the `fork` method while its parent writes inherits the
+parent's lock and can never write to that file: start children that publish with
+`spawn`.
 Postgres `LISTEN`/`NOTIFY` (a low-latency alternative to polling) is a
 planned opt-in; today the transport polls on every dialect.
 
@@ -1169,7 +1204,10 @@ the scheme name, SQLite is authoritative: each successful publish commits the
 publication and current delivery rows before a best-effort mmap sequence hint
 is written. The mmap ring contains no payload, subscription, claim, retry, or
 completion state. Torn, missing, stale, wrapped, or incompatible hints only
-delay consumers until their periodic SQLite safety poll.
+delay consumers until their periodic SQLite safety poll. The hint file is
+allocated in full when it is created, so a full disk turns the ring off instead
+of killing a process on a later write (not on btrfs and ZFS, which allocate on
+every write).
 
 Subscriptions are persisted. Every publication is retained for
 `orphan_retention_seconds` (default one hour), so
@@ -1189,7 +1227,8 @@ intact.
 
 The broker is local-host only. Its canonical `state_dir`, `sqlite_path`, and
 `hint_path` resolve to absolute, package-namespaced paths under a private
-per-user state directory (`0700` directories and `0600` files on POSIX).
+per-user state directory (`0700` directories and `0600` files on POSIX; SPEC
+§10.2a says which directories above it are refused).
 The default directory name digests the package's resolved install path, so a
 redeploy to another path opens a new, empty store; production deploys set
 `state_dir` (see DEPLOYMENT.md). Explicit SHM rejects DSNs and SQLAlchemy/network URLs. SQLite uses WAL with
@@ -1279,9 +1318,11 @@ surfaces by cost (`modulith/manifest.py` module docstring):
   `own_process` module, a file with listeners that nothing imports, and event
   classes that no longer match the committed record of their fields. One scan
   feeds them all (`modulith/builtin/_source.py`):
-  `scan_module()` picks a module's files, parses each once and records its
+  `scan_module()` picks a module's files, parses each and records its
   imports, uses of a module object, tables and ignore comments, and a file it
-  cannot read is a finding. `shared_scan()` makes several checks share the
+  cannot read is a finding. A file whose annotations FastAPI may build a class
+  for is read a second time (`modulith/builtin/_fastapi.py`), because such a
+  class is used at run time and is no type import. `shared_scan()` makes several checks share the
   result; `parsed_sources()` yields the trees for a check that needs more.
   It supports a **ratcheting baseline**: grandfather existing violations by what
   they couple, so you can adopt modupy on a messy codebase and enforce "no new
@@ -1336,7 +1377,8 @@ split-readiness with 80%/95% thresholds.
   The supervisor spawns one uvicorn subprocess per worker spec, forwards each
   worker's logs, and monitors them. Crash recovery restarts a dead worker with
   **exponential backoff (1 s doubling to 16 s)** plus a crash-loop breaker that
-  gives up after six consecutive crashes. On POSIX each worker leads a process
+  gives up after six consecutive crashes; a run of 60 s starts the count again.
+  It refuses to start while another program holds one of its ports. On POSIX each worker leads a process
   group of its own, so a terminal's Ctrl-C reaches the supervisor only and the
   workers outlive the proxy's drain. Once a worker is gone, crashed or
   stopped, the supervisor ends what is left in its group (`SIGTERM`, a second
@@ -1358,7 +1400,8 @@ split-readiness with 80%/95% thresholds.
 - **The reverse proxy** (`modulith/proxy.py`): a FastAPI ASGI app that routes
   each request to the right worker by **URL prefix** (longest prefix wins),
   strips hop-by-hop headers before forwarding, passes the `Host` it received on
-  so a module builds public URLs, keeps query strings out of its
+  so a module builds public URLs, sets the `X-Forwarded-*` headers itself (a
+  client's count only from an address in `FORWARDED_ALLOW_IPS`), keeps query strings out of its
   own logger, of uvicorn's access and WebSocket handshake lines and of httpx's
   request lines (each worker filters its uvicorn lines the same way) so
   credentials aren't persisted, bounds request bodies
@@ -1443,8 +1486,8 @@ for the full contract.
 | Schema migrations | `adapters/migrations/` and `adapters/alembic.ini` (the packaged Alembic revisions for the outbox and broker tables, applied by `modulith migrate`) |
 | Brokers | `brokers.py`, `adapters/redis_broker.py`, `adapters/db_broker.py`, `adapters/shm_broker.py`, `adapters/_shm_*.py`, `_consumer.py`, `adapters/_state_path.py` (private per-user paths for local broker state), `adapters/_dead_letter.py` (the shape `modulith broker dead-letter` reads) |
 | Consumer internals | `adapters/_polling_consumer.py`, `adapters/_delivery_dispatch.py` and `adapters/_consumer_protocol.py` (the lifecycle, delivery and contract the database and SHM consumers share), `adapters/_stream_dispatch.py` (the same delivery for the Redis consumer), `_health_failures.py` and `_shutdown.py` (consumer health and bounded shutdown, shared with the Redis consumer) |
-| Process topology | `_worker.py`, `supervisor.py`, `proxy.py`, `_inspect.py` (bootstraps the application in a throwaway process to learn its modules), `_uvicorn.py` (server timeouts) |
-| Verification & tooling | `builtin/verifier.py`, `builtin/_source.py`, `builtin/docs.py`, `_events.py` and `_schemas.py` (`modulith events` and the record of event schemas), `audit.py`, `doctor.py`, `cli.py`, `_terminal.py`, `__main__.py` (`python -m modulith`) |
+| Process topology | `_worker.py`, `supervisor.py`, `proxy.py`, `_inspect.py` (bootstraps the application in a throwaway process to learn its modules), `_uvicorn.py` (server timeouts), `_bootstrap_failure.py` (a refused broker or outbox URL as one line) |
+| Verification & tooling | `builtin/verifier.py`, `builtin/_source.py`, `builtin/_fastapi.py`, `builtin/docs.py`, `_events.py` and `_schemas.py` (`modulith events` and the record of event schemas), `audit.py`, `doctor.py`, `cli.py`, `_terminal.py`, `__main__.py` (`python -m modulith`) |
 | Starting & teaching | `_starter.py` (`modulith init` and `add module`), `_skill.py` and `skill/` (`modulith skill install`) |
 | Extraction & deployment output | `extract.py` (`modulith extract`), `k8s.py` (`modulith k8s-manifest`), `openapi.py` (`modulith openapi`) |
 | Observability & testing | `builtin/observability.py`, `testing.py`, `_test_modules.py` |
