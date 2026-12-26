@@ -2637,6 +2637,49 @@ async def test_claim_retries_only_a_deadlock_and_gives_up_after_three_attempts(
     assert calls == attempts
 
 
+@pytest.mark.parametrize(
+    ("error_code", "refused"),
+    [(1064, True), (1235, True), (1205, False)],
+    ids=["syntax-error", "not-supported-yet", "lock-wait-timeout"],
+)
+async def test_a_server_too_old_for_skip_locked_is_asked_once_and_still_claimed_from(
+    engine: Any, error_code: int, refused: bool
+) -> None:
+    """MySQL before 8.0.1 and MariaDB before 10.6. SQLite takes the same path
+    without the clause, so the server's answer is raised here."""
+    store = PostgresPublicationStore(engine=engine)
+    store._mysql_skip_locked = True
+    asked = 0
+
+    def answer(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        nonlocal asked
+        if statement.startswith("SELECT event_publications.id \n"):
+            asked += 1
+            raise OperationalError(statement, {}, Exception(error_code, "mysql error"))
+
+    sa_event.listen(engine.sync_engine, "before_cursor_execute", answer)
+    publications = [_pub(1), _pub(2)]
+    for publication in publications:
+        await store.save(publication)
+
+    async def claim() -> list[UUID]:
+        batch = await store.claim_batch(
+            owner="s", batch_size=1, lease_seconds=60, older_than=timedelta(0)
+        )
+        return [pub.id for pub in batch]
+
+    try:
+        if refused:
+            assert await claim() == [publications[0].id]
+            assert await claim() == [publications[1].id]
+        else:
+            with pytest.raises(OperationalError):
+                await claim()
+    finally:
+        await store.dispose()
+    assert asked == 1
+
+
 @pytest.mark.integration
 async def test_concurrent_sweepers_claim_each_row_once_on_postgres(pg_engine: Any) -> None:
     await _assert_concurrent_sweepers_claim_each_row_once([pg_engine] * 4)
