@@ -159,6 +159,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `modulith run` and `dev` with one process per module refuse a configuration that no worker can start with, with the message and the fix `modulith doctor` gives. Every worker crashed six times instead, behind a proxy that answered 502
 - `WEB_CONCURRENCY` no longer multiplies the servers inside each worker, and the proxy forwards every HTTP method, where it answered some with 405
 - `modulith run` and `dev` no longer wait for ever at startup when importing the application starts a process or thread that keeps running, or when a signal arrives during the import
+- `modulith run` and `dev` with one process per module print what an application printed before its import took over 5 s, which often says what it was waiting for. Loading FastAPI no longer counts towards the 5 s
 - Behind a proxy that terminates TLS, redirects from a module keep the public address instead of the worker's private one
 - `modulith k8s-manifest --output -` writes the manifest and nothing else to stdout. What the application printed while it was imported came first, and `kubectl apply -f -` refused the result
 - `configure()` at the top of the package's `__init__.py`, as the documentation shows it, broke every `modulith` command and the process topology

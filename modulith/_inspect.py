@@ -216,7 +216,12 @@ def _load_app(app_module: str) -> Any:
 
 
 def _warn_about_app_differences(
-    app_module: str, package: str, names: list[str], started: list[str], cfg: Configuration
+    app_module: str,
+    package: str,
+    names: list[str],
+    started: list[str],
+    cfg: Configuration,
+    watchdog: threading.Timer,
 ) -> None:
     """Warn about what the process topology changes for ``app_module``'s app.
 
@@ -225,7 +230,8 @@ def _warn_about_app_differences(
     dependencies, its exception handlers and its ``configure()`` calls never
     take effect under the process topology, and the URLs are the routers' own.
     Its lifespan goes unreported: the one every example has only bootstraps and
-    starts the outbox, which a worker does itself.
+    starts the outbox, which a worker does itself. ``watchdog`` starts when the
+    app is imported; loading FastAPI, which every worker does, is not on its clock.
     """
     from fastapi import FastAPI
 
@@ -269,6 +275,7 @@ def _warn_about_app_differences(
     # before its own bootstrap.
     configured: dict[str, Any] = {}
     _runtime.configure = configured.update  # type: ignore[method-assign]
+    watchdog.start()
     try:
         loaded = _load_app(app_module)
     except (Exception, SystemExit) as exc:
@@ -518,9 +525,8 @@ def _report_app_differences(
         import fastapi  # noqa: F401
     watchdog = threading.Timer(seconds, _skip_slow_check, (app_module, seconds))
     watchdog.daemon = True
-    watchdog.start()
     try:
-        _warn_about_app_differences(app_module, package, names, started, cfg)
+        _warn_about_app_differences(app_module, package, names, started, cfg, watchdog)
     except Exception as exc:  # a warning only — never fatal
         _warn_unchecked(app_module, f"{type(exc).__name__}: {exc}")
     finally:

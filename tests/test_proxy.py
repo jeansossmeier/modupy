@@ -2328,16 +2328,16 @@ async def test_concurrent_readiness_polls_share_one_probe_per_worker() -> None:
 
 
 async def test_readiness_of_a_fleet_larger_than_the_probe_pool_is_not_queued(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The workers answer only once every replica's probe has arrived, which
     happens only if no probe waits behind another for a pooled connection: a
     queued probe never arrives, and the poll's deadline fails them all. The
-    deadline is raised from 2 s so that a loaded machine taking longer to open
-    120 connections is not read as queuing."""
+    deadline is raised from 2 s so that a slow machine is not read as queuing."""
+    monkeypatch.setattr("modulith.proxy._PROBE_MAX_CONNECTIONS", 3)
     monkeypatch.setattr("modulith.proxy._READINESS_PROBE_TIMEOUT", 30.0)
     gate, seen = asyncio.Event(), list[str]()
-    workers = [await _gated_worker("tok", gate, seen) for _ in range(120)]
+    workers = [await _gated_worker("tok", gate, seen) for _ in range(5)]
     rule = RoutingRule("/orders", workers[0][1], backend_urls=tuple(url for _, url in workers))
     proxy_app = create_proxy_app([rule], deployment_token="tok")
     try:

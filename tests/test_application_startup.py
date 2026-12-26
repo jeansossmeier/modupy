@@ -720,6 +720,37 @@ def test_an_inspection_is_heard_out_by_a_terminal_that_is_slow(run_app: RunApp) 
     assert not after.strip(), output
 
 
+def test_the_limit_for_importing_the_app_leaves_out_what_the_check_loads_itself(
+    run_app: RunApp,
+) -> None:
+    """FastAPI alone can take seconds to load from a cold disk or on a busy machine."""
+    output = run_app(
+        {
+            **_CONFIGURED,
+            "main.py": """
+                import time
+
+                from modulith import _inspect, _worker, bootstrap
+                from modulith.runtime import _runtime
+
+                module_router = _worker.module_router
+
+                def slow(module):
+                    time.sleep(1)
+                    return module_router(module)
+
+                _worker.module_router = slow
+                bootstrap()
+                _inspect._report_app_differences(
+                    "shop.mian:app", "shop", ["payments"], ["payments"], _runtime.config, 0.5
+                )
+            """,
+        }
+    )
+    assert "there is no module 'shop.mian'" in output
+    assert "its import took" not in output
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="needs process groups")
 @pytest.mark.parametrize("where", ["shop/__init__.py", "shop/main.py"])
 def test_an_import_that_leaves_a_process_running_does_not_hold_the_inspection_up(

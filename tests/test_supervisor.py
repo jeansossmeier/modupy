@@ -47,7 +47,7 @@ from modulith.supervisor import (
     run_supervised,
 )
 
-from conftest import _free_port, _health_answer
+from conftest import _free_port, _health_answer, _wait_for
 
 # Trivial worker commands — stand in for the real uvicorn worker.
 _SLEEP = [sys.executable, "-c", "import time; time.sleep(30)"]
@@ -498,7 +498,7 @@ async def test_supervisor_tells_spawn_listeners_about_every_spawn_and_restart() 
     sup.add_spawn_listener(spawned.append)
     try:
         await sup.start()
-        await asyncio.sleep(0.4)
+        await _wait_for(lambda: len(spawned) >= 2, 30.0)
     finally:
         await sup.stop()
 
@@ -1261,8 +1261,7 @@ async def test_crashed_worker_is_restarted_with_backoff() -> None:
     )
     try:
         await sup.start()
-        # Each crash respawns after ~0.05s; in 0.4s we should see restarts.
-        await asyncio.sleep(0.4)
+        await _wait_for(lambda: len(calls) >= 2, 30.0)
         assert len(calls) >= 2  # initial spawn + at least one restart
     finally:
         await sup.stop()
