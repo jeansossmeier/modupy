@@ -105,9 +105,10 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 ![modulith run starts a main process holding the proxy on port 8000 and the supervisor, plus one worker process per module, connected by the built-in SHM broker](../../docs/images/processes.svg)
 
 Each module now runs in its own process behind one public port, and events
-cross the process boundary through the default broker. Startup logs several
-warnings about that default broker; they are for production deployments and
-do not affect this walkthrough.
+cross the process boundary through the default broker. A line that starts with
+`ready on` says that every worker answers. Startup also logs several warnings
+about the default broker; they are for production deployments and do not affect
+this walkthrough.
 
 ```bash
 $ curl -sX POST localhost:8000/orders \

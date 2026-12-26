@@ -1178,7 +1178,7 @@ def modulith_register_brokers(registry: BrokerRegistry) -> None:
     )
     broker._url_is_default = not (env_url or opts.get("url"))
     registry.register(_REDIS_SCHEME, broker)
-    logger.info("registered redis-streams broker (prefix=%s)", broker._stream_prefix)
+    logger.debug("registered redis-streams broker (prefix=%s)", broker._stream_prefix)
 
 
 # ---------------------------------------------------------------------------

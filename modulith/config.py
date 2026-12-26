@@ -275,10 +275,9 @@ def load_configuration(**overrides: Any) -> Configuration:
         else:
             _announce_broker_default(
                 "shm",
-                "topology='processes' with no broker configured \u2014 defaulting to "
-                "the durable SHM broker with embedded SQLite (file '%s' in a "
-                "private per-user state directory). Set "
-                "[tool.modulith].broker explicitly to silence this warning.",
+                "topology='processes' with no broker configured \u2014 using 'shm', which "
+                "keeps events in the SQLite file %s on this machine. Set "
+                "[tool.modulith].broker to silence this warning.",
                 DEFAULT_SHM_BROKER_DB_FILENAME,
             )
     config = Configuration(**explicit, explicit_keys=explicit_keys)

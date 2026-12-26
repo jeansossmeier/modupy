@@ -41,18 +41,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import errno
 import functools
 import json
 import logging
 import os
+import re
 import secrets
 import signal
 import socket
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from types import FrameType
 from typing import TYPE_CHECKING, Any
@@ -60,10 +62,12 @@ from typing import TYPE_CHECKING, Any
 from ._uvicorn import KEEP_ALIVE_S
 from ._worker import (
     LIVENESS_PROBE_TARGET,
+    DebugFilter,
     LogTargetQueryFilter,
     install_access_log_filter,
     install_filter_once,
     module_router,
+    quiet_uvicorn_lifecycle,
     unexported_router_hint,
 )
 
@@ -111,6 +115,13 @@ _RESTART_TIMEOUT = 3
 # Longest gap between two liveness polls of one worker (see _watch_liveness):
 # each poll is a line in that worker's access log.
 _LIVENESS_POLL_INTERVAL = 10.0
+# How often a worker that is starting is asked whether it answers, and how long
+# each time.
+_START_POLL_INTERVAL = 0.1
+_START_POLL_TIMEOUT = 5.0
+# How long a start, and a stop, may take before the workers it waits for are named.
+_SLOW_START = 10.0
+_SLOW_STOP = 5.0
 
 
 async def _health_answer(host: str, port: int, timeout: float) -> bool | None:
@@ -452,6 +463,11 @@ class _RestartPolicy:
         self._delay = initial_delay
         self._consecutive_crashes = 0
 
+    @property
+    def looping(self) -> bool:
+        """Whether the last crash was not the first since a healthy run."""
+        return self._consecutive_crashes > 1
+
     def on_crash(self, *, uptime: float, now: float) -> float | None:
         """Record a crash; return the delay to wait before respawn.
 
@@ -540,6 +556,14 @@ class Supervisor:
         self._last_log_read: dict[asyncio.Task[Any] | None, float] = {}
         # Instances the breaker has given up on — surfaced for health reporting.
         self._failed_instances: set[str] = set()
+        # Instances whose current worker has answered /health, those that
+        # crashed again without a healthy run, and when each one last exited.
+        self._answering: set[str] = set()
+        self._looping: set[str] = set()
+        self._exited_at: dict[str, float] = {}
+        self._started_at = time.monotonic()
+        # The task per instance that waits for its current worker to answer.
+        self._start_watches: dict[str, asyncio.Task[None]] = {}
         self._stopping = False
         # Ports held by another process before their worker first started.
         self._taken_ports: set[int] = set()
@@ -573,9 +597,61 @@ class Supervisor:
         """
         return frozenset(self._failed_instances)
 
+    def starting_instances(self) -> frozenset[str]:
+        """Instances that do not answer yet and are expected to.
+
+        One that crashed is among them until it crashes a second time without
+        a healthy run in between: a request waits for a worker that is coming
+        up, never for one that keeps failing.
+        """
+        names = {name for name, _, _ in self._instance_plan()}
+        return frozenset(names - self._answering - self._looping - self._failed_instances)
+
+    async def announce_ready(self, url: str) -> None:
+        """Log one line once every worker answers, and name those that take long."""
+        note_after = _SLOW_START
+        names = [name for name, _, _ in self._instance_plan()]
+        while waiting := [
+            name for name in names if name not in self._answering | self._failed_instances
+        ]:
+            if time.monotonic() - self._started_at >= note_after:
+                logger.info("still starting after %.0fs: %s", note_after, ", ".join(waiting))
+                note_after *= 2
+            await asyncio.sleep(_EXIT_POLL_INTERVAL)
+        took = time.monotonic() - self._started_at
+        if self._failed_instances:
+            logger.warning(
+                "%s is up without %s, which did not start",
+                url,
+                ", ".join(sorted(self._failed_instances)),
+            )
+        else:
+            logger.info("ready on %s after %.1fs: every worker answers", url, took)
+
+    async def _watch_start(self, name: str, port: int, proc: asyncio.subprocess.Process) -> None:
+        """Note when ``proc`` first answers ``/health``, whatever it answers.
+
+        While another process holds the port, an answer there is not the worker's.
+        """
+        while proc.returncode is None:
+            if port not in self._taken_ports and await _health_answer(
+                _WORKER_HOST, port, _START_POLL_TIMEOUT
+            ):
+                self._answering.add(name)
+                exited_at = self._exited_at.pop(name, None)
+                if exited_at is not None:
+                    logger.info(
+                        "worker %s answers again, %.1fs after it exited",
+                        name,
+                        time.monotonic() - exited_at,
+                    )
+                return
+            await asyncio.sleep(_START_POLL_INTERVAL)
+
     async def start(self) -> None:
         """Spawn all workers and start monitoring them."""
         self._stopping = False
+        self._started_at = time.monotonic()
         self._stop_event.clear()
         if _pdeathsig_preexec is None:
             logger.warning(
@@ -599,7 +675,7 @@ class Supervisor:
             self._monitor_tasks.append(
                 asyncio.create_task(self._monitor_worker(name, spec, port, proc))
             )
-        logger.info("supervisor started %d worker(s)", len(self._processes))
+        logger.debug("supervisor started %d worker(s)", len(self._processes))
 
     async def _spawn(self, name: str, spec: WorkerSpec, port: int) -> asyncio.subprocess.Process:
         """Build env + command, spawn one worker, register it, forward its logs.
@@ -644,7 +720,8 @@ class Supervisor:
         # indistinguishable and unattributable to the crash/restart messages,
         # which are keyed by instance. Single-replica instances are named
         # after their module.
-        logger.info("spawned worker %r on port %d (pid %s)", name, port, proc.pid)
+        logger.debug("spawned worker %r on port %d (pid %s)", name, port, proc.pid)
+        self._start_watches[name] = asyncio.create_task(self._watch_start(name, port, proc))
         if proc.stdout is not None:
             self._track_log_task(
                 name, asyncio.create_task(self._forward_logs(name, proc.stdout, logging.INFO))
@@ -757,12 +834,16 @@ class Supervisor:
         while True:
             started = time.monotonic()
             return_code = await self._exited_or_killed(name, port, proc)
+            self._start_watches[name].cancel()
+            self._answering.discard(name)
+            self._exited_at.setdefault(name, time.monotonic())
             self._notify_listeners(port)
             if self._stop_event.is_set():
                 return
             await self._release_spawn(name, proc)
             uptime = time.monotonic() - started
             delay = policy.on_crash(uptime=uptime, now=time.monotonic())
+            (self._looping.add if policy.looping else self._looping.discard)(name)
             if delay is None:
                 if port_still_held:
                     holder = (
@@ -950,7 +1031,8 @@ class Supervisor:
         application ``print()`` output making no severity claim, and stays at
         INFO. Untagged lines are never promoted past their floor, which is
         what keeps a worker's routine INFO chatter out of an operator's
-        warning-level view.
+        warning-level view. The one exception is a traceback: it belongs to the
+        line it follows, so an operator who sees that line sees both.
 
         The stream is read in chunks into a local buffer rather than with
         ``readline()``, because ``readline()`` keeps a partial line inside the
@@ -963,6 +1045,19 @@ class Supervisor:
         """
         buffer = b""
         skipping = False  # inside a line already reported as oversized
+        tagged = untagged = default_level  # of the last line with a level, of the next without
+
+        def relay(raw: bytes) -> None:
+            nonlocal tagged, untagged
+            text = raw.decode(errors="replace").rstrip()
+            level = _line_level(text, logging.NOTSET)
+            if level:  # the record carries the level the line named
+                text = text.partition(":")[2].lstrip()
+                tagged, untagged = level, default_level
+            elif text.startswith("Traceback ("):
+                untagged = max(tagged, default_level)
+            logger.log(level or untagged, "[%s] %s", prefix, text)
+
         try:
             while chunk := await stream.read(_LOG_LINE_LIMIT):
                 self._last_log_read[asyncio.current_task()] = time.monotonic()
@@ -973,7 +1068,7 @@ class Supervisor:
                     elif len(raw) > _LOG_LINE_LIMIT:
                         self._warn_line_truncated(prefix)
                     else:
-                        self._log_worker_line(prefix, raw, default_level)
+                        relay(raw)
                 if skipping:
                     buffer = b""
                 elif len(buffer) > _LOG_LINE_LIMIT:
@@ -986,19 +1081,11 @@ class Supervisor:
             logger.debug("log forwarder for %s stopped", prefix, exc_info=True)
         finally:
             if buffer:
-                self._log_worker_line(prefix, buffer, default_level)
+                relay(buffer)
 
     @staticmethod
     def _warn_line_truncated(prefix: str) -> None:
         logger.warning("[%s] <log line exceeded the buffer limit; truncated>", prefix)
-
-    @staticmethod
-    def _log_worker_line(prefix: str, raw: bytes, default_level: int) -> None:
-        text = raw.decode(errors="replace").rstrip()
-        level = _line_level(text, logging.NOTSET)
-        if level:  # the record carries the level the line named
-            text = text.partition(":")[2].lstrip()
-        logger.log(level or default_level, "[%s] %s", prefix, text)
 
     def hold_restarts(self) -> None:
         """Respawn nothing from here on: a shutdown has begun.
@@ -1045,6 +1132,8 @@ class Supervisor:
         """
         self._stopping = True
         self._stop_event.set()  # wakes any monitor mid-restart-backoff
+        for watch in self._start_watches.values():
+            watch.cancel()
 
         for proc in self._processes.values():
             if proc.returncode is None:
@@ -1052,6 +1141,7 @@ class Supervisor:
 
         # Let monitors exit naturally; cancel only if they overrun the timeout.
         if self._monitor_tasks:
+            slow = asyncio.get_running_loop().call_later(_SLOW_STOP, self._name_slow_stops)
             try:
                 await asyncio.wait_for(
                     asyncio.gather(*self._monitor_tasks, return_exceptions=True),
@@ -1064,6 +1154,8 @@ class Supervisor:
                 for task in self._monitor_tasks:
                     task.cancel()
                 await asyncio.gather(*self._monitor_tasks, return_exceptions=True)
+            finally:
+                slow.cancel()
 
         # Final reap: escalate anything still alive (POSIX only — see the
         # docstring above), then wait for every tracked process (covers late
@@ -1079,10 +1171,20 @@ class Supervisor:
         await self._drain_log_tasks(self._log_tasks)
         for proc in self._processes.values():
             self._close_transport(proc)
+        for watch in self._start_watches.values():  # a late respawn's among them
+            watch.cancel()
+        await asyncio.gather(*self._start_watches.values(), return_exceptions=True)
+        self._start_watches.clear()
         self._monitor_tasks.clear()
         self._log_tasks.clear()
         self._instance_log_tasks.clear()
-        logger.info("supervisor stopped")
+
+    def _name_slow_stops(self) -> None:
+        left = [name for name, proc in self._processes.items() if proc.returncode is None]
+        if left:
+            logger.info(
+                "still waiting for %s to stop, %gs at most", ", ".join(left), self._shutdown_timeout
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1127,12 +1229,33 @@ def _rules_from_specs(specs: list[WorkerSpec]) -> list[RoutingRule]:
 _HTTPX_REQUEST_LINE = 'HTTP Request: %s %s "%s %d %s"'
 
 
+class Restart(asyncio.Event):
+    """The ``restart`` of ``run_supervised`` that leaves the proxy's port open.
+
+    ``sockets`` are the listening sockets an earlier ``Restart`` left. A client
+    that connects between two runs then waits for the next proxy instead of
+    being refused. Whoever does not start again closes them. Empty on Windows,
+    where the loop of the next run cannot take a socket over.
+    """
+
+    def __init__(self, sockets: Iterable[socket.socket] = ()) -> None:
+        super().__init__()
+        self.sockets = list(sockets)
+
+
+def _url(host: str, port: int) -> str:
+    """The address to open for a server bound to ``host``."""
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+
+
 async def _serve_uvicorn(
     app: Any,
     host: str,
     port: int,
     *,
     on_signal: Callable[[int], None] | None = None,
+    on_listening: Callable[[], None] | None = None,
     restart: asyncio.Event | None = None,
 ) -> None:
     """Default proxy server: run uvicorn until a shutdown signal arrives.
@@ -1140,8 +1263,9 @@ async def _serve_uvicorn(
     uvicorn installs its own SIGINT/SIGTERM handlers and ``serve()`` returns
     when one fires, which lets ``run_supervised`` fall through to its
     ``finally`` and stop the workers cleanly. ``on_signal`` is called with each
-    signal as it arrives, before the drain. Setting ``restart`` ends the server
-    like a signal does, with ``_RESTART_TIMEOUT`` for the requests in flight.
+    signal as it arrives, before the drain, and ``on_listening`` once the proxy
+    accepts connections. Setting ``restart`` ends the server like a signal does,
+    with ``_RESTART_TIMEOUT`` for the requests in flight.
 
     The proxy logs at whatever level this process's root logger is set to
     (uvicorn's ``Config`` takes a numeric level as readily as a name), rather
@@ -1149,14 +1273,13 @@ async def _serve_uvicorn(
     a proxy that ignored it would keep narrating every forwarded request into
     an operator's deliberately quiet terminal.
 
-    The access lines it writes carry no query string: the proxy sees every
-    client's request, and tokens passed as query parameters must not reach the
-    logs. Each worker does the same in ``create_app``. The proxy forwards
-    through httpx, which logs every request it sends at INFO with the URL it
-    requested, query string included; those lines lose the query too. A filter
-    rather than a higher level for the ``httpx`` logger, because that line is
-    this process's only record of which worker answered a forwarded request or
-    a readiness probe.
+    Each request is one INFO line, uvicorn's access line with the module that
+    answered (``modulith.proxy.answered_by``) added at its end. The line httpx
+    writes for the forwarded request, and for each identity and readiness probe,
+    names the worker's address and goes to DEBUG. None of them carries a query
+    string: the proxy sees every client's request, and tokens passed as query
+    parameters must not reach the logs. Each worker does the same in
+    ``create_app``.
 
     After a shutdown signal, requests still in flight get ``_SHUTDOWN_TIMEOUT``
     seconds to finish, the time ``stop()`` then gives the workers, before
@@ -1164,37 +1287,58 @@ async def _serve_uvicorn(
     otherwise hold the proxy, and every worker behind it, up for good.
     """
     import uvicorn
+    from uvicorn.config import LOGGING_CONFIG
+    from uvicorn.logging import AccessFormatter
 
+    from .proxy import answered_by
+
+    class ProxyAccessFormatter(AccessFormatter):
+        def formatMessage(self, record: logging.LogRecord) -> str:
+            return super().formatMessage(record) + answered_by.get()
+
+    log_config = copy.deepcopy(LOGGING_CONFIG)
+    log_config["formatters"]["access"]["()"] = ProxyAccessFormatter
     keep_alive = os.environ.get("UVICORN_TIMEOUT_KEEP_ALIVE", "")
     config = uvicorn.Config(
         app,
         host=host,
         port=port,
+        log_config=log_config,
         log_level=logging.getLogger().getEffectiveLevel(),
         timeout_keep_alive=int(keep_alive) if keep_alive.isdecimal() else KEEP_ALIVE_S,
         timeout_graceful_shutdown=_SHUTDOWN_TIMEOUT,
     )
     install_access_log_filter()
+    quiet_uvicorn_lifecycle()
     install_filter_once("httpx", LogTargetQueryFilter(_HTTPX_REQUEST_LINE, 1))
+    install_filter_once("httpx", DebugFilter(re.escape(_HTTPX_REQUEST_LINE)))
 
     class Server(uvicorn.Server):
+        async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+            await super().startup(sockets=sockets)
+            if self.started and on_listening is not None:
+                on_listening()
+
         def handle_exit(self, sig: int, frame: FrameType | None) -> None:
             if on_signal is not None:
                 on_signal(sig)
             super().handle_exit(sig, frame)
 
     server = Server(config)
+    inherited = restart.sockets if isinstance(restart, Restart) else []
 
     async def exit_on(restart: asyncio.Event) -> None:
         await restart.wait()
         while not server.started:  # older uvicorn leaks its sockets if told to exit sooner
             await asyncio.sleep(_EXIT_POLL_INTERVAL)
         config.timeout_graceful_shutdown = _RESTART_TIMEOUT
+        if isinstance(restart, Restart) and os.name == "posix":
+            restart.sockets = [sock.dup() for s in server.servers for sock in s.sockets]
         server.should_exit = True
 
     exiting = asyncio.create_task(exit_on(restart)) if restart is not None else None
     try:
-        await server.serve()
+        await server.serve(inherited or None)
         if not server.started and server.lifespan.should_exit:
             raise SystemExit(3)  # older uvicorn returns as if the server had run
     except SystemExit as exc:
@@ -1277,12 +1421,10 @@ def _resolve_actuator(
     # "auto"
     if (production or not _is_loopback_host(host)) and not token:
         logger.warning(
-            "actuator disabled: actuator_mode='auto' will not serve an "
-            "unauthenticated /_modulith/* when production=True or the proxy "
-            "binds a non-loopback host (%r), and no token is configured. Set "
-            "MODULITH_ACTUATOR_TOKEN (or actuator_token=...) to enable it, or "
-            "actuator_mode='open' to serve it unauthenticated.",
-            host,
+            "actuator disabled: /_modulith/* answers 404, because %s and no token is "
+            "configured. Set MODULITH_ACTUATOR_TOKEN to serve it with a token, or "
+            "actuator_mode='open' to serve it to anyone.",
+            "production is on" if production else f"the proxy listens on {host!r}",
         )
         return False, None
     return True, token
@@ -1389,7 +1531,8 @@ async def run_supervised(
     ``restart`` is for a caller that starts the deployment again (``modulith
     dev`` on a source change): setting it stops the proxy and the workers as a
     shutdown signal does, only sooner. A shutdown signal clears it, so it is
-    still set on return exactly when the caller should start again.
+    still set on return exactly when the caller should start again. A ``Restart``
+    also keeps the proxy's port open until then.
 
     ``supervisor`` and ``serve`` are injection seams for testing; production
     callers pass neither and get a real Supervisor plus a uvicorn server.
@@ -1412,7 +1555,9 @@ async def run_supervised(
     # The default server binds the proxy after the workers are spawned, so a
     # busy port would otherwise surface as uvicorn's exit 3 with workers running.
     # An injected ``serve`` binds nothing of ours, so there is nothing to probe.
-    if serve is None and _proxy_port_in_use(proxy_host, proxy_port):
+    # The sockets a ``Restart`` brings along are the port's holder.
+    kept_open = isinstance(restart, Restart) and restart.sockets
+    if serve is None and not kept_open and _proxy_port_in_use(proxy_host, proxy_port):
         raise _port_in_use_error(proxy_port)
 
     deployment_token = secrets.token_hex(16)
@@ -1443,6 +1588,7 @@ async def run_supervised(
             "MODULITH_PROXY_MAX_BODY_BYTES", DEFAULT_MAX_REQUEST_BODY_BYTES
         ),
         failed_instances=sup.failed_instances,
+        starting_instances=sup.starting_instances,
         deployment_token=deployment_token,
         max_connections=_env_positive_int(
             "MODULITH_PROXY_MAX_CONNECTIONS", DEFAULT_MAX_CONNECTIONS
@@ -1460,10 +1606,18 @@ async def run_supervised(
         if interrupts > 1:
             sup.kill()
 
+    announcing: asyncio.Task[None] | None = None
+
+    def announce() -> None:
+        nonlocal announcing
+        announcing = asyncio.create_task(sup.announce_ready(_url(proxy_host, proxy_port)))
+
     serve_fn = (
         serve
         if serve is not None
-        else functools.partial(_serve_uvicorn, on_signal=note_signal, restart=restart)
+        else functools.partial(
+            _serve_uvicorn, on_signal=note_signal, on_listening=announce, restart=restart
+        )
     )
 
     # A SIGTERM/SIGINT arriving after workers are spawned but before serve_fn
@@ -1530,10 +1684,15 @@ async def run_supervised(
         for sig in installed_signals:
             loop.remove_signal_handler(sig)
             previous[sig] = signal.signal(sig, note_signal)
-        if restart is not None and restart.is_set():
+        if announcing is not None:
+            announcing.cancel()
+        restarting = restart is not None and restart.is_set()
+        if restarting:
             sup._shutdown_timeout = _RESTART_TIMEOUT
         try:
             await sup.stop()
+            if not restarting:
+                logger.info("supervisor stopped")
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)

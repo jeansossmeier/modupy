@@ -997,17 +997,16 @@ def modulith_register_brokers(registry: BrokerRegistry) -> None:
         ),
     )
     registry.register(_SHM_SCHEME, broker)
-    logger.info(
+    logger.debug(
         "registered shm broker (name=%s, capacity=%d)",
         hint_path,
         capacity,
     )
     if _shm_store_is_defaulted(cfg.package, db_path):
         logger.info(
-            "shm broker SQLite store: %s, state directory: %s (default location, "
-            "keyed on the package's install path; set state_dir in production)",
+            "shm broker SQLite store: %s (default location, a state directory keyed "
+            "on the package's install path; set state_dir in production)",
             db_path,
-            state_dir,
         )
     else:
         logger.info(

@@ -176,6 +176,24 @@ class LogTargetQueryFilter(logging.Filter):
         return True
 
 
+class DebugFilter(logging.Filter):
+    """Take the INFO records whose message template matches ``pattern`` down to DEBUG.
+
+    A higher level for the logger instead would also silence what an application
+    logs through it, which is common for ``uvicorn.error``.
+    """
+
+    def __init__(self, pattern: str = "") -> None:
+        super().__init__()
+        self.pattern = re.compile(pattern)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno != logging.INFO or not self.pattern.match(str(record.msg)):
+            return True
+        record.levelno, record.levelname = logging.DEBUG, logging.getLevelName(logging.DEBUG)
+        return logging.getLogger(record.name).isEnabledFor(logging.DEBUG)
+
+
 def install_filter_once(logger_name: str, new_filter: logging.Filter) -> None:
     """Add the filter to the named logger unless it already has one of that class."""
     target = logging.getLogger(logger_name)
@@ -201,6 +219,24 @@ def install_access_log_filter() -> None:
     install_filter_once("uvicorn.error", LogTargetQueryFilter(_WEBSOCKET_LINE, 1))
 
 
+# What uvicorn logs on every start and stop. Its lines that explain a delay or
+# an early end, such as the one about open connections, are not among them.
+_UVICORN_LIFECYCLE = (
+    r"(Started|Finished) server process \[|Uvicorn running on "
+    r"|(Shutting down|Waiting for application (startup|shutdown)\."
+    r"|Application (startup|shutdown) complete\.)$"
+)
+
+
+def quiet_uvicorn_lifecycle() -> None:
+    """Take uvicorn's start and stop lines down to DEBUG, once per process.
+
+    For the processes of one deployment, where the supervisor says once for all
+    of them that they are up or gone.
+    """
+    install_filter_once("uvicorn.error", DebugFilter(_UVICORN_LIFECYCLE))
+
+
 # How long a worker whose supervisor died gets to finish the shutdown the
 # parent-death SIGTERM started before it exits hard: what the supervisor's own
 # stop() waits by default before it SIGKILLs a worker.
@@ -209,13 +245,18 @@ _PARENT_POLL_SECONDS = 1.0
 
 
 def _let_the_supervisor_speak() -> None:
-    """Leave out what the command that started the supervisor has printed, and
+    """Leave out what the supervisor or the command that started it prints, and
     name the level of a record nobody configured logging for.
+
+    The proxy's access line stands for the request it forwarded, so the worker's
+    own is for debugging.
 
     Without a handler such a record reaches stderr as its bare message, and the
     supervisor, which relays the line, could not tell an error from a warning.
     """
     _mute_broker_default_announcements()
+    quiet_uvicorn_lifecycle()
+    install_filter_once("uvicorn.access", DebugFilter())
     if logging.lastResort is not None:
         logging.lastResort.setFormatter(logging.Formatter("%(levelname)s:  %(message)s"))
 

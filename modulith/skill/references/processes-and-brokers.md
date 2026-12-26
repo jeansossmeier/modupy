@@ -39,6 +39,7 @@ Module code, events and listeners are the same in both. Keep `main.py` mounting 
 ```bash
 $ modulith run myapp.main:app --topology processes
 modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payments:9003], reverse proxy on http://0.0.0.0:8000
+INFO:  ready on http://127.0.0.1:8000 after 2.4s: every worker answers
 ```
 
 - `topology = "processes"` under `[tool.modulith]` (or `MODULITH_TOPOLOGY=processes`) makes it the default, so the flag can be dropped.
@@ -54,8 +55,8 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 - **A worker serves one thing over HTTP:** its module package's `router` attribute, mounted under `/<module>`. A module without a `router` (listener-only, like `payments`) still runs its listeners.
 - **The proxy** forwards `/<module>/...` unchanged to that module's worker and spreads requests across its replicas. Any other path answers `404 {"detail":"no worker route for '/docs'"}`. It forwards HTTP only, not WebSockets, and refuses a request body over 10 MiB with 413 (`MODULITH_PROXY_MAX_BODY_BYTES` raises the cap). It passes the client's `Host` on, so `request.url_for(...)` and redirects carry the public address. It is one process: more workers do not help once it uses a whole core.
 - **API docs** are per module, on the public port: `/<module>/docs`, `/<module>/redoc`, `/<module>/openapi.json`. `/docs` is a 404.
-- **Crashes:** the supervisor restarts a crashed worker after 1, 2, 4, 8, then 16 seconds (`worker orders exited with code 1; restarting in 2.0s`). After six crashes in a row it stops: `worker orders crashed 6 times in a row with no healthy run in between (last exit code 1) — giving up; not respawning.` A run of 60 seconds resets the count. Meanwhile the proxy answers `502 {"detail":"backend unreachable"}` for that module.
-- **Logs:** the supervisor prints every worker line with the worker's name in front, such as `[orders]`.
+- **Crashes:** the supervisor restarts a crashed worker after 1, 2, 4, 8, then 16 seconds (`worker orders exited with code 1; restarting in 2.0s`). After six crashes in a row it stops: `worker orders crashed 6 times in a row with no healthy run in between (last exit code 1) — giving up; not respawning.` A run of 60 seconds resets the count. While a worker starts, or restarts after a first crash, a request for it waits up to 10 seconds and then gets `503` with `Retry-After` and `module 'orders' is still starting`; from the second crash in a row on, the proxy answers `502 {"detail":"backend unreachable"}` at once.
+- **Logs:** the supervisor prints every worker line with the worker's name in front, such as `[orders]`, and one line per request with the worker that answered at its end. `ready on ...` says every worker answers, `still starting after 10s: orders` names the slow ones, and `worker orders answers again, 3.1s after it exited` ends a restart.
 - **Stop:** Ctrl-C or SIGTERM to the main process stops the proxy, which finishes the requests in flight, then every worker; a worker still alive after 30 seconds is killed. A second Ctrl-C kills everything at once. Under systemd set `KillMode=mixed`, or the workers get the SIGTERM too and leave before the proxy is done.
 - **A worker port already in use** when it starts logs `worker orders: port 9002 is already in use, ...`; the other modules still start. Free the port, or move the range with `--worker-port-base`.
 

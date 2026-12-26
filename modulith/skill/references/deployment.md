@@ -166,7 +166,7 @@ pip install 'modupy[otel]'
 - A dispatch span is a child of its publish span, also after an outbox commit, on a retry and across processes. Spans your listener starts are children of the dispatch span.
 - `observability` under `[tool.modulith]` (or `MODULITH_OBSERVABILITY`): unset means on when OpenTelemetry is installed; `false` creates no spans; `true` makes startup fail when OpenTelemetry is missing: `observability = true needs OpenTelemetry, which is not installed.`
 - Under the process topology, a provider set up only in `main.py` does not exist in the workers. Set it up in code every module imports.
-- The proxy and the workers write uvicorn access lines without query strings. `--log-level warning` on `modulith run` silences INFO lines in every process.
+- Under the process topology the proxy writes one access line per request, without the query string and with the worker that answered: `"GET /orders/ord-1 HTTP/1.1" 200 OK (orders)`. The workers' own access lines come with `--log-level debug`; `--log-level warning` silences INFO lines in every process.
 
 ## `modulith k8s-manifest`
 

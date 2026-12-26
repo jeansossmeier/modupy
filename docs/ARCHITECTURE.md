@@ -1383,7 +1383,7 @@ every worker to aggregate readiness. Four problems keep it out:
   puts an N-worker round trip on a public endpoint; caching serves a schema that
   silently lags a rolling deploy.
 - **Rollouts have no good answer.** While a worker is respawning, its schema is
-  unavailable. A per-module URL returns 502 for that one module, while a merged
+  unavailable. A per-module URL returns 503 for that one module, while a merged
   document must either omit a whole module's API without saying so or fail as a
   whole.
 

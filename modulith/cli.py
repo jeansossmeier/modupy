@@ -40,6 +40,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -1138,8 +1139,13 @@ async def _warn_about_retired_groups(rt: Runtime, scheme: str, derived: set[str]
             _RETIRED_CHECK_TIMEOUT_S,
         )
         return
-    except Exception:
-        logger.warning("could not read the %s broker's subscribed groups", scheme, exc_info=True)
+    except Exception as exc:
+        failure = store_failure(scheme, broker, exc)
+        logger.warning(
+            "%s; skipping the retired-group check",
+            failure or f"could not read the {scheme} broker's subscribed groups",
+            exc_info=failure is None,
+        )
         return
     hours = _LIVE_GROUP_WINDOW_S // 3600
     for group, pending in backlog.items():
@@ -1253,7 +1259,7 @@ def _run_process_topology(
     the caller) and the level forwarded to every worker subprocess, so one
     flag governs the whole deployment's verbosity.
     """
-    from .supervisor import derive_specs_from_config, run_supervised
+    from .supervisor import Restart, derive_specs_from_config, run_supervised
 
     # Argument validation precedes environment preconditions (bootstrap).
     workers_map: dict[str, Any] | None = None
@@ -1343,14 +1349,11 @@ def _run_process_topology(
         )
         if warn_default_state_dir and _shm_store_is_defaulted(cfg.package, sqlite_path):
             logger.warning(
-                "SHM broker state_dir is not set: the SQLite store %s lives in the "
-                "default state directory, which is keyed on the package's install "
-                "path, so a redeploy to a different path (a new release directory, "
-                "venv or checkout) opens an empty store and strands undelivered events "
-                "in the old one. Production deploys must set "
-                "[tool.modulith.broker_options].state_dir or MODULITH_BROKER_STATE_DIR, "
-                "or an absolute sqlite_path.",
-                sqlite_path,
+                "SHM broker state_dir is not set: the default location depends on the "
+                "package's install path, so a deploy to another path starts with an empty "
+                "store and strands undelivered events in this one. Production deploys must "
+                "set [tool.modulith.broker_options].state_dir or MODULITH_BROKER_STATE_DIR, "
+                "or an absolute sqlite_path."
             )
         for env_key, path in (
             ("MODULITH_BROKER_STATE_DIR", state_dir),
@@ -1414,15 +1417,19 @@ def _run_process_topology(
     # this run (see _derived_consumer_groups).
     derived: set[str] | None = {consumer_group(name) for name in names}
 
+    listening: list[socket.socket] = []
+
     async def supervise() -> bool:
         """Serve until a shutdown signal, or until a source file changes: then True."""
+        nonlocal listening
         if derived is not None:
             await _warn_about_retired_groups(rt, cfg.broker, derived)
-        changed = asyncio.Event() if sources is not None else None
+        changed = Restart(listening) if sources is not None else None
 
         async def watch(sources: _SourceFiles, changed: asyncio.Event) -> None:
             while not await asyncio.to_thread(sources.changed):
                 await asyncio.sleep(_RELOAD_POLL_SECONDS)
+            typer.echo(f"modulith dev: {sources.last_change}; restarting the workers")
             changed.set()
 
         watching = asyncio.create_task(watch(sources, changed)) if sources and changed else None
@@ -1439,23 +1446,28 @@ def _run_process_topology(
         finally:
             if watching is not None:
                 watching.cancel()
+            if changed is not None:
+                listening = changed.sockets
         return changed is not None and changed.is_set()
 
     if sources is not None:
         typer.echo(
             f"modulith dev: a change to a Python file under {sources.root} restarts the workers"
         )
+    announced = ""
     while True:
         layout = ", ".join(
             f"{s.module_name}:{s.port}"
             + (f"-{s.port + s.worker_count - 1}" if s.worker_count > 1 else "")
             for s in specs
         )
-        typer.echo(
-            f"modulith → process topology: {sum(max(1, s.worker_count) for s in specs)} "
-            f"worker(s) [{layout}], "
-            f"reverse proxy on http://{host}:{port}"
-        )
+        if layout != announced:
+            announced = layout
+            typer.echo(
+                f"modulith → process topology: {sum(max(1, s.worker_count) for s in specs)} "
+                f"worker(s) [{layout}], "
+                f"reverse proxy on http://{host}:{port}"
+            )
         try:
             if not asyncio.run(supervise()):
                 return
@@ -1469,17 +1481,20 @@ def _run_process_topology(
         assert sources is not None  # nothing else asks for another round
         derived = None  # the retired groups were reported on the first
         while True:
-            typer.echo(f"modulith dev: {sources.last_change}; restarting the workers")
             sources.accept()
             try:
-                latest = inspect()
+                latest = inspect(again=True)
                 config["modules"], config["consumers"] = latest.modules, latest.consumers
                 specs = specs_or_exit()
                 break
             except typer.Exit:
+                for waiting in listening:
+                    waiting.close()
+                listening = []
                 typer.echo("modulith dev: not started; waiting for the next change", err=True)
                 while not sources.changed():
                     time.sleep(_RELOAD_POLL_SECONDS)
+                typer.echo(f"modulith dev: {sources.last_change}; restarting the workers")
         if latest.configured != found.configured:
             typer.echo(
                 "warning: the configure() values changed, and the supervisor still runs with "

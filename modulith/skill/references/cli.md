@@ -353,16 +353,18 @@ Same options as `dev`, without `--isolate` and `--reload`, and with two differen
 | `--workers` | none | a JSON object such as `'{"orders": 4}'`; process topology only, a single process ignores it with a warning. It replaces the whole `[tool.modulith.workers]` table. Each key is a discovered module or `default`, each value a positive integer |
 
 `run` prints no boundary warnings. Single process prints `modulith run → myapp.main:app on http://0.0.0.0:8000` and becomes uvicorn; Ctrl-C and SIGTERM give open requests 30 seconds to finish (`UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` sets another number). Behind a load balancer that keeps idle connections longer than 75 seconds, set `UVICORN_TIMEOUT_KEEP_ALIVE` above its number, or some requests get a 502.
-Under the process topology, `run` and `dev` print one line and then serve until SIGINT (Ctrl-C) or SIGTERM, after which they finish the requests in flight and exit 0. A second Ctrl-C ends everything at once:
+Under the process topology, `run` and `dev` print the layout, then one line once every worker answers, and serve until SIGINT (Ctrl-C) or SIGTERM, after which they finish the requests in flight and exit 0. A second Ctrl-C ends everything at once:
 
 ```text
 $ modulith run myapp.main:app --topology processes --host 127.0.0.1
 modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payments:9003], reverse proxy on http://127.0.0.1:8000
+INFO:  ready on http://127.0.0.1:8000 after 2.4s: every worker answers
 ```
 
-- Right after that line the proxy can still refuse connections for a few seconds, then answers 502 until the workers are up. Wait for `GET /_modulith/health` to answer 200. With the default `actuator_mode` it is served without a token only on a loopback `--host`, which is why the example passes one.
+- Between the two lines the proxy can refuse connections for a moment, then holds a request until its worker answers, up to 10 seconds, and after that answers `503 {"detail":"module 'orders' is still starting; try again in a moment"}` with `Retry-After`. A script waits for the `ready on` line or for `GET /_modulith/health` to answer 200. With the default `actuator_mode` that is served without a token only on a loopback `--host`, which is why the example passes one.
+- Each request prints one line that ends with the worker that answered: `"GET /orders/ord-1 HTTP/1.1" 200 OK (orders)`. `--log-level debug` adds the pid and port of every worker, uvicorn's start and stop lines, and each worker's own access line.
 - `WARNING:  check of myapp.mian:app skipped (there is no module 'myapp.mian': check the name for a typo)`: the workers start without the app, so a typo does not stop them, but nothing was checked.
-- Exit 1 before starting: invalid `--workers` JSON, a `--workers` key that is not a module (`error: workers names 'nope', which is not a module of package 'myapp'; discovered modules: inventory, orders, payments`), or anything `dev` rejects.
+- Exit 1 before starting: invalid `--workers` JSON, a `--workers` key that is not a module (`error: workers names 'nope', which is not a module of package 'myapp'; discovered modules: inventory, orders, payments`), a configuration that would stop every worker (an outbox without `outbox_url`, a broker nothing installed delivers), or anything `dev` rejects. `modulith doctor` reports the same without starting.
 - Workers, the proxy and brokers: [processes-and-brokers.md](processes-and-brokers.md). Production: [deployment.md](deployment.md).
 
 ### `modulith docs`
@@ -512,7 +514,7 @@ skipped (no router): payments
 | `modulith verify --update-baseline` to get back to exit 0 | it accepts every violation present, including the one you just wrote | fix the import; touch the baseline only when the user is adopting modupy on existing code |
 | Treating exit 2 as "violations found" | exit 2 is a wrong command line or a crash | re-read the usage; violations are exit 1 |
 | Starting `modulith dev` or `modulith run` and waiting for it to finish | it serves until it is stopped | start it in the background, wait for the port, send requests, then stop it |
-| Sending requests the moment the process topology prints its line | the connection is refused, then answered 502, until the workers are listening | poll `/_modulith/health` until it answers 200 |
+| Sending requests the moment the process topology prints its line | the connection is refused for a moment, and a worker that needs over 10 seconds answers 503 | wait for `ready on`, or poll `/_modulith/health` until it answers 200 |
 | `modulith run main:app` or `modulith run myapp/main.py` | uvicorn cannot import the app | `package.module:attribute`: `myapp.main:app` |
 | `--workers '{"orders": 4}'` to raise one module | every other entry of `[tool.modulith.workers]` is dropped for that run | pass the whole map, or edit the table |
 | `modulith outbox status` exits 1 on a fresh project, so "the outbox is broken" | the default outbox is `memory` and stores nothing | nothing to fix; turn the outbox on only when asked ([outbox.md](outbox.md)) |

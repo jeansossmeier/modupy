@@ -3748,6 +3748,20 @@ def test_process_run_continues_when_the_broker_never_answers_the_retired_group_c
     assert "within" in skipped[0]
 
 
+def test_process_run_names_an_unreachable_broker_in_one_line(
+    make_fake_app, monkeypatch, tmp_path, caplog
+):
+    make_fake_app({"orders": ""}, extra_files=_FAKE_MAIN)
+    _database_project(tmp_path, monkeypatch, tmp_path / "missing-dir" / "broker.db")
+
+    warnings = _run_processes_warnings(monkeypatch, caplog)
+
+    [skipped] = [r for r in caplog.records if "retired-group" in r.getMessage()]
+    assert skipped.getMessage() in warnings
+    assert skipped.getMessage().startswith("cannot use the database broker at sqlite+aiosqlite://")
+    assert not skipped.exc_info
+
+
 def test_broker_drop_group_removes_a_retired_groups_backlog(make_fake_app, monkeypatch, tmp_path):
     make_fake_app({"orders": ""})
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")

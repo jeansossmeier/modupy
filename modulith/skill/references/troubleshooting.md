@@ -23,7 +23,7 @@ The same three facts appear in the startup log as `discovered 4 module(s): contr
 | `boundary violations detected with strict_boundaries=True` | [`strict_boundaries` refuses to boot](#strict_boundaries-refuses-to-boot) |
 | Events disappear after a crash or restart | [Events lost on a crash](#events-lost-on-a-crash) |
 | 404 behind the proxy | [A 404 through the proxy](#a-404-through-the-proxy) |
-| 502 `backend unreachable`, a worker keeps restarting | [A 502, or a worker that keeps restarting](#a-502-or-a-worker-that-keeps-restarting) |
+| 502 `backend unreachable`, 503 `is still starting`, a worker keeps restarting | [A 502, or a worker that keeps restarting](#a-502-or-a-worker-that-keeps-restarting) |
 | Routes answer without a login | [A login check stopped guarding routes](#a-login-check-stopped-guarding-routes) |
 | `TypeError: cannot JSON-serialize ...` | [An event will not serialize](#an-event-will-not-serialize) |
 | `database is locked` | ["database is locked" on SQLite](#database-is-locked-on-sqlite) |
@@ -187,16 +187,18 @@ To see the routing table on a loopback bind: `curl http://127.0.0.1:8000/_moduli
 
 ## A 502, or a worker that keeps restarting
 
+`503 {"detail":"module 'orders' is still starting; ..."}` means the worker took over 10 seconds to start. The supervisor names it, `still starting after 10s: orders`: look for slow work at import or in a `modulith_after_module_load` hook.
+
 `502 {"detail":"backend unreachable"}` means the module's worker is not accepting connections. The proxy stays up while a worker crash-loops, so the cause is in the supervisor's output, in the lines prefixed with the module's name:
 
 ```text
-ERROR:  [orders] ERROR:    outbox is 'postgres' but no outbox store is bound in this worker: the application's main.py (its lifespan, middleware and outbox wiring) does not run under --topology processes. Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) ...
-WARNING:  worker orders exited with code 1; restarting in 2.0s
+ERROR:  [orders] RuntimeError: cannot use the database broker at postgresql+asyncpg://app:***@db/app: ConnectionRefusedError: [Errno 111] Connect call failed ('10.0.0.5', 5432)
+WARNING:  worker orders exited with code 3; restarting in 2.0s
 ```
 
 | In the output | Fix |
 |---|---|
-| `outbox is 'postgres' but no outbox store is bound in this worker` | set `outbox_url` or `MODULITH_OUTBOX_URL`; `outbox.configure()` in `main.py` is not seen by workers |
+| `error: outbox is 'postgres' and no outbox_url is set, so no worker starts`, and the command ends; in a pod, `no outbox store is bound in this worker` | set `outbox_url` or `MODULITH_OUTBOX_URL`; `outbox.configure()` in `main.py` is not seen by workers |
 | an `ImportError` or other traceback from your module | the module must import on its own: a worker imports only its module and the contracts, never `main.py` |
 | `worker orders crashed 6 times in a row with no healthy run in between ... giving up; not respawning.` | fix the cause, then restart `modulith run`; the supervisor will not try again |
 | `port 8000 is already in use; choose another --port` or `proxy port ... is also assigned to worker` | pick another `--port`, or move the workers with `--worker-port-base` |
@@ -324,7 +326,7 @@ Each `modulith outbox` command is its own process and sees only configuration, n
 `GET /_modulith/health` returns `404 {"detail":"no worker route for '/_modulith/health'"}` and startup logged:
 
 ```text
-WARNING:  actuator disabled: actuator_mode='auto' will not serve an unauthenticated /_modulith/* when production=True or the proxy binds a non-loopback host ('0.0.0.0'), and no token is configured. Set MODULITH_ACTUATOR_TOKEN ...
+WARNING:  actuator disabled: /_modulith/* answers 404, because the proxy listens on '0.0.0.0' and no token is configured. Set MODULITH_ACTUATOR_TOKEN to serve it with a token, or actuator_mode='open' to serve it to anyone.
 ```
 
 `modulith run` binds `0.0.0.0` by default, where the endpoints need a token. Set `MODULITH_ACTUATOR_TOKEN` and send `Authorization: Bearer <token>`, or choose another `actuator_mode` ([deployment.md](deployment.md)). A `401 {"detail":"unauthorized"}` means the token is set and the header is missing or wrong. In one process these endpoints do not exist.

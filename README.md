@@ -415,6 +415,7 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 
 ![modulith run starts a main process holding the proxy on port 8000 and the supervisor, plus one worker process per module, connected by the built-in SHM broker](https://github.com/jeansossmeier/modupy/raw/main/docs/images/processes.svg)
 
+Once every worker answers, one line gives the address: `ready on http://127.0.0.1:8000 after 2.4s: every worker answers`.
 Each module now runs in its own process behind one public port, so the URLs do not change:
 
 ```bash
