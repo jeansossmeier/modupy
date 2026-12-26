@@ -4025,7 +4025,7 @@ _FAILING_LISTENER_APP = {
     """
 }
 
-_FAILS_ONCE_APP = {
+_FAILS_SIX_TIMES_APP = {
     "orders": """
         from dataclasses import dataclass
 
@@ -4041,8 +4041,8 @@ _FAILS_ONCE_APP = {
         @listener
         async def on_placed(evt: OrderPlaced) -> None:
             ATTEMPTS.append(evt.order_id)
-            if len(ATTEMPTS) == 1:
-                raise RuntimeError("first attempt fails")
+            if len(ATTEMPTS) <= 6:
+                raise RuntimeError("the first six attempts fail")
     """
 }
 
@@ -4110,7 +4110,7 @@ def test_outbox_url_dead_letter_after_attempts_dead_letters_after_one_failure(
         _FAILING_LISTENER_APP,
         {"dead_letter_after_attempts": 1},
         settled=lambda rows: any(attempts >= 1 for _, attempts, _ in rows),
-        timeout=2.0,
+        timeout=60.0,
     )
 
     assert (orders.ATTEMPTS, rows, counts) == (
@@ -4148,7 +4148,7 @@ def test_outbox_url_delivers_to_a_listener_registered_after_bootstrap(
         },
         {},
         settled=lambda rows: any(done or attempts for done, attempts, _ in rows),
-        timeout=5.0,
+        timeout=60.0,
         before_publish=lambda orders: orders.import_handlers(),
     )
 
@@ -4164,29 +4164,31 @@ def test_outbox_url_completion_mode_delete_leaves_no_row_for_a_delivered_publica
         _ORDERS_APP,
         {"completion_mode": "delete"},
         settled=lambda rows: not rows,
-        timeout=2.0,
+        timeout=60.0,
     )
 
     assert (orders.RECEIVED, rows) == (["o1"], [])
 
 
-def test_outbox_url_retry_keys_retry_a_failed_delivery_within_a_second(
+def test_outbox_url_retry_keys_shorten_every_wait_of_a_failing_delivery(
     make_fake_app: Any, tmp_path: Path
 ) -> None:
+    """Any of the three keys left at its default makes the seventh attempt come
+    after 30 seconds or more."""
     orders, rows, _ = _publish_after_bootstrap_from_outbox_url(
         make_fake_app,
         tmp_path,
-        _FAILS_ONCE_APP,
+        _FAILS_SIX_TIMES_APP,
         {
             "retry_interval_seconds": 0.05,
             "retry_stale_seconds": 0.05,
             "max_retry_backoff_seconds": 0.05,
         },
         settled=lambda rows: any(done for done, _, _ in rows),
-        timeout=0.8,
+        timeout=20.0,
     )
 
-    assert (orders.ATTEMPTS, [done for done, _, _ in rows]) == (["o1", "o1"], [True])
+    assert (orders.ATTEMPTS, [done for done, _, _ in rows]) == (["o1"] * 7, [True])
 
 
 def test_explicitly_configured_store_wins_over_outbox_url(

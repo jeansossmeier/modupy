@@ -9,9 +9,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -19,7 +21,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 from modulith import event
-from modulith.adapters import _delivery_dispatch
+from modulith.adapters import _delivery_dispatch, db_broker
 from modulith.adapters._consumer_protocol import RECLAIMED_MID_DISPATCH
 from modulith.adapters._polling_consumer import PollingConsumer
 from modulith.adapters.db_broker import DatabaseBroker, DatabaseConsumer
@@ -44,19 +46,32 @@ class _Crashable:
     """Drops every write once ``crashed`` is set, as a killed process makes none."""
 
     crashed = False
+    acked = 0
+    renewed = 0
+    # The next claim finds the claims of a dead consumer lapsed, however long they last.
+    claims_lapsed = False
+
+    async def claim_batch(self, group: str, **options: Any) -> list[dict[str, Any]]:
+        if self.claims_lapsed:
+            self.claims_lapsed = False
+            options["reclaim_stale_seconds"] = 0.0
+        return await super().claim_batch(group, **options)  # type: ignore[misc, no-any-return]
 
     async def renew_claims(
         self, row_ids: list[str], *, consumer_name: str, start_dispatch: bool = False
     ) -> int:
         if self.crashed:
             return 0
-        return await super().renew_claims(  # type: ignore[misc, no-any-return]
+        renewed: int = await super().renew_claims(  # type: ignore[misc]
             row_ids, consumer_name=consumer_name, start_dispatch=start_dispatch
         )
+        self.renewed += renewed
+        return renewed
 
     async def ack(self, row_id: str, *, consumer_name: str) -> None:
         if not self.crashed:
             await super().ack(row_id, consumer_name=consumer_name)  # type: ignore[misc]
+            self.acked += 1
 
     async def fail(self, row_id: str, error: str, *, consumer_name: str, max_attempts: int) -> bool:
         if self.crashed:
@@ -89,7 +104,11 @@ class _CrashableDatabase(_Crashable, DatabaseBroker):
 
 
 @pytest.fixture(params=["shm", "database"])
-async def broker(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[Any]:
+async def broker(
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[Any]:
+    # A busy machine takes seconds for a write, and no test here is about giving one up.
+    monkeypatch.setattr(db_broker, "_SQLITE_BUSY_TOTAL_BUDGET_S", 60.0)
     if request.param == "shm":
         shm = _CrashableShm(shm_name="delivery-hints", db_path=str(tmp_path / "shm.db"))
         try:
@@ -137,14 +156,12 @@ async def _until(predicate: Callable[[], bool], *, timeout: float = 60.0) -> Non
 
 
 async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
-    broker: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    broker: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Healthy rows running beside a row that kills the process are charged by
     the first reclaim with it. Each charged row then runs alone, so the crashes
     that follow charge only the killer: it is dead-lettered, with an ERROR,
     and every healthy row is delivered."""
-    # The poison listener is to end with its process, not to be given up as hung before that.
-    monkeypatch.setattr(_delivery_dispatch, "_MAX_LEASE_EXTENSION_FACTOR", 1000)
     max_attempts = 3
     healthy = ["h1", "h2", "h3", "h4"]
     delivered: list[str] = []
@@ -154,10 +171,14 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
         if ticket.name == "poison":
             # Let the rows claimed with it start, so the crash catches them running.
             await asyncio.sleep(0.15)
+            # A row whose listener ended and whose ack is still to come would run again.
+            await _until(lambda: broker.acked == len(delivered))
             broker.crashed = True
             crashed.set()
             await asyncio.Event().wait()
         await asyncio.sleep(0.3)
+        if broker.crashed:
+            await asyncio.Event().wait()  # it died with its process
         delivered.append(ticket.name)
 
     bus = InMemoryEventBus()
@@ -169,15 +190,19 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
     async def dead_letters() -> list[Any]:
         return list(await broker.list_dead_letters())
 
+    def errors() -> list[str]:
+        return [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+
     for incarnation in range(1, 2 * max_attempts + 2):
         crashed.clear()
         broker.crashed = False
+        broker.claims_lapsed = True
         consumer = _consumer(
             broker,
             bus,
             f"agent-{incarnation}",
             max_attempts=max_attempts,
-            reclaim_stale_seconds=0.3,
+            reclaim_stale_seconds=60.0,
         )
         consumer._stop_drain_grace_s = 0.0
         await consumer.start()
@@ -187,10 +212,10 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
                 assert asyncio.get_running_loop().time() < deadline, "no crash and no dead letter"
                 await asyncio.sleep(0.02)
             if not crashed.is_set():
-                # The healthy rows still queued are delivered next; a schedule
-                # that dead-lettered them leaves the assertions below to say so.
+                # The healthy rows still queued are delivered next, and the ERROR
+                # follows the commit; the assertions below say what is missing.
                 with contextlib.suppress(AssertionError):
-                    await _until(lambda: sorted(delivered) == healthy, timeout=60.0)
+                    await _until(lambda: sorted(delivered) == healthy and bool(errors()))
         finally:
             await consumer.stop()
         if not crashed.is_set():
@@ -199,22 +224,30 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
     dead = await dead_letters()
     assert sorted(delivered) == healthy
     assert [(row.event_type, row.attempts) for row in dead] == [(EVENT_TYPE, max_attempts)]
-    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
-    assert len(errors) == 1
-    assert "dead-lettered" in errors[0].getMessage()
-    assert EVENT_TYPE in errors[0].getMessage()
+    (error,) = errors()
+    assert "dead-lettered" in error
+    assert EVENT_TYPE in error
 
 
-async def test_the_renew_deadline_counts_from_each_rows_own_start(broker: Any) -> None:
+async def test_the_renew_deadline_counts_from_each_rows_own_start(
+    broker: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A row that waited for a dispatch slot keeps its claim and leaves health
     ready while its listener runs within the deadline, though the batch it was
     claimed in started longer ago than that."""
-    reclaim_stale_seconds = 0.2  # renew deadline: 2 s
+    reclaim_stale_seconds = 6.0  # renewed every 2 s, for 60 s
+    skipped = 0.0
+    monkeypatch.setattr(
+        _delivery_dispatch,
+        "time",
+        SimpleNamespace(monotonic=lambda: time.monotonic() + skipped),
+    )
     started: list[str] = []
+    first_two_end = asyncio.Event()
 
     async def triage(ticket: Ticket) -> None:
         started.append(ticket.name)
-        await asyncio.sleep(1.4)
+        await (first_two_end if len(started) < 3 else asyncio.Event()).wait()
 
     bus = InMemoryEventBus()
     bus.register(Ticket, triage)
@@ -227,11 +260,17 @@ async def test_the_renew_deadline_counts_from_each_rows_own_start(broker: Any) -
         dispatch_concurrency=2,
         reclaim_stale_seconds=reclaim_stale_seconds,
     )
+    consumer._stop_drain_grace_s = 0.0
     await consumer.start()
     try:
         await _until(lambda: len(started) == 2)
-        await asyncio.sleep(2.4)
-        assert len(started) == 3, "the third row should be running by now"
+        skipped += 40.0
+        first_two_end.set()
+        await _until(lambda: len(started) == 3)
+        await _until(lambda: broker.acked == 2)
+        skipped += 40.0
+        broker.renewed = 0
+        await _until(lambda: broker.renewed >= 2)
         assert consumer.health().status == "ready"
         peer = await broker.claim_batch(
             GROUP,
@@ -333,13 +372,17 @@ async def test_a_failed_delivery_waits_out_the_configured_backoff(tmp_path: Path
             await instance.subscribe([TARGET], GROUP)
             await _publish(instance, "a")
             (row,) = await instance.claim_batch(GROUP, batch_size=10, consumer_name="c1")
+            failed_at = time.time()
             await instance.fail(row["id"], "boom", consumer_name="c1", max_attempts=5)
 
-            await asyncio.sleep(0.2)
-            assert await instance.claim_batch(GROUP, batch_size=10, consumer_name="c1") == []
-            await asyncio.sleep(0.3)
-            (later,) = await instance.claim_batch(GROUP, batch_size=10, consumer_name="c1")
-            assert (later["attempts"], later["last_error"]) == (1, "boom")
+            claimed: list[dict[str, Any]] = []
+            while not claimed:
+                assert time.time() - failed_at < 60.0, "never due again"
+                await asyncio.sleep(0.02)
+                claimed = await instance.claim_batch(GROUP, batch_size=10, consumer_name="c1")
+            # The store's clock counts in milliseconds.
+            assert time.time() - failed_at > 0.39
+            assert (claimed[0]["attempts"], claimed[0]["last_error"]) == (1, "boom")
     finally:
         await shm.close()
         shm._ring.unlink()
