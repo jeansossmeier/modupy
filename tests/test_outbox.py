@@ -55,7 +55,7 @@ from modulith.adapters.shm_broker import ShmBroker
 from modulith.builtin import outbox
 from modulith.config import ConfigurationError
 from modulith.runtime import _PUBLISHER_MODULE_HEADER, _runtime, _set_journal_mode_wal
-from modulith.serializers import JsonEventSerializer
+from modulith.serializers import DEFAULT_MAX_PAYLOAD_BYTES, JsonEventSerializer
 
 # ---------------------------------------------------------------------------
 # Module-scope event + handlers (module scope so the serializer can resolve
@@ -3452,6 +3452,31 @@ async def test_persist_accepts_an_event_exactly_at_max_payload_bytes(tmp_path: P
     _bootstrap_with_listener(record)
     engine, store = await _sqlite_outbox(tmp_path)
     outbox._serializer = JsonEventSerializer(max_payload_bytes=_ONE_EVENT_BYTES)
+    try:
+        await _persist_in_session(engine, lambda: publish(OutboxEvent(value=1)))
+        await store.wait_for_dispatch()
+
+        assert received == [1]
+        assert await _stored_rows(engine) == [(f"{__name__}.record", True)]
+    finally:
+        await store.dispose()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_an_event_of_a_custom_serializer_is_not_held_to_max_payload_bytes(
+    tmp_path: Path,
+) -> None:
+    class Padded:
+        def serialize(self, event: Any) -> bytes:
+            return str(event.value).rjust(DEFAULT_MAX_PAYLOAD_BYTES + 1).encode()
+
+        def deserialize(self, data: bytes, event_type: str) -> OutboxEvent:
+            return OutboxEvent(value=int(data))
+
+    _bootstrap_with_listener(record)
+    engine, store = await _sqlite_outbox(tmp_path)
+    outbox._serializer = Padded()
     try:
         await _persist_in_session(engine, lambda: publish(OutboxEvent(value=1)))
         await store.wait_for_dispatch()
