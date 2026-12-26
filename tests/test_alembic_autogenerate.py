@@ -27,6 +27,7 @@ from modulith.adapters.db_broker import broker_schema
 from modulith.adapters.migrations.version_table import VERSION_TABLE
 from modulith.adapters.postgres_outbox import Base
 from modulith.cli import app
+from modulith.config import Configuration
 from modulith.doctor import _check_outbox_health
 from modulith.runtime import Runtime
 
@@ -351,9 +352,9 @@ def test_doctor_warns_when_the_applications_alembic_would_drop_the_tables(
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "app"\n')
     _with_plugins(monkeypatch, available=True, registered=True)
     monkeypatch.chdir(tmp_path)
-    runtime = SimpleNamespace(config=SimpleNamespace(outbox=outbox, broker="database"))
+    config = Configuration(outbox=outbox, broker="database")
 
-    check = _check_outbox_health(cast(Runtime, runtime))
+    check = _check_outbox_health(cast(Runtime, SimpleNamespace(config=config)))
 
     assert check.status == "warn"
     assert "0001_first.py drops modupy's tables" in check.details[-1]
@@ -364,6 +365,6 @@ def test_doctor_reports_no_alembic_finding_when_modupy_has_no_tables(
 ) -> None:
     _write_environment(tmp_path, revision=DROPPING_REVISION)
     monkeypatch.chdir(tmp_path)
-    runtime = SimpleNamespace(config=SimpleNamespace(outbox="memory", broker=None))
+    runtime = cast(Runtime, SimpleNamespace(config=Configuration(outbox="memory")))
 
-    assert _check_outbox_health(cast(Runtime, runtime)).status == "ok"
+    assert _check_outbox_health(runtime).status == "ok"

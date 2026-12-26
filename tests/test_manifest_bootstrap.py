@@ -25,7 +25,7 @@ def verification_log(monkeypatch):
     """Record every ``verify_manifest`` call bootstrap makes: (package, errors).
 
     A passing bootstrap and a *skipped* bootstrap check are both observable
-    only as "nothing raised", so a test that ends at ``await publish(...)``
+    only as "nothing raised", so a test that ends at ``bootstrap()``
     cannot tell the two apart — verification silently ceasing to run for a
     module would leave the positive tests green. The spy delegates to the real
     function (it is a witness, not a stub), so the checks themselves still
@@ -75,13 +75,13 @@ class TestManifestBootstrap:
                 """,
             },
         )
-        from modulith import publish
+        from modulith import bootstrap
         from modulith.decorators import configure
 
         configure(package="fakeapp")
 
         with pytest.raises(ConfigurationError, match="Manifest verification failed"):
-            await publish(object())  # triggers bootstrap
+            bootstrap()
 
     async def test_matching_manifest_passes_bootstrap(self, make_fake_app, verification_log):
         """An app whose manifest matches reality → bootstrap succeeds."""
@@ -113,12 +113,12 @@ class TestManifestBootstrap:
                 """,
             },
         )
-        from modulith import publish
+        from modulith import bootstrap
         from modulith.decorators import configure
 
         configure(package="fakeapp")
 
-        await publish(object())  # triggers bootstrap; must not raise
+        bootstrap()  # must not raise
 
         assert verification_log == [("fakeapp.orders", [])]
 
@@ -160,13 +160,13 @@ class TestManifestBootstrap:
                 """,
             },
         )
-        from modulith import publish
+        from modulith import bootstrap
         from modulith.decorators import configure
 
         configure(package="fakeapp")
 
         # Must not raise — the sync listener IS registered (as an async wrapper).
-        await publish(object())
+        bootstrap()
 
         # The witness is what separates "verified and matched" from "never
         # verified": both look like a silent publish otherwise.
@@ -203,13 +203,13 @@ class TestManifestBootstrap:
                 """,
             },
         )
-        from modulith import publish
+        from modulith import bootstrap
         from modulith.decorators import configure
 
         configure(package="fakeapp")
 
         with pytest.raises(ConfigurationError, match="orphan_sync_listener"):
-            await publish(object())
+            bootstrap()
 
     async def test_verify_manifests_false_bypasses_check(self, make_fake_app, verification_log):
         """Setting verify_manifests=False skips verification even with a bad manifest."""
@@ -236,12 +236,12 @@ class TestManifestBootstrap:
                 """,
             },
         )
-        from modulith import publish
+        from modulith import bootstrap
         from modulith.decorators import configure
 
         configure(package="fakeapp", verify_manifests=False)
 
-        await publish(object())  # must not raise — verification is disabled
+        bootstrap()  # must not raise — verification is disabled
 
         assert verification_log == [], "verify_manifest must not run at all"
 
@@ -270,13 +270,13 @@ class TestManifestBootstrap:
                 """,
             },
         )
-        from modulith import publish
+        from modulith import bootstrap
         from modulith.decorators import configure
 
         configure(package="fakeapp")
 
         with pytest.raises(ConfigurationError, match=r"\[fakeapp\.payments\]"):
-            await publish(object())
+            bootstrap()
 
 
 # ---------------------------------------------------------------------------
@@ -327,7 +327,7 @@ class TestManifestVerifyScope:
                 """,
             },
         )
-        from modulith import publish
+        from modulith import bootstrap
         from modulith.decorators import configure
 
         configure(package="fakeapp")
@@ -335,7 +335,7 @@ class TestManifestVerifyScope:
         # Must NOT raise: bogus deps/tables are out of bootstrap's scope. The
         # witness proves the manifest really was verified rather than skipped —
         # otherwise "out of scope" and "never checked" are the same outcome.
-        await publish(object())
+        bootstrap()
 
         assert verification_log == [("fakeapp.orders", [])]
 
