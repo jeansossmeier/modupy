@@ -1154,7 +1154,7 @@ async def test_after_commit_dispatch_respects_backoff_under_lease(
     store = PostgresPublicationStore(engine=engine)
     outbox.configure(store, JsonEventSerializer(), claim_strategy="lease", start_loop=False)
     _bootstrap_with_listener(record)
-    pub = _pub(1, attempt_count=3, last_attempt_at=datetime.now(UTC))
+    pub = _pub(1, attempt_count=9, last_attempt_at=datetime.now(UTC))
     await store.save(pub)
 
     with caplog.at_level(logging.DEBUG, logger="modulith.adapters.postgres"):
@@ -1162,7 +1162,7 @@ async def test_after_commit_dispatch_respects_backoff_under_lease(
 
     assert received == []
     row = await _stored_row(engine, pub.id)
-    assert (row.claim_token, row.completed_at, row.attempt_count) == (None, None, 3)
+    assert (row.claim_token, row.completed_at, row.attempt_count) == (None, None, 9)
     skips = [
         r.getMessage()
         for r in caplog.records
@@ -1500,7 +1500,7 @@ async def test_force_retry_delivers_an_unclaimed_failed_row_inside_its_backoff(
     store = PostgresPublicationStore(engine=engine)
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
     _bootstrap_with_listener(record)
-    pub = _pub(1, attempt_count=1, last_error="boom", last_attempt_at=datetime.now(UTC))
+    pub = _pub(1, attempt_count=9, last_error="boom", last_attempt_at=datetime.now(UTC))
     await store.save(pub)
     assert not outbox._backoff_elapsed(pub)
 
@@ -1517,7 +1517,7 @@ async def test_force_retry_under_advisory_lock_delivers_a_row_inside_its_backoff
     eng, store = await _advisory_store_with_one_lock_connection(tmp_path)
     outbox.configure(store, JsonEventSerializer(), claim_strategy="advisory_lock", start_loop=False)
     _bootstrap_with_listener(record)
-    pub = _pub(1, attempt_count=1, last_error="boom", last_attempt_at=datetime.now(UTC))
+    pub = _pub(1, attempt_count=9, last_error="boom", last_attempt_at=datetime.now(UTC))
     await store.save(pub)
     assert not outbox._backoff_elapsed(pub)
     try:
@@ -2613,7 +2613,7 @@ async def test_a_failing_early_release_costs_one_row_not_the_batch(
     _bootstrap_with_listener(record)
     now = datetime.now(UTC)
     waiting = [
-        _pub(i, published_at=now - timedelta(minutes=10 - i), attempt_count=3, last_attempt_at=now)
+        _pub(i, published_at=now - timedelta(minutes=10 - i), attempt_count=9, last_attempt_at=now)
         for i in (1, 2)
     ]
     ready = _pub(3, published_at=now - timedelta(minutes=1))
