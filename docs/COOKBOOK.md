@@ -9,7 +9,14 @@ The runnable end-to-end version of recipes 1–3, 5, 6 and 8 lives in
 in it: the demo publishes from async code only.
 
 modupy installs the `modulith` package, so you `import modulith` and run
-`modulith`.
+`modulith`. The commands, and the workers of recipe 8, find your application
+through `pyproject.toml`:
+
+```toml
+# pyproject.toml
+[tool.modulith]
+package = "myapp"   # not needed when [project] name is the package
+```
 
 To follow along, `modulith init myapp` writes a project with three modules and
 their tests, and `modulith add module <name>` adds one more. For code you
@@ -307,9 +314,9 @@ Three sharp edges (the first two from `wrap_sync_listener`'s contract):
     the server's loop: call `outbox.start()` in the lifespan. Without the call
     the first such publish starts it: on the server's loop from a `def` route,
     on the daemon-thread loop from a thread of your own. In the second case, if
-    async routes use the outbox too, its engine serves two loops, which fails
-    on Postgres and MySQL
-    ([One event loop per engine](DEPLOYMENT.md#reference-outbox-details)).
+    async routes use the outbox too, two loops share the store. That works, but
+    each has a connection pool of its own, so the process can hold twice as many
+    database connections; a WARNING says so.
   - **Database broker:** the broker submits the call to the loop that first
     used it, which in a worker is the app loop, and runs it there. That loop
     must stay running and unblocked, or the `publish_sync()` call waits for it
@@ -430,7 +437,8 @@ and binds it in every process, so the `modulith outbox` commands see the same
 store. Apply the packaged migrations with `modulith migrate`. It migrates
 `outbox_url` by default, swapping the async driver for the sync one Alembic
 runs on (`+asyncpg` becomes `+psycopg`, `+aiosqlite` plain `sqlite`,
-`+aiomysql` `+pymysql`), and prints the target with the password masked:
+`+aiomysql` `+pymysql`), and prints the target with its user name, password and
+query masked:
 
 ```bash
 modulith migrate                          # to head, on outbox_url
@@ -609,7 +617,7 @@ keys it did not apply, so set the same strategy on every process:
 | `claim_strategy` | Behaviour |
 |---|---|
 | `"lease"` (default) | claim a batch in one committed transaction, renew the lease while dispatching, fence the completion write on the claim token |
-| `"advisory_lock"` | hold a Postgres advisory lock per row for the dispatch. Rejected at `configure()` on a non-Postgres store, on a store without `find_by_id`, and on an engine whose pool is a `StaticPool` or `SingletonThreadPool` (every connection would share one Postgres session). Lock connections come from a second pool sized like the engine's. With a `QueuePool` (the async engine default), a process can hold up to 2×(`pool_size` + `max_overflow`) Postgres connections during a burst and keeps up to `pool_size` idle lock connections afterwards; budget `max_connections` for that. `NullPool`, `max_overflow=-1` and `pool_size=0` are unbounded: one lock connection per in-flight row. An after-commit dispatch that waits past `pool_timeout` for a lock connection logs a WARNING and leaves its row to the sweep, which delivers one row at a time, so a burst larger than the lock pool can serve within `pool_timeout` drains slowly |
+| `"advisory_lock"` | hold a Postgres advisory lock per row for the dispatch. Rejected at `configure()` on a non-Postgres store, on a store without `find_by_id`, and on an engine whose pool is a `StaticPool` or `SingletonThreadPool` (every connection would share one Postgres session). Lock connections come from a second pool sized like the engine's. With a `QueuePool` (the async engine default), a process can hold up to 2×(`pool_size` + `max_overflow`) Postgres connections during a burst and keeps up to `pool_size` idle lock connections afterwards; budget `max_connections` for that. The events of one commit are delivered `pool_size` at a time (5 where the pool has no size), each on a lock connection. An after-commit dispatch that waits past `pool_timeout` for a lock connection logs a WARNING and leaves its row to the sweep, which delivers one row at a time |
 | `"none"` | no coordination — two sweepers may dispatch the same row. Warns at `configure()` |
 
 ```python
@@ -618,7 +626,7 @@ outbox.configure(
     serializer=serializer,
     claim_strategy="lease",     # default
     claim_lease_seconds=60.0,   # must exceed the longest loop stall
-    claim_batch_size=100,       # rows claimed per sweep
+    claim_batch_size=100,       # rows one sweep takes, under every strategy
 )
 ```
 
@@ -835,11 +843,14 @@ matching `outbox.configure()` keyword arguments:
 | `completion_mode` | `"update"`, `"delete"` or `"archive"` |
 | `renamed_listeners` | table of old listener id to new one, for [a renamed listener](DEPLOYMENT.md#renaming-or-moving-a-listener) |
 
-Three more keys are not `configure()` settings: they apply to the engine the
+Four more keys are not `configure()` settings: they apply to the engine the
 runtime builds from `outbox_url`. `pool_size` (positive integer) and
 `max_overflow` (integer of 0 or more) size its connection pool, 5 and 10 unless
 set; [Database connections per process](DEPLOYMENT.md#database-connections-per-process)
-helps to choose them. `sqlite_wal` is for a SQLite `outbox_url`: `true` runs
+helps to choose them. `pool_pre_ping`, on by default, tests a pooled connection
+to PostgreSQL or MySQL each time it is taken and replaces one the server has
+closed; with `false`, the first use after a database restart fails. SQLite
+ignores it. `sqlite_wal` is for a SQLite `outbox_url`: `true` runs
 `PRAGMA journal_mode=WAL` on every connection; it is off by default, and modupy
 never changes a database file's journal mode unless asked. WAL persists in the
 database file, adds `-wal` and `-shm` files and cannot be used on network
@@ -1015,19 +1026,20 @@ crashes.
 Each module keeps its own consumer group, `modulith-<module>`, wherever it runs,
 so moving a module in or out of `own_process` does not orphan its undelivered
 messages. The shared worker runs one consumer per module and reports ready only
-while all of them are. Like any worker it sends the events a module in another
-process listens to to the broker as well, whether or not one of its own modules
-listens (one that cannot be JSON-serialized stays with the shared worker's
-listeners, with a WARNING), and its consumers skip the copy, because its
-`publisher_module` header names every module the worker hosts. An event only its
-own modules
-listen to stays in memory, as in a single process, so a broker that is down,
-or an event over its `max_payload_bytes`, does not fail its publish. The
-exception is a `publish()` outside a transaction during which one of its
-modules' listeners fails: the shared worker then sends a copy that leaves that
-module out of the header, so that module's consumer retries the listener from
-it, as it would in a worker of its own; a transactional publish needs no such
-retry, since the outbox retries each listener's own row. A worker you
+while all of them are. Like any worker it also sends to the broker each event
+that a module in another process listens to, whether or not one of its own
+modules listens, and its consumers skip the copy, because its
+`publisher_module` header names every module the worker hosts. Such an event
+fails its publish, before any listener runs, when it cannot be JSON-serialized
+or is over `max_payload_bytes`: the other module would miss it. An event only
+its own modules listen to stays in memory, as in a single process, so neither
+that nor a broker that is down fails its publish. The exception is a
+`publish()` outside a transaction during which one of its modules' listeners
+fails: the shared worker then sends a copy that leaves that module out of the
+header, so that module's consumer retries the listener from it, as it would in
+a worker of its own (an event that cannot be JSON-serialized gets a WARNING
+instead of the retry). A transactional publish needs no such copy, since the
+outbox retries each listener's own row. A worker you
 start yourself, without `modulith run`, sends every event it publishes to the
 broker, since it cannot know that no module elsewhere listens
 ([ARCHITECTURE.md](ARCHITECTURE.md) §8.1 names the setting that tells it). The shared
@@ -1168,12 +1180,17 @@ that group's consumer receives it again and a group that already handled the
 message does not. The database, shm and redis-streams brokers support this
 command. On redis-streams a dead letter has no recorded error and `--retry-all` resubmits
 a target only when its stream has exactly one consumer group, because a
-re-added message reaches every group on the stream.
+re-added message reaches every group on the stream. It also stops once the
+entries that group has not read and acknowledged reach half of `max_stream_len`,
+1000, or 4 MiB where Redis has to copy them to count them, so that new events
+have room before the stream is trimmed. It then exits 1 and names the targets it
+left entries of: run it again once the consumers have caught up, with the
+workers' `MODULITH_STREAM_MAXLEN`.
 
 With `broker = "database"`, a bare `@externalized` event's default target is
 `database:{event-fqn}`; pin one explicitly with
-`@externalized(target="database:orders.placed")`. Every
-`broker_options` key is env-overridable via `MODULITH_BROKER_<KEY>` (e.g.
+`@externalized(target="database:orders.placed")`. Every `broker_options` key of
+this broker is env-overridable via `MODULITH_BROKER_<KEY>` (e.g.
 `MODULITH_BROKER_URL`, `MODULITH_BROKER_POLL_INTERVAL_MS`), and the env var
 wins over the pyproject value. That is also how a worker process gets its
 connection URL: `modulith run --topology processes` resolves
@@ -1192,6 +1209,10 @@ group yet, `no_subscriber_policy` decides what happens:
 | `wait` | Poll for subscribers until `no_subscriber_wait_timeout_seconds` |
 | `store` | Persist a retained source message and replay per `orphan_replay_policy` |
 
+On the very first start, the publisher's worker can serve a request before the
+consumer's worker has subscribed. Send traffic once `modulith run` prints
+`ready on`, or use `wait`.
+
 `NoSubscribersError` lives in `modulith.adapters.db_broker`, an adapter module
 that [STABILITY.md](STABILITY.md#experimental-surface-broker-adapter-internals)
 lists as experimental, so the import path may move.
@@ -1209,7 +1230,8 @@ target's key if the group is the only one listed for it (an empty list is
 rejected) and otherwise remove the group from that key's list; a publish to a
 target with no key raises `ConfigurationError`.
 
-A consumer restart replays the retained messages 500 at a time, each page in
+A consumer that starts gets the retained messages its group has not received
+yet, 500 at a time, each page in
 its own transaction, so a publish to that target waits for at most one page
 rather than the whole replay, and a message published meanwhile can be
 claimed before older retained ones that are still waiting for their page. If
@@ -1335,11 +1357,15 @@ says what happened instead:
 
 ```text
 AssertionError: expected event StockReserved not seen within 2s
-likely cause: myapp.inventory.reserve_stock failed on OrderPlaced(order_id='o-1') with KeyError: 'sku'
+likely cause: none of the listeners below published it. If one is missing, import its file in the __init__.py of its module. modulith found these modules in 'myapp': contracts, inventory, orders
 events published:
-  OrderPlaced(order_id='o-1')
-    -> myapp.inventory.reserve_stock: failed with KeyError: 'sku'
+  OrderPlaced(order_id='o-1', customer_id='c-1', total=9.99)
+    -> myapp.inventory.handlers.reserve_stock: done
 ```
+
+A listener that raises fails the test with its own exception, as `publish()`
+would. With the outbox on, where a listener runs after the commit, the text above
+names the listener and its exception instead.
 
 One `scenario` runs as many steps as you need, each ending in `.within()` and
 none taking over the trigger or the filter of the one before. A step without a
@@ -1349,8 +1375,8 @@ trigger published. A test that leaves out `.within()` fails.
 For tests that need full process isolation (import-time state, module
 reloading), mark them `@pytest.mark.modulith_isolated` to run in a subprocess,
 with the same pytest options as the rest. To stop at a `breakpoint()` in one, run
-pytest with `-s`. pytest-cov does not measure these tests, so code that only they
-reach counts as not covered.
+pytest with `-s`. Coverage counts the lines they run only when it measures
+subprocesses: set `patch = subprocess` under `[run]` in its configuration.
 
 ### Test an app that uses the outbox
 
