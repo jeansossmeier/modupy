@@ -1032,6 +1032,13 @@ def _keys(value: Any) -> Any:
     return [_keys(item) for item in value] if isinstance(value, list) else None
 
 
+def _types(value: Any) -> Any:
+    """The type of each field of *value*: ``1.5`` arrives as it is in an ``int`` field."""
+    if isinstance(value, dict):
+        return {key: _types(item) for key, item in value.items()}
+    return [_types(item) for item in value] if isinstance(value, list) else type(value)
+
+
 class _Release:
     """One version of the event class, and a process running it."""
 
@@ -1086,7 +1093,8 @@ def test_every_message_is_true_of_the_serializer(monkeypatch, name: str) -> None
             "events stored before know only": not row_survives,
             "stored events do not have": _keys(read) != _keys(published),
             "stored events can lack it": _keys(read) != _keys(published),
-            "hold the old type": not (row_survives and old_process_reads),
+            "hold the old type": not (row_survives and old_process_reads)
+            or _types(received) != _types(stored),
             "still running the old version needs": _keys(received) != _keys(stored),
         }
         true = [holds for claim, holds in claims.items() if claim in said]
