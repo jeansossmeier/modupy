@@ -1685,7 +1685,7 @@ def test_register_hook_rejects_an_invalid_dispatch_concurrency_env(
 
 
 @pytest.mark.parametrize(
-    "source", ["MODULITH_BROKER_URL", "REDIS_URL", "[tool.modulith.broker] url"]
+    "source", ["MODULITH_BROKER_URL", "REDIS_URL", "[tool.modulith.broker_options] url"]
 )
 @pytest.mark.parametrize(
     "url",
@@ -1744,7 +1744,8 @@ async def test_a_worker_that_cannot_reach_the_default_url_names_the_unset_settin
     monkeypatch.setattr(broker._client, "xgroup_create", refused)
     with pytest.raises(RedisConnectionError if url_set else ConfigurationError) as raised:
         await broker.ensure_group("t", "g")
-    assert ("Set REDIS_URL or [tool.modulith.broker] url" in str(raised.value)) is not url_set
+    setting = "Set REDIS_URL or [tool.modulith.broker_options] url"
+    assert (setting in str(raised.value)) is not url_set
     assert "Error 111 connecting to localhost:6379." in str(raised.value)
 
 

@@ -1029,21 +1029,13 @@ a modupy table.
 Extra: `modupy[redis]` (`modulith/adapters/redis_broker.py`). Implements `Broker` against `redis.asyncio`. It is an explicit networked choice for process-per-module deployments.
 
 Select the broker by name, and supply connection options under the
-`[tool.modulith.broker]` subtable (an alias of `[tool.modulith.broker_options]`,
-see [§6.3](#63-configuration-resolution)). TOML forbids one key (`broker`) being both a
-string and a table in the same file, so when you use the options subtable the
-broker *name* comes from `MODULITH_BROKER` or `configure(broker="redis-streams")`:
+`[tool.modulith.broker_options]` subtable (see [§6.3](#63-configuration-resolution)):
 
 ```toml
-# Name only (no connection options): scalar form.
 [tool.modulith]
 broker = "redis-streams"
-```
 
-```toml
-# With connection options: subtable form. Set the name out-of-band, e.g.
-#   export MODULITH_BROKER=redis-streams
-[tool.modulith.broker]
+[tool.modulith.broker_options]
 url = "redis://localhost:6379"
 ```
 
