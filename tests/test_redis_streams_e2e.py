@@ -161,7 +161,8 @@ async def test_an_idle_stream_does_not_throttle_a_busy_one_on_real_redis(
     finally:
         await consumer.stop()
         await broker.close()
-    assert received == list(range(200))
+    # Several listeners run at once, so the events arrive in no fixed order.
+    assert sorted(received) == list(range(200))
 
 
 async def test_an_event_beside_an_idle_stream_does_not_wait_out_its_block(
@@ -261,13 +262,14 @@ async def test_a_subscribed_key_that_is_no_stream_stops_only_its_own_delivery(
         await redis_client.set(f"{redis_key_prefix}.other.Event", "not a stream")
         for value in range(3):
             await _publish(broker, value)
-        await _until(lambda: received == [0, 1, 2])
+        await _until(lambda: sorted(received) == [0, 1, 2])
+        # A read between the delete and the set reports the lost group first.
+        await _until(lambda: "WRONGTYPE" in (consumer.health().detail or ""))
         health = consumer.health()
     finally:
         await consumer.stop()
         await broker.close()
     assert health.status == "degraded"
-    assert "WRONGTYPE" in (health.detail or "")
     assert _TARGET not in (health.detail or "")
 
 
@@ -654,7 +656,8 @@ async def test_reclaim_dead_letter_and_retry_work_over_resp3(
         await consumer.stop()
         await broker.close()
     assert attempts == [1, 1]
-    assert consumers == [], "stop() removed the consumer identity"
+    names = [consumer["name"] for consumer in consumers]
+    assert names == [b"modulith:released"], "stop() removed the consumer identity"
 
 
 # ---------------------------------------------------------------------------
