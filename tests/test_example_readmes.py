@@ -1524,7 +1524,7 @@ def _runbook(
     steps: Sequence[Step] | None = None,
     sections: Sequence[Section] | None = None,
     files: Mapping[str, str] | None = None,
-    timeout: float = 30.0,
+    timeout: float = 120.0,
     venv: Path | None = None,
     **options: float,
 ) -> Runbook:

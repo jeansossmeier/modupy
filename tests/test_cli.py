@@ -1386,10 +1386,14 @@ def test_run_processes_still_starts_when_the_app_import_blocks(
     make_fake_app, monkeypatch, tmp_path
 ):
     result = _run_processes_with_main(
-        make_fake_app, monkeypatch, tmp_path, "import time\ntime.sleep(3600)\n"
+        make_fake_app,
+        monkeypatch,
+        tmp_path,
+        "import time\nprint('waiting for the license server')\ntime.sleep(3600)\n",
     )
 
     assert result.exit_code == 0, result.output
+    assert "waiting for the license server" in result.stderr
     assert "check of fakeapp.main:app skipped (its import took over 5 s)" in result.stderr
 
 
