@@ -2249,9 +2249,11 @@ naming the message, event type, target and group. The ERROR ends with the last
 error and the command that resubmits the message: `... dead-lettered after 5
 attempt(s): RuntimeError: warehouse offline. Fix the cause, then run `modulith
 broker dead-letter --retry-all`.`
-Messages of another module hosted in the
-same worker are not covered: a crash charges whatever that worker was running,
-so give a module whose events can kill the process `own_process`. Several event types can
+A crash charges what every module in that worker was running, so when several
+modules share a worker, a message charged twice, or on its last attempt, runs
+alone in the whole process and cannot use up the attempts of another module's
+messages. `own_process` keeps such a crash away from the other modules'
+requests too. Several event types can
 share one target (an explicit `@externalized(target=...)`), so a module can
 receive messages for types it has no listener for. Its consumer compares the
 message's `event_type` header with the types the module listens to before

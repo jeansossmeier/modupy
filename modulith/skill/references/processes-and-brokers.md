@@ -232,9 +232,9 @@ A listener that raises on a broker delivery is retried by the broker, independen
 What the supervisor's output shows:
 
 ```text
-ERROR:  [inventory] listener myapp.inventory.reserve failed for OrderCreated (attempt 1 of 5, next try in 50 ms): RuntimeError: warehouse offline
-ERROR:  [inventory] listener myapp.inventory.reserve failed for OrderCreated (attempt 5 of 5, the last one): RuntimeError: warehouse offline
-ERROR:  [inventory] delivery cold:1:5 of myapp.contracts.events.OrderCreated on myapp.contracts.events.OrderCreated for group modulith-inventory dead-lettered after 5 attempt(s): RuntimeError: warehouse offline. Fix the cause, then run `modulith broker dead-letter --retry-all`.
+ERROR:  [inventory] modulith.adapters.shm: listener myapp.inventory.reserve failed for OrderCreated (attempt 1 of 5, next try in 50 ms): RuntimeError: warehouse offline
+ERROR:  [inventory] modulith.adapters.shm: listener myapp.inventory.reserve failed for OrderCreated (attempt 5 of 5, the last one): RuntimeError: warehouse offline
+ERROR:  [inventory] modulith.adapters.shm: delivery cold:1:5 of myapp.contracts.events.OrderCreated on myapp.contracts.events.OrderCreated for group modulith-inventory dead-lettered after 5 attempt(s): RuntimeError: warehouse offline. Fix the cause, then run `modulith broker dead-letter --retry-all`.
 ```
 
 There is one such line per attempt. The first one also prints the listener's traceback; the retries do not repeat it.

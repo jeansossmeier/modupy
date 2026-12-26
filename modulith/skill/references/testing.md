@@ -21,7 +21,7 @@ Read this when:
 - [Markers and the ini option](#markers-and-the-ini-option)
 - [Mistakes that look right](#mistakes-that-look-right)
 
-Every example below ran green in a project laid out as `myapp/orders`, `myapp/payments`, `myapp/inventory` and `myapp/contracts/events.py` (with `OrderCreated` and `PaymentReceived`), where `create_order()` publishes `OrderCreated`, `payments.charge` answers with `PaymentReceived`, and `orders.on_payment` marks the order fulfilled.
+Every example below ran green in a project laid out as `myapp/orders`, `myapp/payments`, `myapp/inventory` and `myapp/contracts/events.py` (with `OrderCreated` and `PaymentReceived`), where `create_order()` publishes `OrderCreated`, `payments.charge` answers with `PaymentReceived`, and `orders.on_payment` marks the order fulfilled. A block that lacks an import uses the one of an earlier block.
 
 ## Setup
 
