@@ -181,7 +181,7 @@ $ python -m marketplace.catalog SKU-MUG "Stoneware mug" 1200 10
 $ modulith doctor
 modulith doctor — marketplace (topology single, broker database, outbox postgres)
 ✓ modules — 8 found: catalog, contracts, inventory, notifications, orders, payments, reporting, shipping
-✓ broker connection — database answers at postgresql+asyncpg://marketplace:***@localhost:55432/marketplace (unused while topology is 'single')
+✓ broker connection — database answers at postgresql+asyncpg://***@localhost:55432/marketplace (unused while topology is 'single')
 ✓ outbox health — 0 incomplete, 1 completed, 0 dead-lettered
 ✓ boundary health — 0 violation(s)
 ✓ listener registration — 17 declared listener(s), all registered
