@@ -333,6 +333,8 @@ _ANSWER_TIMEOUT_S = 60.0
 # A sweep reads tables of any size, and a slow one must finish in the end: each
 # one cut off doubles the limit of the next, up to this many times the limit.
 _SWEEP_TIMEOUT_FACTOR = 10.0
+# The same for what a shutdown waits for: closing a pool, and a cancelled call.
+_CLOSE_TIMEOUT_S = 5.0
 
 # How many ids ``purge_completed`` reads at a time, how many rows it deletes per
 # transaction, and per statement: SQLite before 3.32 takes at most 999 parameters.
@@ -509,7 +511,7 @@ def _session_options(engine: AsyncEngine) -> dict[str, Any]:
 async def _close_engine(engine: AsyncEngine) -> None:
     """``engine.dispose()``, without letting a server that stopped answering hold
     up a shutdown: asyncpg waits for an answer to close even an idle connection."""
-    from modulith.adapters.db_broker import _CLOSE_TIMEOUT_S, _terminate_idle_connections
+    from modulith.adapters.db_broker import _terminate_idle_connections
 
     pool = engine.sync_engine.pool
     try:
@@ -1642,20 +1644,34 @@ class PostgresPublicationStore:
         for ``seconds``.
 
         It ends the connection, because SQLAlchemy ignores every cancel while it
-        waits for the answer to the ROLLBACK it closes one with."""
+        waits for the answer to the ROLLBACK it closes one with. A cancelled call
+        gets ``_CLOSE_TIMEOUT_S`` for that."""
         pooled = cast(Any, conn.sync_connection).connection
         loop = asyncio.get_running_loop()
-        end = loop.call_later(seconds, self._end_connection, pooled)
+        task = cast("asyncio.Task[Any]", asyncio.current_task())
+        started_at = loop.time()
+        cut_off = False
+
+        def check() -> None:
+            nonlocal cut_off, timer
+            left = started_at + seconds - loop.time()
+            cut_off = left <= 0 or task.cancelling() > 0
+            if cut_off:
+                self._end_connection(pooled)
+            else:
+                timer = loop.call_later(min(left, _CLOSE_TIMEOUT_S), check)
+
+        timer = loop.call_later(min(seconds, _CLOSE_TIMEOUT_S), check)
         try:
             yield
         except Exception as exc:
-            end.cancel()
-            if loop.time() < end.when():
+            timer.cancel()
+            if not cut_off:
                 raise
-            raise self._no_answer(seconds) from exc
+            raise self._no_answer(loop.time() - started_at) from exc
         except BaseException:
             raise  # a cancelled call may still be closing the connection
-        end.cancel()
+        timer.cancel()
 
     def _end_connection(self, pooled: Any) -> None:
         from modulith.adapters.db_broker import _terminate_connection

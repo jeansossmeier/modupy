@@ -21,7 +21,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from modulith import EventPublication, event, publish
-from modulith.adapters import db_broker, postgres_outbox
+from modulith.adapters import postgres_outbox
 from modulith.adapters.postgres_outbox import Base, EventPublicationRow, PostgresPublicationStore
 from modulith.builtin import outbox
 from modulith.runtime import _runtime
@@ -67,7 +67,7 @@ def _wiring(monkeypatch: pytest.MonkeyPatch) -> Any:
 
     reset()
     monkeypatch.setattr(postgres_outbox, "_ANSWER_TIMEOUT_S", _LIMIT_S)
-    monkeypatch.setattr(db_broker, "_CLOSE_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(postgres_outbox, "_CLOSE_TIMEOUT_S", 0.5)
     _runtime.configure(package="silentdb", auto_discover=False)
     _runtime.ensure_bootstrapped()
     assert _runtime.event_bus is not None
@@ -216,6 +216,29 @@ async def test_a_dead_connection_does_not_hold_up_the_shutdown(
         assert password is not None and f":{password}@" not in caplog.text
     else:
         assert dropped == []
+
+
+async def test_a_cancelled_call_does_not_wait_for_the_rest_of_the_limit(
+    proxy: _Proxy, store: PostgresPublicationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shutdown cancels the retry loop, and SQLAlchemy closes the session of the
+    call in flight before it lets the cancel through."""
+    monkeypatch.setattr(postgres_outbox, "_ANSWER_TIMEOUT_S", 60.0)
+    closing = asyncio.Event()
+
+    async def call() -> None:
+        async with store._open_session() as session:
+            await session.execute(text("SELECT 1"))
+            proxy.strand()
+            closing.set()
+
+    task = asyncio.create_task(call())
+    await closing.wait()
+    await asyncio.sleep(0.1)
+    task.cancel()
+    async with asyncio.timeout(10):
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
 
 async def test_a_claim_passes_over_the_rows_a_dead_claim_still_locks(
