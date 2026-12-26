@@ -497,8 +497,7 @@ class DeliveryDispatch:
                 await self._release_interrupted(row_id, time.monotonic() - dispatched_at)
                 raise
             self._logger.warning("listener cancelled delivery for %s", row_id)
-            if await self._fail(row_id, "listener cancelled", target):
-                self._log_if_last_attempt(row, event_type, target, "listener cancelled")
+            await self._fail(row, event_type, target, "listener cancelled")
             return
         except Exception as exc:
             attempts = cast(int, row.get("attempts", 0))
@@ -512,15 +511,14 @@ class DeliveryDispatch:
                 # A retry fails at the same place; its line is enough.
                 exc_info=exc if attempts == 0 else None,
             )
-            if await self._fail(row_id, error, target):
-                self._log_if_last_attempt(row, event_type, target, error)
+            await self._fail(row, event_type, target, error)
             return
         await self._ack(row_id, target)
 
     def _log_if_last_attempt(
         self, row: dict[str, Any], event_type: str, target: str, error: str
     ) -> None:
-        """Log at ERROR when the failure just recorded used the delivery's last attempt.
+        """Log at ERROR when the failure being recorded used the delivery's last attempt.
 
         The broker's ``fail`` dead-letters a delivery once its attempts reach
         ``max_attempts``, counted from the same ``attempts`` the claim returned.
@@ -554,8 +552,12 @@ class DeliveryDispatch:
         else:
             self._store_call_worked("ack", target)
 
-    async def _fail(self, row_id: str, error: str, target: str) -> bool:
-        """Record a failed delivery; False when the claim was lost and nothing was written."""
+    async def _fail(self, row: dict[str, Any], event_type: str, target: str, error: str) -> None:
+        """Record a failed delivery, and log it when that was its last attempt.
+
+        Nothing is written, or logged, when the claim was lost.
+        """
+        row_id = cast(str, row["id"])
         started_at = time.monotonic()
         try:
             recorded = await self._broker.fail(
@@ -565,12 +567,16 @@ class DeliveryDispatch:
                 max_attempts=self._max_attempts,
             )
         except asyncio.CancelledError:
+            # The store may finish the write all the same, and nobody else would
+            # report the dead letter. If it does not, the next claim makes it one.
+            self._log_if_last_attempt(row, event_type, target, error)
             raise
         except Exception as exc:
             self._mark_broker_failure("fail", target, exc, started_at)
             raise
         self._mark_broker_recovered("fail", target)
-        return recorded
+        if recorded:
+            self._log_if_last_attempt(row, event_type, target, error)
 
     async def _dead_letter(self, row_id: str, reason: str, target: str) -> None:
         started_at = time.monotonic()

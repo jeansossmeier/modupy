@@ -229,6 +229,43 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
     assert EVENT_TYPE in error
 
 
+@pytest.mark.parametrize("max_attempts", [1, 2])
+async def test_a_dead_letter_is_reported_when_the_consumer_stops_before_the_store_answers(
+    broker: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    max_attempts: int,
+) -> None:
+    """The store makes the row a dead letter although the stop cancels the call."""
+    written = asyncio.Event()
+    fail = broker.fail
+
+    async def fail_and_never_answer(*args: Any, **options: Any) -> None:
+        await fail(*args, **options)
+        written.set()
+        await asyncio.Event().wait()
+
+    async def triage(ticket: Ticket) -> None:
+        raise ValueError("no such customer")
+
+    monkeypatch.setattr(broker, "fail", fail_and_never_answer)
+    bus = InMemoryEventBus()
+    bus.register(Ticket, triage)
+    await broker.subscribe([TARGET], GROUP)
+    await _publish(broker, "a")
+    consumer = _consumer(broker, bus, "agent-1", max_attempts=max_attempts)
+    consumer._stop_drain_grace_s = 0.0
+    caplog.set_level(logging.ERROR, logger="modulith.adapters")
+    await consumer.start()
+    try:
+        await asyncio.wait_for(written.wait(), 60.0)
+    finally:
+        await consumer.stop()
+
+    reported = [r.getMessage() for r in caplog.records if "dead-lettered" in r.getMessage()]
+    assert len(reported) == len(await broker.list_dead_letters()) == (max_attempts == 1)
+
+
 async def test_the_renew_deadline_counts_from_each_rows_own_start(
     broker: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
