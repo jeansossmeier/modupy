@@ -1659,11 +1659,12 @@ def _run_process_topology(
             await _warn_about_retired_groups(rt, cfg.broker, derived)
         changed = Restart(listening) if sources is not None else None
 
-        async def watch(sources: _SourceFiles, changed: asyncio.Event) -> None:
+        async def watch(sources: _SourceFiles, changed: Restart) -> None:
             while not await asyncio.to_thread(sources.changed):
                 await asyncio.sleep(_RELOAD_POLL_SECONDS)
-            typer.echo(f"modulith dev: {sources.last_change}; restarting the workers")
-            changed.set()
+            if not changed.shutting_down:
+                typer.echo(f"modulith dev: {sources.last_change}; restarting the workers")
+                changed.set()
 
         watching = asyncio.create_task(watch(sources, changed)) if sources and changed else None
         try:

@@ -31,6 +31,7 @@ from fastapi.testclient import TestClient
 from modulith._worker import NONCE_HEADER, identity_proof
 from modulith.proxy import RoutingRule, create_proxy_app
 from modulith.supervisor import (
+    Restart,
     Supervisor,
     WorkerSpec,
     _build_worker_env,
@@ -1823,7 +1824,7 @@ async def test_the_access_line_names_the_worker_that_answered(
                 app = _held_backend(asyncio.Event(), [0], token)
                 backends.append(await _serve(app, workers + i, "h11"))
 
-    restart = asyncio.Event()
+    restart = Restart()
     serving = asyncio.create_task(
         run_supervised(
             [orders, stock], "127.0.0.1", port, supervisor=_OrdersOnly([]), restart=restart

@@ -24,10 +24,12 @@ import os
 import re
 import select
 import shlex
+import signal
 import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -4023,6 +4025,83 @@ def test_dev_processes_topology_starts_again_when_a_source_file_changes(
     assert result.stdout.count(f"modulith dev: {changed} changed; restarting the workers") == 2
     assert "not started; waiting for the next change" in result.stderr
     assert "the configure() values changed" not in result.stderr
+
+
+@pytest.mark.real_process
+@pytest.mark.skipif(sys.platform == "win32", reason="sends SIGINT")
+@pytest.mark.parametrize("interrupted_in", [1, 2], ids=["first round", "after a reload"])
+def test_dev_processes_topology_ends_on_ctrl_c_although_a_file_is_saved_after_it(
+    make_fake_app, monkeypatch, tmp_path, interrupted_in
+) -> None:
+    """In the first round it started again; after a reload it did so on the closed port."""
+    from modulith import cli
+
+    make_fake_app({"orders": ""})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "testbroker")
+    source = tmp_path / "fakeapp" / "orders" / "__init__.py"
+    rounds: list[int] = []
+    seen = threading.Event()
+    changed = cli._SourceFiles.changed
+
+    def noticed(self: Any) -> bool:
+        found = changed(self)
+        if found:
+            seen.set()
+        return found
+
+    class _Workers:
+        def __init__(self, specs: Any, **options: Any) -> None:
+            rounds.append(len(rounds) + 1)
+
+        async def start(self) -> None:
+            assert len(rounds) <= interrupted_in, "started again after Ctrl-C"
+
+        async def announce_ready(self, url: str) -> None:
+            if rounds[-1] == interrupted_in:
+                os.kill(os.getpid(), signal.SIGINT)
+            else:
+                source.write_text("# edited\n")
+
+        async def stop(self) -> None:
+            if rounds[-1] == interrupted_in:
+                seen.clear()
+                source.write_text("# saved after Ctrl-C\n")
+                assert await asyncio.to_thread(seen.wait, 30.0)
+                await asyncio.sleep(0.2)  # for the watcher to act on it
+
+        def failed_instances(self) -> frozenset[str]:
+            return frozenset()
+
+        starting_instances = failed_instances
+
+        def add_spawn_listener(self, listener: Any) -> None: ...
+
+        def hold_restarts(self) -> None: ...
+
+    monkeypatch.setattr(cli._SourceFiles, "changed", noticed)
+    monkeypatch.setattr("modulith.supervisor.Supervisor", _Workers)
+    monkeypatch.setattr(cli, "_RELOAD_POLL_SECONDS", 0.05)
+    port, base = _free_port(), _free_port()
+
+    result = runner.invoke(
+        app,
+        [
+            "dev",
+            "fakeapp:app",
+            "--topology",
+            "processes",
+            "--port",
+            str(port),
+            "--worker-port-base",
+            str(base),
+        ],
+    )
+
+    assert (result.exit_code, result.exception) == (0, None), result.output
+    assert rounds == [1, 2][:interrupted_in]
+    assert result.stdout.count("restarting the workers") == interrupted_in - 1
 
 
 def test_dev_processes_topology_says_when_a_reload_cannot_apply_new_configure_values(

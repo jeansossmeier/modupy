@@ -739,7 +739,7 @@ async def test_run_supervised_restart_ends_the_server_unless_a_signal_already_di
     held: list[str] = []
     sup.hold_restarts = lambda: held.append("held")  # type: ignore[method-assign]
     port = _free_port()
-    restart = asyncio.Event()
+    restart = Restart()
     serving = asyncio.create_task(
         run_supervised([], "127.0.0.1", port, supervisor=sup, restart=restart)
     )
@@ -760,6 +760,54 @@ async def test_run_supervised_restart_ends_the_server_unless_a_signal_already_di
     assert sup.events == ["start", "stop"]
     assert restart.is_set() is not signalled
     assert held == ["held"] * signalled
+
+
+@pytest.mark.real_process
+@pytest.mark.skipif(sys.platform == "win32", reason="sends signals")
+@pytest.mark.parametrize("signals", [1, 2], ids=["one Ctrl-C", "a second Ctrl-C"])
+async def test_a_change_seen_while_the_workers_stop_does_not_undo_a_shutdown_signal(
+    signals: int,
+) -> None:
+    """The file watcher runs on until ``run_supervised`` returns, so it can still set it."""
+
+    class _ChangeWhileStopping(_FakeSupervisor):
+        async def announce_ready(self, url: str) -> None:
+            os.kill(os.getpid(), signal.SIGINT)
+
+        async def stop(self) -> None:
+            restart.set()
+            if signals == 2:
+                os.kill(os.getpid(), signal.SIGINT)
+            await asyncio.sleep(0)
+            restart.set()
+
+        def kill(self) -> None:
+            self.events.append("kill")
+
+    sup, restart = _ChangeWhileStopping(), Restart()
+
+    serving = run_supervised([], "127.0.0.1", _free_port(), supervisor=sup, restart=restart)
+    await asyncio.wait_for(serving, 30.0)
+
+    assert not restart.is_set()
+    assert restart.shutting_down
+    assert sup.events == ["start"] + ["kill"] * (signals - 1)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="sends SIGTERM")
+async def test_a_signal_between_the_server_and_the_stop_ends_the_restart_too() -> None:
+    """The server has given its handlers back, and the loop gets no turn to run one."""
+    restart = Restart()
+
+    async def serve(app: object, host: str, port: int) -> None:
+        restart.set()
+        signal.raise_signal(signal.SIGTERM)
+
+    await run_supervised(
+        [], "127.0.0.1", 8000, supervisor=_FakeSupervisor(), serve=serve, restart=restart
+    )
+
+    assert not restart.is_set()
 
 
 @pytest.mark.real_process
