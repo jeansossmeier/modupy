@@ -1390,7 +1390,7 @@ async def test_a_worker_exit_is_seen_while_a_descendant_still_holds_its_pipes(tm
     notified: list[int] = []
     sup = Supervisor(
         [WorkerSpec("orders", "fakeapp", 9001)],
-        command_builder=_descendant_builder(pid_file, 30, "exit"),
+        command_builder=_descendant_builder(pid_file, 300, "exit"),
         restart_initial_delay=0.01,
         restart_max_delay=0.01,
         max_restarts=1,
@@ -1454,7 +1454,7 @@ async def test_restarts_with_a_descendant_holding_the_pipes_release_each_spawns_
     pid_file = tmp_path / "descendants"
     sup = Supervisor(
         [WorkerSpec("orders", "fakeapp", 9001)],
-        command_builder=_descendant_builder(pid_file, 20, "exit"),
+        command_builder=_descendant_builder(pid_file, 300, "exit"),
         restart_initial_delay=0.01,
         restart_max_delay=0.01,
         max_restarts=10,

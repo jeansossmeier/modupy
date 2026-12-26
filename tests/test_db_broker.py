@@ -1372,7 +1372,7 @@ async def test_lease_cap_releases_rows_of_wedged_listener(engine: Any) -> None:
             return len(rows) == 1
 
         # Renewal keeps the row for ~1s (the cap), then stops; once the claim
-        # ages past 0.1s the peer wins. 10s timeout >> 1.1s expected.
+        # ages past 0.1s the peer wins.
         await _until_async(_peer_reclaims, timeout=60.0, interval=0.1)
     finally:
         wedged.set()

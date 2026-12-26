@@ -3557,7 +3557,8 @@ def test_bootstrap_binds_store_from_outbox_url_and_delivers_after_commit(
         package="fakeapp",
         outbox="postgres",
         outbox_url=url,
-        outbox_options={"claim_lease_seconds": 7},
+        # The retry sweep would deliver within the wait below what after-commit missed.
+        outbox_options={"claim_lease_seconds": 7, "retry_interval_seconds": 3600},
     )
     _runtime.ensure_bootstrapped()
     orders = __import__("fakeapp.orders", fromlist=["OrderPlaced"])
@@ -4156,7 +4157,7 @@ def test_outbox_url_delivers_to_a_listener_registered_after_bootstrap(
                         RECEIVED.append(evt.order_id)
             """
         },
-        {},
+        {"retry_interval_seconds": 3600},
         settled=lambda rows: any(done or attempts for done, attempts, _ in rows),
         timeout=60.0,
         before_publish=lambda orders: orders.import_handlers(),
