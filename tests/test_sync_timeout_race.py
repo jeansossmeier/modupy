@@ -45,7 +45,6 @@ from modulith.sync import PublishSyncTimeout, _run_nested_dispatch, publish_sync
 def _reset_runtime() -> Iterator[None]:
     """Each test gets a clean runtime + manifest registry."""
     from modulith import manifest as manifest_module
-    from modulith.runtime import _runtime
 
     _runtime._reset_for_testing()
     manifest_module._reset_for_testing()
