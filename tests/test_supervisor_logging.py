@@ -139,16 +139,8 @@ async def test_a_worker_says_nothing_twice_and_keeps_the_level_of_an_error(
             await sup.stop()
 
     relayed = [r for r in caplog.records if r.getMessage().startswith("[orders]")]
-<<<<<<< HEAD
-    assert ("[orders] fakeapp.orders: stock is negative", logging.ERROR) in [
-        (r.getMessage(), r.levelno) for r in relayed
-||||||| 26ac8f8
-    assert ("[orders] stock is negative", logging.ERROR) in [
-        (r.getMessage(), r.levelno) for r in relayed
-=======
     assert [(r.getMessage(), r.levelno) for r in relayed] == [
-        ("[orders] stock is negative", logging.ERROR)
->>>>>>> 081e4a9
+        ("[orders] fakeapp.orders: stock is negative", logging.ERROR)
     ]
 
 

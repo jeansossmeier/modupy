@@ -2345,21 +2345,10 @@ async def test_readiness_of_a_fleet_larger_than_the_probe_pool_is_not_queued(
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy", timeout=30
             ) as c:
-<<<<<<< HEAD
                 polling = asyncio.create_task(c.get("/_modulith/health"))
                 await _wait_for(lambda: len(seen) == len(workers) or polling.done(), 30.0)
                 gate.set()
                 readiness = await polling
-||||||| 26ac8f8
-                readiness = await c.get("/_modulith/health")
-=======
-                poll = asyncio.create_task(c.get("/_modulith/health"))
-                # No worker answers before all of them were asked, so a queued probe never gets out.
-                while len(seen) < len(workers) and not poll.done():
-                    await asyncio.sleep(0.01)
-                gate.set()
-                readiness = await poll
->>>>>>> 081e4a9
     finally:
         gate.set()
         await _close_workers(*(server for server, _ in workers))

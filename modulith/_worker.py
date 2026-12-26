@@ -42,19 +42,23 @@ import importlib
 import json
 import logging
 import os
+import re
 import signal
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from .config import ConfigurationError, _mute_broker_default_announcements
+from .config import ConfigurationError, _mute_broker_default_announcements, broker_name_advice
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from starlette.types import Message, Receive, Scope, Send
+
+    from .config import Configuration
+    from .runtime import Runtime
 
 logger = logging.getLogger("modulith.worker")
 
@@ -172,6 +176,24 @@ class LogTargetQueryFilter(logging.Filter):
         return True
 
 
+class DebugFilter(logging.Filter):
+    """Take the INFO records whose message template matches ``pattern`` down to DEBUG.
+
+    A higher level for the logger instead would also silence what an application
+    logs through it, which is common for ``uvicorn.error``.
+    """
+
+    def __init__(self, pattern: str = "") -> None:
+        super().__init__()
+        self.pattern = re.compile(pattern)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno != logging.INFO or not self.pattern.match(str(record.msg)):
+            return True
+        record.levelno, record.levelname = logging.DEBUG, logging.getLevelName(logging.DEBUG)
+        return logging.getLogger(record.name).isEnabledFor(logging.DEBUG)
+
+
 def install_filter_once(logger_name: str, new_filter: logging.Filter) -> None:
     """Add the filter to the named logger unless it already has one of that class."""
     target = logging.getLogger(logger_name)
@@ -240,6 +262,24 @@ def _apply_server_log_level() -> None:
     root.setLevel(level)
     logging.lastResort.setLevel(level)
     quiet_httpx()
+
+
+# What uvicorn logs on every start and stop. Its lines that explain a delay or
+# an early end, such as the one about open connections, are not among them.
+_UVICORN_LIFECYCLE = (
+    r"(Started|Finished) server process \[|Uvicorn running on "
+    r"|(Shutting down|Waiting for application (startup|shutdown)\."
+    r"|Application (startup|shutdown) complete\.)$"
+)
+
+
+def quiet_uvicorn_lifecycle() -> None:
+    """Take uvicorn's start and stop lines down to DEBUG, once per process.
+
+    For the processes of one deployment, where the supervisor says once for all
+    of them that they are up or gone.
+    """
+    install_filter_once("uvicorn.error", DebugFilter(_UVICORN_LIFECYCLE))
 
 
 # How long a worker whose supervisor died gets to finish the shutdown the
@@ -398,11 +438,19 @@ def create_app() -> FastAPI:
     _start_parent_watchdog()
     supervised = bool(os.environ.get("MODULITH_SUPERVISOR_PID"))
     if supervised:
-        _mute_broker_default_announcements()  # the command that started it has printed them
+        # The command that started it and the proxy's access line have said all this.
+        _mute_broker_default_announcements()
+        quiet_uvicorn_lifecycle()
+        install_filter_once("uvicorn.access", DebugFilter())
 
-    from fastapi import FastAPI, Request
-    from fastapi.responses import JSONResponse
-    from starlette.routing import Match
+    try:
+        from fastapi import FastAPI, Request
+        from fastapi.responses import JSONResponse
+        from starlette.routing import Match
+    except ModuleNotFoundError as exc:
+        raise _WorkerConfigurationError(
+            f"a worker needs {exc.name}, which is not installed. Run: pip install 'modupy[fastapi]'"
+        ) from None
 
     from . import ModuleInfo, bootstrap, configure
     from ._shutdown import DEFAULT_STOP_TIMEOUT_S, cancel_and_wait
@@ -474,15 +522,19 @@ def create_app() -> FastAPI:
         _app.state.legacy_health_warning_emitted = False
         _app.state.logged_cut_detail = None
         try:
+            # Before the consumers: a listener that handles their backlog
+            # publishes at once.
+            follower, caveat = await _follow_outside_subscribers(
+                names, known["modules"] if known else names
+            )
             for name in names:
                 consumer = _build_consumer(name, f"{name}:{instance}")
                 if consumer is not None:
                     consumers.append(consumer)
                     owners.append(name)
                     await _start_consumer(consumer, name)
-            follower = await _follow_outside_subscribers(
-                {consumer_group(name) for name in (known["modules"] if known else names)}
-            )
+            if caveat:
+                logger.warning("%s", caveat)
             outbox.start()
             yield
         finally:
@@ -777,36 +829,62 @@ def _report_unlisted_listeners(
 _SUBSCRIBER_POLL_SECONDS = 5.0
 
 
-async def _follow_outside_subscribers(application: set[str]) -> asyncio.Task[None] | None:
-    """Send on every event that a group outside ``application`` subscribes to.
+async def _follow_outside_subscribers(
+    hosted: list[str], application: list[str]
+) -> tuple[asyncio.Task[None] | None, str]:
+    """Send on every event that a service outside this application subscribes to.
 
     A worker told which modules consume what keeps the events only its own
     modules consume in memory. A service extracted from the application, or
     one written apart from it, is in no such list; it shows in the broker, as
-    a subscribed group that is not one of the application's own. This looks
-    once before the worker serves, then keeps looking in the returned task.
+    a subscribed group that none of the event's listeners here accounts for: a
+    listener of a module has that module's group, one of a plugin runs in every
+    worker of the ``application``. This looks once before the worker serves,
+    then keeps looking in the returned task. The text beside it, if any, is a
+    WARNING for once the consumers started: a broker that nobody can reach
+    fails their start, which says all there is to say.
 
-    A broker without ``subscriber_groups``, or one that refuses the first
-    look, cannot rule such a service out, so the worker sends every event.
+    A broker that refuses the first look cannot rule such a service out, so the
+    worker sends every event. One without ``subscriber_groups`` belongs to a
+    plugin whose consumer may not skip the copies this worker sent, and a
+    listener here would handle each event twice. A worker that hosts one module
+    then keeps every event it listens to itself.
     """
+    from ._error_text import error_text
     from .runtime import _runtime
 
-    if not _runtime.in_memory_event_types():
-        return None
     cfg, registry = _runtime.config, _runtime.broker_registry
     assert cfg is not None and registry is not None  # bootstrapped
+    if cfg.broker not in registry.schemes():
+        return None, ""  # _build_consumer refuses it, if the worker listens to anything
     broker: Any = registry.get(cfg.broker)
-    if not hasattr(broker, "subscriber_groups"):
-        _runtime.forget_remote_event_types()
-        return None
+    followed = hasattr(broker, "subscriber_groups")
+    if not followed and len(hosted) == 1:
+        _runtime.keep_events_in_memory()
+    kept = _runtime.in_memory_event_types()
+    if not kept:
+        return None, ""
+    if not followed:
+        return None, (
+            f"this worker keeps {', '.join(sorted(kept))} in memory, because it listens to that "
+            f"itself and the {cfg.broker!r} broker cannot say who else does, so a listener in "
+            "another process may miss it. Mark such an event @externalized, or have the broker's "
+            "plugin implement subscriber_groups() and skip, in its consumer, the copies whose "
+            "publisher_module header names the consumer's own module (docs/COOKBOOK.md, section "
+            "11)."
+        )
 
     async def look() -> None:
-        subscribers = await broker.subscriber_groups(_runtime.in_memory_event_types())
-        for event_type, groups in sorted(subscribers.items()):
-            if outside := sorted(set(groups) - application):
+        kept = _runtime.in_memory_event_types()
+        subscribers = await broker.subscriber_groups(list(kept))
+        for event_type, owners in sorted(kept.items()):
+            modules = application if None in owners else {o.rpartition(".")[2] for o in owners if o}
+            known = {consumer_group(module) for module in modules}
+            if outside := sorted(set(subscribers.get(event_type, ())) - known):
                 _runtime.add_remote_event_types([event_type])
                 logger.info(
-                    "%s now goes to the broker too: %s, outside this application, subscribes to it",
+                    "%s now goes to the broker too: %s subscribes to it there, and no module of "
+                    "this application with that name listens to it",
                     event_type,
                     ", ".join(outside),
                 )
@@ -815,14 +893,11 @@ async def _follow_outside_subscribers(application: set[str]) -> asyncio.Task[Non
         await look()
     except Exception as exc:
         _runtime.forget_remote_event_types()
-        logger.warning(
-            "this worker sends every event it publishes to the %s broker, even those only "
-            "its own modules consume: it cannot read who subscribes to them there (%s: %s)",
-            cfg.broker,
-            type(exc).__name__,
-            exc,
+        return None, (
+            f"this worker sends every event it publishes to the {cfg.broker} broker, even those "
+            "only its own modules consume: it cannot read who subscribes to them there "
+            f"({error_text(exc).splitlines()[0]})"
         )
-        return None
 
     async def keep_looking() -> None:
         failing = False
@@ -843,7 +918,7 @@ async def _follow_outside_subscribers(application: set[str]) -> asyncio.Task[Non
                     )
                 failing = True
 
-    return asyncio.create_task(keep_looking())
+    return asyncio.create_task(keep_looking()), ""
 
 
 class _BrokerUnusable(RuntimeError):
@@ -883,6 +958,50 @@ def _report_a_failed_start_in_one_line(app: FastAPI) -> None:
         await serve_lifespan(scope, receive, send_brief)
 
     app.router.lifespan = lifespan  # type: ignore[method-assign]
+
+
+def unbound_outbox(cfg: Configuration) -> tuple[str, str] | None:
+    """Why no worker of ``cfg`` starts for want of an outbox store, and the fix.
+
+    For a process whose bootstrap imported every module, and built the store from
+    ``outbox_url`` if that is set: a worker finds none either.
+    """
+    from .builtin import outbox
+
+    if cfg.outbox == "memory" or outbox._store is not None:
+        return None
+    return (
+        f"outbox is {cfg.outbox!r} and no outbox_url is set, so no worker starts: a "
+        "worker does not run your main file",
+        "set outbox_url in [tool.modulith], or MODULITH_OUTBOX_URL, to the async SQLAlchemy URL "
+        "of your database",
+    )
+
+
+def startup_problems(rt: Runtime, names: Iterable[str]) -> Iterator[str]:
+    """The configuration mistakes that would end the workers of ``names`` as they start.
+
+    For a process that has imported those modules, before any worker runs.
+    """
+    from ._consumer import consumer_targets
+
+    cfg, bus = rt.config, rt.event_bus
+    assert cfg is not None and bus is not None  # bootstrapped
+    if unbound := unbound_outbox(cfg):
+        yield ". To fix it, ".join(unbound)
+    listening = []
+    for name in names:
+        try:
+            if consumer_targets(rt.module_bus(bus, f"{cfg.package}.{name}"), cfg, name):
+                listening.append(name)
+        except ConfigurationError as exc:
+            yield f"the worker of {name!r} cannot start: {exc}"
+    adapters = (rt.broker_registry, rt.consumer_registry)
+    if listening and not all(found and cfg.broker in found.schemes() for found in adapters):
+        yield (
+            f"nothing installed delivers broker = {cfg.broker!r}, so no worker with a listener "
+            f"starts ({', '.join(listening)}). {broker_name_advice(cfg.broker)}"
+        )
 
 
 def _build_consumer(module_name: str, consumer_name: str | None = None) -> Any:

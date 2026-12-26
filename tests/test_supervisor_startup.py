@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import socket
 from typing import Any
 
@@ -16,7 +17,6 @@ from modulith.supervisor import (
     Supervisor,
     WorkerSpec,
     _port_held,
-    _serve_uvicorn,
     _trusting_forwarded_headers,
     run_supervised,
 )
@@ -99,46 +99,28 @@ async def test_run_supervised_waits_for_a_worker_port_that_is_about_to_be_free(
 
 
 @pytest.mark.real_process
-async def test_the_url_is_logged_only_once_every_worker_answers(
+async def test_the_ready_line_names_the_port_the_system_chose(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """uvicorn announces the proxy's address while the workers still import the
-    application, and their own start-up lines then push it off the screen."""
     caplog.set_level(logging.INFO)
 
-    def ready_lines() -> list[str]:
-        return [r.getMessage() for r in caplog.records if "every worker is up" in r.getMessage()]
+    def ready() -> list[str]:
+        return [
+            url for r in caplog.records for url in re.findall(r"ready on (\S+)", r.getMessage())
+        ]
 
-    async def worker(scope: Any, receive: Any, send: Any) -> None:
-        # A worker whose consumer has not connected yet answers, and is up.
-        await send({"type": "http.response.start", "status": 503, "headers": []})
-        await send({"type": "http.response.body", "body": b""})
-
-    first, second = _free_port(), _free_port()
-    first_server, first_task = await _serve(worker, first, "h11")
-    # Port 0: the line names the port the system chose.
-    proxy = asyncio.create_task(
-        _serve_uvicorn(worker, "127.0.0.1", 0, worker_ports=[first, second])
+    serving = asyncio.create_task(
+        run_supervised([], "127.0.0.1", 0, supervisor=Supervisor([]), actuator_mode="open")
     )
     try:
-        await asyncio.sleep(1.5)
-        assert ready_lines() == []
-
-        second_server, second_task = await _serve(worker, second, "h11")
-        async with asyncio.timeout(15):
-            while not ready_lines():
+        async with asyncio.timeout(30):
+            while not ready():
                 await asyncio.sleep(0.05)
-        (line,) = ready_lines()
-        announced, _, url = line.rpartition(" ")
-        assert announced == "ready, every worker is up:"
         async with httpx.AsyncClient() as client:
-            assert (await client.get(url)).status_code == 503
-        second_server.should_exit = True
-        await second_task
+            assert (await client.get(f"{ready()[0]}/_modulith/live")).status_code == 200
     finally:
-        proxy.cancel()
-        first_server.should_exit = True
-        await asyncio.gather(proxy, first_task, return_exceptions=True)
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
 
 
 # ---------------------------------------------------------------------------
