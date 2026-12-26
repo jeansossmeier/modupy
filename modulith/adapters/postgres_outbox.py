@@ -1621,15 +1621,19 @@ class PostgresPublicationStore:
     ) -> AsyncConnection:
         """The connection ``opening`` takes from ``engine``'s pool, within
         ``_ANSWER_TIMEOUT_S``: the ping of a pooled connection that died gets no
-        answer. The wait for a free connection keeps the pool's own limit."""
+        answer. The wait for a free connection keeps the pool's own limit. A task
+        a stop cancelled, which now releases its row, gets ``_CLOSE_TIMEOUT_S``."""
         if self._engine.dialect.name == "sqlite":
             return await opening
         pool: Any = engine.sync_engine.pool
         pool_wait = (pool.timeout() or 0.0) if isinstance(pool, AsyncAdaptedQueuePool) else 0.0
+        limit = max(_ANSWER_TIMEOUT_S, pool_wait + 1.0)
+        if outbox._being_cancelled():
+            limit = _CLOSE_TIMEOUT_S
         loop = asyncio.get_running_loop()
         started_at = loop.time()
         try:
-            async with asyncio.timeout(max(_ANSWER_TIMEOUT_S, pool_wait + 1.0)):
+            async with asyncio.timeout(limit):
                 return await opening
         except TimeoutError as exc:
             # The idle connections may be as dead, and each would cost another
@@ -1652,6 +1656,7 @@ class PostgresPublicationStore:
         cancels = task.cancelling()
         started_at = loop.time()
         waited: float | None = None
+        timer: asyncio.TimerHandle
 
         def check() -> None:
             nonlocal timer, waited
@@ -2119,7 +2124,8 @@ class PostgresPublicationStore:
                 if text:
                     stmt = stmt.where(self._mentions(table, text))
                 stmt = stmt.order_by(table.published_at.desc(), table.id.desc()).limit(limit)
-                for row in (await s.execute(stmt)).scalars():
+                rows: Any = (await s.execute(stmt)).scalars()
+                for row in rows:
                     found[row.id] = _row_to_pub(row)
         newest = datetime.max.replace(tzinfo=UTC)  # for a publish time that reads as unset
         return sorted(found.values(), key=lambda pub: (pub.published_at or newest, pub.id))[-limit:]

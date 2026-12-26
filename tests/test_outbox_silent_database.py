@@ -40,10 +40,14 @@ class Parcel:
 
 
 received: list[int] = []
+ENDLESS = 100
 
 
 async def deliver(parcel: Parcel) -> None:
+    """Gets a parcel numbered ``ENDLESS`` or higher and never finishes with it."""
     received.append(parcel.number)
+    if parcel.number >= ENDLESS:
+        await asyncio.Event().wait()
 
 
 def _publication(number: int, **overrides: Any) -> EventPublication:
@@ -216,6 +220,38 @@ async def test_a_dead_connection_does_not_hold_up_the_shutdown(
         assert password is not None and f":{password}@" not in caplog.text
     else:
         assert dropped == []
+
+
+@pytest.mark.parametrize("strategy", ["lease", "advisory_lock"])
+async def test_a_silent_server_does_not_hold_up_the_shutdown_of_deliveries_in_flight(
+    direct: AsyncEngine, proxy: _Proxy, monkeypatch: pytest.MonkeyPatch, strategy: str
+) -> None:
+    """One from the retry loop and two from a commit. Each is cancelled after the
+    grace period and then releases its row, which is a new call to the server."""
+    monkeypatch.setattr(postgres_outbox, "_ANSWER_TIMEOUT_S", 60.0)
+    monkeypatch.setattr(outbox, "_shutdown_grace_seconds", 0.5)
+    engine = create_async_engine(proxy.url(direct.url))
+    store = PostgresPublicationStore(engine=engine)
+    if strategy == "advisory_lock" and not store.supports_advisory_lock:
+        strategy = "none"
+    await _insert(direct, _publication(ENDLESS))
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy)
+    outbox._owned_resources = (store, engine)
+    await _until_received(ENDLESS)
+    async with outbox.transaction(async_sessionmaker(direct)):
+        await publish(Parcel(ENDLESS + 1))
+        await publish(Parcel(ENDLESS + 2))
+    await _until_received(ENDLESS + 1)
+    await _until_received(ENDLESS + 2)
+    proxy.hold()
+    try:
+        async with asyncio.timeout(15):
+            await outbox.shutdown()
+    finally:
+        proxy.release()
+    async with direct.connect() as conn:
+        saved = (await conn.execute(select(EventPublicationRow.completed_at))).scalars().all()
+    assert saved == [None] * 3
 
 
 async def test_a_cancelled_call_does_not_wait_for_the_rest_of_the_limit(
