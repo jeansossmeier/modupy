@@ -85,9 +85,9 @@ def test_no_command_fails_on_a_stdout_without_check_marks_and_arrows(
 @pytest.mark.parametrize(
     ("call", "shown"),
     [
-        ("sys.exit()", "SystemExit"),
-        ("sys.exit(0)", "SystemExit: 0"),
-        ("sys.exit(3)", "SystemExit: 3"),
+        ("sys.exit()", "SystemExit()"),
+        ("sys.exit(0)", "SystemExit(0)"),
+        ("sys.exit(3)", "SystemExit(3)"),
     ],
 )
 def test_a_module_that_exits_on_import_fails_the_command_with_a_message(
@@ -100,9 +100,11 @@ def test_a_module_that_exits_on_import_fails_the_command_with_a_message(
 
     module = tmp_path / "shop" / "orders" / "__init__.py"
     assert result.returncode == 1
-    assert result.stderr == (
-        f"error: a module called sys.exit() when imported: {shown} ({module}:3)\n"
-    )
+    assert (
+        "error: module discovery recorded import failure(s):\n"
+        f"  - module 'shop.orders' failed to import: {shown}: "
+        f"it calls sys.exit() when it is imported ({module}:3)\n"
+    ) in result.stderr
 
 
 def test_dev_names_the_module_that_exits_on_import_and_goes_on(tmp_path: Path) -> None:
@@ -110,7 +112,8 @@ def test_dev_names_the_module_that_exits_on_import_and_goes_on(tmp_path: Path) -
 
     result = _modulith(*_DEV, cwd=tmp_path)
 
-    assert "boundary check skipped (a module called sys.exit() when imported" in result.stderr
+    assert "boundary check skipped (module discovery recorded import failure(s)" in result.stderr
+    assert "module 'shop.orders' failed to import: SystemExit(0)" in result.stderr
     assert "modulith dev " in result.stdout
 
 

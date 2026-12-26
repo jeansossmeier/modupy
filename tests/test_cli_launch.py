@@ -134,7 +134,7 @@ def test_an_app_argument_without_an_attribute_is_refused(command: str, monkeypat
     assert result.exit_code == 1
     assert result.stderr == (
         "error: invalid app module 'marketplace': expected 'package.module:app', "
-        "such as 'marketplace.main:app'\n"
+        "such as marketplace.main:app\n"
     )
 
 

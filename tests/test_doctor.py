@@ -1209,7 +1209,7 @@ def test_outbox_health_says_to_run_migrate_for_a_never_migrated_outbox(
     assert result.exit_code == 1, result.output
     lines = [line for line in result.stdout.splitlines() if "outbox health" in line]
     assert len(lines) == 1, result.stdout
-    assert lines[0].startswith("✗ outbox health — the outbox database sqlite")
+    assert lines[0].startswith("✗ outbox health — the outbox tables in sqlite")
     assert "Run `modulith migrate`" in lines[0]
     assert "[SQL:" not in result.stdout
     assert [r for r in caplog.records if r.exc_info] == []
