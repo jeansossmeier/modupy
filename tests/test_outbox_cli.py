@@ -596,13 +596,9 @@ def test_an_unreachable_database_is_one_line_without_the_password(
 
 
 def test_doctor_reports_a_database_without_the_tables_in_one_line(shop: Shop) -> None:
-<<<<<<< HEAD
-    (shop.root.parent / "shop.db").touch()  # an empty database; a missing file has its own answer
-||||||| 26ac8f8
-=======
+    # An empty database; a missing file has its own answer.
     Path(shop.url.partition("///")[2]).touch()
 
->>>>>>> 081e4a9
     result = shop.run("doctor")
 
     assert result.exit_code == 1, result.output

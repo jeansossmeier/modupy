@@ -467,35 +467,10 @@ async def _wait_until_blocked_on_a_lock(engine) -> None:
     transaction: Postgres shows one transaction the same pg_stat_activity
     however often it reads it.
     """
-<<<<<<< HEAD
-    async with engine.connect() as conn:
-        for _ in range(500):
-            waiting = (
-                await conn.execute(
-                    text("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'")
-                )
-            ).scalar_one()
-            if waiting:
-                return
-            # pg_stat_activity lists only the backends that existed at the
-            # transaction's first read, and the write may connect after it.
-            await conn.rollback()
-||||||| 26ac8f8
-    async with engine.connect() as conn:
-        for _ in range(500):
-            waiting = (
-                await conn.execute(
-                    text("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'")
-                )
-            ).scalar_one()
-            if waiting:
-                return
-=======
     blocked = text("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'")
     async with asyncio.timeout(60), engine.connect() as conn:
         await conn.execution_options(isolation_level="AUTOCOMMIT")
         while not (await conn.execute(blocked)).scalar_one():
->>>>>>> 081e4a9
             await asyncio.sleep(0.01)
 
 

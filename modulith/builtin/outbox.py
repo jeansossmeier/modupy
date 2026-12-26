@@ -109,7 +109,7 @@ from modulith.config import (
     ConfigurationError,
     validate_renamed_listeners,
 )
-from modulith.event_bus import invoke_listener
+from modulith.event_bus import attempt_note, invoke_listener, listener_exc_info, wait_text
 from modulith.serializers import JsonEventSerializer, _event_type_name
 
 logger = logging.getLogger("modulith.outbox")
@@ -144,18 +144,20 @@ class _SessionBinding:
 
     The session is held weakly for the same reason: once its owner has dropped
     it nobody can commit it, so a binding that ``unbind_session`` never ended
-    must not keep it alive to swallow the context's later publishes.
+    must not keep it alive to swallow the context's later publishes. A wrapper
+    of the application's around a session is held until the binding ends: the
+    code that commits may hold the session inside it, and not the wrapper.
     """
 
     __slots__ = ("_session", "ended", "previous")
 
     def __init__(self, session: Any, previous: Any | None) -> None:
         self._session: Callable[[], Any | None]
-        try:
+        if any(cls.__module__.partition(".")[0] == "sqlalchemy" for cls in type(session).__mro__):
             self._session = weakref.ref(session)
-        except TypeError:  # a session type without weak references
+        else:
             self._session = lambda: session
-        self.ended = False
+        self.ended = session is None  # bind_session(None): nothing is bound
         # The value ``_current_session`` held before this bind: ``unbind_session``
         # follows these links to find the holder a token's bind created.
         self.previous = previous
@@ -254,15 +256,19 @@ def bind_session(session: Any) -> Any:
     this session under the same rule, and its publishes after then take the
     unbound path (direct dispatch, no outbox row).
 
+    ``bind_session(None)`` steps out of the binding around it: until its token
+    is unbound, publishes take the unbound path.
+
     Raises ``TypeError`` for an object the bound store cannot save through,
     such as a connection or a sessionmaker, and ``ConfigurationError`` in the
     setup of a ``def`` dependency with ``yield``, whose context the route
     never sees. An ``async def`` dependency works, for a sync session too.
     """
-    check = getattr(_store, "check_session", None)
-    if check is not None:
-        check(session)
-    _refuse_a_bind_the_route_cannot_see()
+    if session is not None:
+        check = getattr(_store, "check_session", None)
+        if check is not None:
+            check(session)
+        _refuse_a_bind_the_route_cannot_see()
     return _current_session.set(_SessionBinding(session, _current_session.get()))
 
 
@@ -366,7 +372,8 @@ class transaction(Generic[_S]):
         it was opened here."""
         if self._block is not None:
             raise RuntimeError("write transaction(...) in each `with`: one call runs one block")
-        borrowed = hasattr(self._sessions, "commit")
+        # A session class has commit() too, and is called like a sessionmaker.
+        borrowed = hasattr(self._sessions, "commit") and not isinstance(self._sessions, type)
         session = self._sessions if borrowed else self._sessions()
         needed = "async with" if inspect.iscoroutinefunction(session.commit) else "with"
         if statement != needed:
@@ -517,6 +524,10 @@ _inflight_lock = threading.Lock()
 # listeners get. The double-underscore namespace can't collide with a real
 # listener id (module-qualified qualnames never start with it).
 _BROKER_ROUTE_LISTENER_PREFIX = BROKER_ROUTE_LISTENER_PREFIX
+
+# Set in the carrier of such a row when a listener of the publisher took the
+# event too, so that a broker without subscribers for it is no failure.
+_OPTIONAL_ROUTE_KEY = "optional_route"
 
 
 def _listener_id(handler: Any) -> str:
@@ -1089,7 +1100,9 @@ async def persist_broker_route(event: Any, target: str) -> EventPublication:
     return await _persist_broker_payload(event, target, _WIRE_SERIALIZER.serialize(event))
 
 
-async def _persist_broker_payload(event: Any, target: str, payload: bytes) -> EventPublication:
+async def _persist_broker_payload(
+    event: Any, target: str, payload: bytes, *, optional: bool = False
+) -> EventPublication:
     """``persist_broker_route`` for an event already encoded with ``_WIRE_SERIALIZER``."""
     from .. import runtime as _rt
 
@@ -1103,6 +1116,8 @@ async def _persist_broker_payload(event: Any, target: str, payload: bytes) -> Ev
         # with it. EventPublication has no column for it; every store keeps the
         # carrier as JSON and trace_headers ignores keys it does not know.
         carrier = {**(carrier or {}), _rt._PUBLISHER_MODULE_HEADER: publisher}
+    if optional:
+        carrier = {**(carrier or {}), _OPTIONAL_ROUTE_KEY: "1"}
     _WIRE_SERIALIZER.check_payload_size(payload, "persist")
     pub = EventPublication(
         id=uuid4(),
@@ -1375,14 +1390,13 @@ async def _dispatch_publication(publication: EventPublication) -> None:
                     raise
                 # The traceback once: a retry fails the same way, up to ten times.
                 logger.warning(
-                    "listener %s failed on %s (publication %s, attempt %d of %d): %s",
+                    "listener %s failed on %s (publication %s, %s): %s",
                     publication.listener,
                     publication.event_type,
                     publication.id,
-                    publication.attempt_count + 1,
-                    _dead_letter_after_attempts,
+                    _this_attempt(publication),
                     error_text(exc),
-                    exc_info=exc if publication.attempt_count == 0 else None,
+                    exc_info=listener_exc_info(exc) if publication.attempt_count == 0 else None,
                 )
                 try:
                     await _record_failure(publication, exc)
@@ -1461,11 +1475,15 @@ async def _dispatch_broker_route(publication: EventPublication) -> None:
             "publication_id": str(publication.id),
             **trace_headers(publication.trace_context),
         }
-        carrier = publication.trace_context
-        publisher = carrier.get(_rt._PUBLISHER_MODULE_HEADER) if isinstance(carrier, dict) else None
+        carrier = publication.trace_context if isinstance(publication.trace_context, dict) else {}
+        publisher = carrier.get(_rt._PUBLISHER_MODULE_HEADER)
         if isinstance(publisher, str) and publisher:
             headers[_rt._PUBLISHER_MODULE_HEADER] = publisher
-        await registry.publish(target, publication.payload, headers)
+        try:
+            await registry.publish(target, publication.payload, headers)
+        except Exception as exc:
+            if not (_OPTIONAL_ROUTE_KEY in carrier and _rt._nobody_subscribes(exc)):
+                raise
     except ShmStoreFullError as exc:
         # No attempt is spent: the send succeeds once consumers drain the store,
         # and the row stays pending for a later sweep instead of dead-lettering.
@@ -1479,11 +1497,10 @@ async def _dispatch_broker_route(publication: EventPublication) -> None:
         if isinstance(exc, asyncio.CancelledError) and _being_cancelled():
             raise
         logger.warning(
-            "broker route %s failed for publication %s (attempt %d of %d): %s",
+            "broker route %s failed for publication %s (%s): %s",
             target,
             publication.id,
-            publication.attempt_count + 1,
-            _dead_letter_after_attempts,
+            _this_attempt(publication),
             error_text(exc),
         )
         await _record_failure(publication, exc)
@@ -1556,6 +1573,10 @@ def _retry_schedule(publication: EventPublication) -> tuple[datetime, float] | N
         # the tz). Interpret naive as UTC instead of letting the naive/aware
         # subtraction below raise TypeError and kill the sweep.
         anchor = anchor.replace(tzinfo=UTC)
+    return anchor, _backoff_seconds(publication.attempt_count)
+
+
+def _backoff_seconds(attempts: int) -> float:
     # Cap the exponent BEFORE exponentiating. ``2.0 ** 1024`` overflows the
     # float range and raises OverflowError, and that raise escapes the whole
     # sweep cycle rather than skipping one row — a permanent head-of-line
@@ -1564,18 +1585,25 @@ def _retry_schedule(publication: EventPublication) -> tuple[datetime, float] | N
     # high enough for a row to keep accumulating attempts past 1024. 1023 is
     # the largest non-overflowing exponent and ``2.0 ** 1023`` already dwarfs
     # any finite backoff cap, so the min() below is unchanged.
-    exponent = min(publication.attempt_count - 1, _MAX_BACKOFF_EXPONENT)
-    return anchor, min(2.0**exponent, _max_retry_backoff_seconds)
+    return min(2.0 ** min(attempts - 1, _MAX_BACKOFF_EXPONENT), _max_retry_backoff_seconds)
+
+
+def _this_attempt(publication: EventPublication) -> str:
+    """The attempt that just failed, not recorded yet, and the latest time of the next one:
+    the first sweep after the backoff that finds the row older than the staleness threshold."""
+    attempt = publication.attempt_count + 1
+    wait = max(_backoff_seconds(attempt), _retry_stale_seconds) + _retry_interval_seconds
+    return attempt_note(attempt, _dead_letter_after_attempts, f"next try within {wait_text(wait)}")
 
 
 def _backoff_schedule() -> list[float]:
-    """``_retry_schedule``'s backoff after 1, 2, ... attempts, up to the first
+    """``_backoff_seconds`` after 1, 2, ... attempts, up to the first
     that reaches the cap (or 32 entries), for a store to skip rows still
     waiting. A row past the last entry is held to it, a wait no longer than
     its own, so the store never hides a due row."""
-    schedule = [min(1.0, _max_retry_backoff_seconds)]
+    schedule = [_backoff_seconds(1)]
     while schedule[-1] < _max_retry_backoff_seconds and len(schedule) < 32:
-        schedule.append(min(2.0 ** len(schedule), _max_retry_backoff_seconds))
+        schedule.append(_backoff_seconds(len(schedule) + 1))
     return schedule
 
 
@@ -2194,7 +2222,9 @@ async def shutdown() -> None:
 
     Everything in flight, a sweep's delivery and the after-commit ones, shares
     one ``_shutdown_grace_seconds`` to finish and is then cancelled. Its rows
-    are released uncharged.
+    are released uncharged. Python cannot stop the thread of a ``def`` listener:
+    it runs on after its row was released, and the process exits when it returns.
+    An ``async def`` listener that swallows the cancellation is waited for here.
 
     See ``_stop_retry_loop`` for how the loop is stopped.
     """
@@ -2526,17 +2556,17 @@ async def retry_all_dead_lettered() -> int:
     the peer's to deliver, and a row whose listener fails again goes back to
     the retry loop; both still count as resubmitted.
     """
-    return len([pub async for pub, _ in _retry_dead_lettered(await list_dead_lettered())])
+    outcomes = [o async for _, o in _retry_dead_lettered(await list_dead_lettered())]
+    return len(outcomes) - outcomes.count("not_found")
 
 
 async def _retry_dead_lettered(
     dead: list[EventPublication],
 ) -> AsyncIterator[tuple[EventPublication, ForceRetryOutcome]]:
-    """Reopen and deliver each of ``dead``, yielding every row with its outcome,
-    but for those that are no longer the caller's to retry (``_reopen``)."""
+    """Reopen and deliver each of ``dead``, yielding every row with its outcome:
+    ``"not_found"`` for one that is no longer the caller's to retry (``_reopen``)."""
     for pub in dead:
-        if await _reopen(pub):
-            yield pub, await _dispatch_resubmitted(pub)
+        yield pub, await _dispatch_resubmitted(pub) if await _reopen(pub) else "not_found"
 
 
 def _is_dead_lettered(publication: EventPublication) -> bool:
