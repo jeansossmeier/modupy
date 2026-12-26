@@ -76,6 +76,12 @@ class ClaimingStore(Protocol):
 
     Stores without this get the outbox plugin's non-claiming dispatch path
     (``find_incomplete`` + direct dispatch).
+
+    A store may add ``claim_publication(publication_id, *, owner,
+    lease_seconds)``, which claims the one row an operator retries and returns
+    it, or None when it is not free. A retry passes ``take_lapsed=True`` to one
+    that names that parameter: a claim whose lease lapsed is then taken over,
+    without charging the delivery it cut off.
     """
 
     async def claim_batch(

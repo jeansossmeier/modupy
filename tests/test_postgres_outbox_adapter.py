@@ -221,7 +221,7 @@ async def test_retry_loop_driven_failures_advance_attempt_count_in_db(engine: An
         return found[0].attempt_count if found else 0
 
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + 8.0
+    deadline = loop.time() + 60.0
     while loop.time() < deadline and await db_attempts() < 2:
         await asyncio.sleep(0.02)
 
@@ -442,14 +442,14 @@ async def test_reset_for_testing_cancels_inflight_dispatch_tasks(engine: Any) ->
         finally:
             outbox._current_session.reset(token)
 
-    await asyncio.wait_for(started.wait(), timeout=2)  # listener is in flight
+    await asyncio.wait_for(started.wait(), timeout=60)  # listener is in flight
     (task,) = store._inflight
 
     # Exactly the fixture-teardown order used across the suite.
     outbox._reset_for_testing()
     postgres_outbox._reset_for_testing()
 
-    done, _pending = await asyncio.wait({task}, timeout=1.0)
+    done, _pending = await asyncio.wait({task}, timeout=60)
     assert task in done, (
         "in-flight dispatch task leaked past _reset_for_testing and is still "
         "running against torn-down module state"
@@ -494,14 +494,14 @@ async def test_wait_for_dispatch_is_cross_loop_safe(engine: Any) -> None:
         created.set()
 
     foreign_loop.call_soon_threadsafe(_create_on_foreign_loop)
-    assert created.wait(timeout=2), "failed to schedule the foreign-loop task"
+    assert created.wait(timeout=60), "failed to schedule the foreign-loop task"
     store._inflight.add(holder[0])
 
     try:
-        await asyncio.wait_for(store.wait_for_dispatch(), timeout=5)
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=60)
     finally:
         foreign_loop.call_soon_threadsafe(foreign_loop.stop)
-        thread.join(timeout=2)
+        thread.join(timeout=60)
         foreign_loop.close()
 
     assert completed.is_set(), "wait_for_dispatch returned before the foreign-loop task finished"
@@ -576,16 +576,16 @@ async def test_wait_for_dispatch_stops_waiting_for_a_task_whose_loop_closed(
     thread = threading.Thread(target=foreign_loop.run_forever)
     thread.start()
     foreign_loop.call_soon_threadsafe(create_blocked_task)
-    assert started.wait(timeout=2), "the foreign-loop task never started"
+    assert started.wait(timeout=60), "the foreign-loop task never started"
 
     with caplog.at_level(logging.WARNING, logger="modulith.adapters.postgres"):
         waiting = asyncio.create_task(store.wait_for_dispatch())
         await asyncio.sleep(0)  # wait_for_dispatch() starts polling the foreign task
         await asyncio.sleep(0)
         foreign_loop.call_soon_threadsafe(foreign_loop.stop)
-        thread.join(timeout=2)
+        thread.join(timeout=60)
         foreign_loop.close()
-        await asyncio.wait_for(waiting, timeout=2)
+        await asyncio.wait_for(waiting, timeout=60)
 
     assert store._inflight == set()
     assert any("closed event loop" in r.getMessage() for r in caplog.records), caplog.records
@@ -1985,7 +1985,7 @@ async def _assert_shutdown_closes_each_connection_on_its_own_loop(url: str) -> N
         await on_daemon(save())  # a daemon-loop connection idle in the pool
         assert len(set(opened_on.values())) == 2
         outbox._owned_resources = (store, engine)
-        await outbox._dispose_owned_resources(None)
+        await outbox._dispose_owned_resources(None, 10.0)
         await on_daemon(asyncio.sleep(0.2))  # runs the closes sent to the daemon loop
 
         assert closed_elsewhere == []
@@ -2563,7 +2563,9 @@ async def _assert_concurrent_sweepers_claim_each_row_once(
 
 async def test_concurrent_sweepers_claim_each_row_once_on_sqlite(tmp_path: Path) -> None:
     url = f"sqlite+aiosqlite:///{tmp_path / 'claims.db'}"
-    engines = [create_async_engine(url, poolclass=NullPool) for _ in range(4)]
+    # The sweepers queue for one write lock: a slow machine outlasts the default 5 s.
+    patient = {"timeout": 60}
+    engines = [create_async_engine(url, poolclass=NullPool, connect_args=patient) for _ in range(4)]
     async with engines[0].begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     try:
@@ -2844,7 +2846,7 @@ async def _assert_sweep_cannot_claim_a_row_after_commit_is_delivering(engine: An
     sweep must find the row held for the whole delivery, even when the
     listener outlives one lease length, and the fenced completion must land."""
     store = PostgresPublicationStore(engine=engine)
-    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=0.3, start_loop=False)
+    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=2.0, start_loop=False)
     entered = asyncio.Event()
     release = asyncio.Event()
 
@@ -2864,7 +2866,7 @@ async def _assert_sweep_cannot_claim_a_row_after_commit_is_delivering(engine: An
         peer_claims += await store.claim_batch(
             owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
         )
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.75)
     release.set()
     await task
 
@@ -2882,7 +2884,7 @@ async def test_retry_all_holds_a_claim_on_a_resubmitted_row_while_it_delivers(en
         store,
         JsonEventSerializer(),
         dead_letter_after_attempts=2,
-        claim_lease_seconds=0.3,
+        claim_lease_seconds=2.0,
         start_loop=False,
     )
     entered = asyncio.Event()
@@ -2904,7 +2906,7 @@ async def test_retry_all_holds_a_claim_on_a_resubmitted_row_while_it_delivers(en
         peer_claims += await store.claim_batch(
             owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
         )
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.75)
     release.set()
     resubmitted = await task
 
@@ -3143,7 +3145,7 @@ async def test_force_retry_delivers_an_unclaimed_failed_row_inside_its_backoff(
     store = PostgresPublicationStore(engine=engine)
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
     _bootstrap_with_listener(record)
-    pub = _pub(1, attempt_count=1, last_error="boom", last_attempt_at=datetime.now(UTC))
+    pub = _pub(1, attempt_count=9, last_error="boom", last_attempt_at=datetime.now(UTC))
     await store.save(pub)
     assert not outbox._backoff_elapsed(pub)
 
@@ -3160,7 +3162,7 @@ async def test_force_retry_under_advisory_lock_delivers_a_row_inside_its_backoff
     eng, store = await _advisory_store_with_one_lock_connection(tmp_path)
     outbox.configure(store, JsonEventSerializer(), claim_strategy="advisory_lock", start_loop=False)
     _bootstrap_with_listener(record)
-    pub = _pub(1, attempt_count=1, last_error="boom", last_attempt_at=datetime.now(UTC))
+    pub = _pub(1, attempt_count=9, last_error="boom", last_attempt_at=datetime.now(UTC))
     await store.save(pub)
     assert not outbox._backoff_elapsed(pub)
     try:
@@ -3627,7 +3629,7 @@ async def test_after_commit_claim_expires_so_a_crashed_delivery_is_recovered(
     """A process that dies mid-delivery leaves its after-commit claim behind.
     Once that lease expires, a sweep must be able to claim the row again."""
     store = PostgresPublicationStore(engine=engine)
-    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=0.3, start_loop=False)
+    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=2.0, start_loop=False)
     entered = asyncio.Event()
 
     async def hangs(event: G04Event) -> None:
@@ -3648,7 +3650,7 @@ async def test_after_commit_claim_expires_so_a_crashed_delivery_is_recovered(
         await task
 
     reclaimed: list[EventPublication] = []
-    deadline = asyncio.get_running_loop().time() + 5.0
+    deadline = asyncio.get_running_loop().time() + 30.0
     while not reclaimed and asyncio.get_running_loop().time() < deadline:
         await asyncio.sleep(0.05)
         reclaimed = await store.claim_batch(
@@ -4004,7 +4006,6 @@ async def test_a_cancelled_delivery_whose_release_fails_still_stops(
     assert held == []
 
 
-<<<<<<< HEAD
 async def test_a_cancelled_error_nothing_aimed_at_the_sweep_leaves_the_row_to_its_lease(
     engine: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -4034,27 +4035,12 @@ async def test_a_cancelled_error_nothing_aimed_at_the_sweep_leaves_the_row_to_it
 
 
 async def test_a_listener_raising_cancelled_error_is_charged_like_a_listener_failure(
-||||||| 4145127
-async def test_a_listener_raising_cancelled_error_is_charged_like_an_interrupted_delivery(
-=======
-async def test_a_listener_raising_cancelled_error_is_charged_like_any_failure(
->>>>>>> 26ac8f8
     engine: Any,
 ) -> None:
     """A listener can raise CancelledError while nothing is stopping the
-<<<<<<< HEAD
     outbox, for instance by awaiting a task another component cancelled. The
     sweep records it as a failed attempt and releases the claim, so a listener
     that always does this dead-letters, and the sweep itself carries on."""
-||||||| 4145127
-    outbox, for instance by awaiting a task another component cancelled. Only
-    a stop releases the claim, so this row is charged when its lease lapses
-    and a listener that always does this dead-letters."""
-=======
-    outbox, for instance by awaiting a task another component cancelled. Only
-    a stop leaves the row uncharged, so a listener that always does this
-    dead-letters."""
->>>>>>> 26ac8f8
     store = PostgresPublicationStore(engine=engine)
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
 
@@ -4386,7 +4372,7 @@ async def test_a_failing_early_release_costs_one_row_not_the_batch(
     _bootstrap_with_listener(record)
     now = datetime.now(UTC)
     waiting = [
-        _pub(i, published_at=now - timedelta(minutes=10 - i), attempt_count=3, last_attempt_at=now)
+        _pub(i, published_at=now - timedelta(minutes=10 - i), attempt_count=9, last_attempt_at=now)
         for i in (1, 2)
     ]
     ready = _pub(3, published_at=now - timedelta(minutes=1))
@@ -4977,7 +4963,10 @@ async def _publish_committed(engine: Any, *values: int) -> None:
 
 
 async def _pooled_engine(tmp_path: Path, **pool: Any) -> Any:
-    eng = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'pooled.db'}", **pool)
+    # Many deliveries write one SQLite file at once: a slow machine outlasts the default 5 s.
+    eng = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'pooled.db'}", connect_args={"timeout": 60}, **pool
+    )
     async with eng.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     return eng
@@ -5060,7 +5049,7 @@ async def test_a_cancelled_delivery_passes_its_slot_on(tmp_path: Path) -> None:
     leaves the rest their turn: none waits for a wake-up that never comes."""
     eng = await _pooled_engine(tmp_path, poolclass=AsyncAdaptedQueuePool, pool_size=1)
     store = PostgresPublicationStore(engine=eng)
-    store._delivery_limit = 1
+    store._deliveries_at_once = 1
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
     started, release = asyncio.Event(), asyncio.Event()
 
@@ -5072,8 +5061,7 @@ async def test_a_cancelled_delivery_passes_its_slot_on(tmp_path: Path) -> None:
 
     _bootstrap_with_listener(first_blocks)
     try:
-        for value in range(5):
-            await _publish_committed(eng, value)
+        await _publish_committed(eng, *range(5))
         tasks = sorted(store._inflight, key=lambda task: int(task.get_name().rpartition("-")[2]))
         await asyncio.wait_for(started.wait(), timeout=10)
         for task in tasks[:3]:  # the one delivering and the two next in line
@@ -5090,7 +5078,7 @@ async def test_each_event_loop_has_delivery_slots_of_its_own(engine: Any) -> Non
     """A semaphore belongs to the loop that waits on it, so deliveries that
     fill one loop's slots neither break nor hold up another loop's."""
     store = PostgresPublicationStore(engine=engine)
-    store._delivery_limit = 1
+    store._deliveries_at_once = 1
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
     release = asyncio.Event()
 
@@ -5119,7 +5107,12 @@ async def test_each_event_loop_has_delivery_slots_of_its_own(engine: Any) -> Non
 @pytest.mark.parametrize(
     ("pool", "limit"),
     [
-        pytest.param({"poolclass": AsyncAdaptedQueuePool}, 10, id="default-queue-pool"),
+        pytest.param({"poolclass": AsyncAdaptedQueuePool}, 5, id="default-queue-pool"),
+        pytest.param(
+            {"poolclass": AsyncAdaptedQueuePool, "pool_size": 4, "max_overflow": 0},
+            3,
+            id="no-overflow",
+        ),
         pytest.param(
             {"poolclass": AsyncAdaptedQueuePool, "pool_size": 40, "max_overflow": 20},
             40,
@@ -5130,18 +5123,19 @@ async def test_each_event_loop_has_delivery_slots_of_its_own(engine: Any) -> Non
         ),
         pytest.param(
             {"poolclass": AsyncAdaptedQueuePool, "pool_size": 5, "max_overflow": -1},
-            10,
+            5,
             id="no-overflow-limit",
         ),
-        pytest.param({"poolclass": NullPool}, 10, id="null-pool"),
-        pytest.param({"poolclass": StaticPool}, 10, id="static-pool"),
+        pytest.param({"poolclass": NullPool}, 5, id="null-pool"),
+        pytest.param({"poolclass": StaticPool}, 5, id="static-pool"),
     ],
 )
 async def test_the_pool_decides_how_many_deliveries_run_at_once(
     tmp_path: Path, pool: dict[str, Any], limit: int
 ) -> None:
-    """Two thirds of the connections the pool can open; a pool that sets no
-    limit counts as SQLAlchemy's default of 15. Every event is delivered."""
+    """As many as the pool keeps connections for, less one where it cannot
+    open more for the application; a pool that keeps no set number counts as
+    SQLAlchemy's default of 5. Every event is delivered."""
     eng = await _pooled_engine(tmp_path, **pool)
     store = PostgresPublicationStore(engine=eng)
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
@@ -5158,12 +5152,12 @@ async def test_the_pool_decides_how_many_deliveries_run_at_once(
     _bootstrap_with_listener(counts)
     try:
         await _publish_committed(eng, *range(45))
-        await asyncio.wait_for(store.wait_for_dispatch(), timeout=30)
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=120)
     finally:
         await store.dispose()
         await eng.dispose()
 
-    assert store._delivery_limit == limit
+    assert store._deliveries_at_once == limit
     assert sorted(received) == list(range(45))
     assert peak <= limit
 

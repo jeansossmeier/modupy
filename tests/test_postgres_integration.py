@@ -371,4 +371,4 @@ async def test_a_listener_error_with_a_nul_byte_is_recorded(engine) -> None:
         await store.dispose()
 
     assert row is not None
-    assert (row.attempt_count, row.last_error) == (1, r"bad\x00byte")
+    assert (row.attempt_count, row.last_error) == (1, r"ValueError: bad\x00byte")

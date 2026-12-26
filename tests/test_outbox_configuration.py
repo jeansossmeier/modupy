@@ -114,22 +114,24 @@ def test_a_missing_sqlalchemy_names_the_install_command(monkeypatch: pytest.Monk
 
 
 @pytest.mark.parametrize(
-    "url",
+    ("url", "advice"),
     [
-        "app:hunter2@db/app",
-        "postgresql+asyncpg:/app:hunter2@db/app",
-        "postgresql+asyncpg://app:hunter2@db:port/app",
+        ("app:hunter2@db/app", ("postgresql+asyncpg://user:password@host:5432/database", "%40")),
+        (
+            "postgresql+asyncpg:/app:hunter2@db/app",
+            ("postgresql+asyncpg://user:password@host:5432/database", "%40"),
+        ),
+        ("postgresql+asyncpg://app:hunter2@db:port/app", ("its port is not a number",)),
     ],
 )
 def test_a_malformed_url_is_refused_without_repeating_it(
-    monkeypatch: pytest.MonkeyPatch, url: str
+    monkeypatch: pytest.MonkeyPatch, url: str, advice: tuple[str, ...]
 ) -> None:
     monkeypatch.setenv("MODULITH_OUTBOX_URL", url)
     with pytest.raises(ConfigurationError) as raised:
         _bootstrap(outbox="postgres")
     assert "MODULITH_OUTBOX_URL" in str(raised.value)
-    assert "postgresql+asyncpg://user:password@host:5432/database" in str(raised.value)
-    assert "%40" in str(raised.value)
+    assert all(text in str(raised.value) for text in advice)
     assert "hunter2" not in str(raised.value)
 
 

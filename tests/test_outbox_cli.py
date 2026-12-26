@@ -208,6 +208,16 @@ def test_retry_reports_a_listener_that_failed_again(shop: Shop) -> None:
     assert (row.attempt_count, row.completed_at, row.is_dead_lettered) == (1, None, False)
 
 
+def test_retry_of_an_unknown_id_says_so_once(shop: Shop, caplog: pytest.LogCaptureFixture) -> None:
+    shop.seed("o-1")
+    unknown = str(uuid4())
+
+    result = shop.outbox("retry", unknown)
+
+    assert result.exit_code == 1
+    assert (result.stderr + caplog.text).count(unknown) == 1
+
+
 def test_retry_reaches_an_event_that_died_under_a_lower_attempt_limit(shop: Shop) -> None:
     publication = shop.seed("o-1", attempt_count=3, last_error="boom", dead_letter_after_attempts=3)
     assert shop.row(publication).is_dead_lettered
@@ -333,7 +343,12 @@ def test_json_status_is_one_object_of_counts(shop: Shop) -> None:
     result = shop.outbox("status", "--json")
 
     assert result.exit_code == 0, result.stderr
-    assert _document(result) == {"incomplete": 1, "completed": 0, "dead_lettered": 1}
+    assert _document(result) == {
+        "incomplete": 1,
+        "completed": 0,
+        "dead_lettered": 1,
+        "no_listener": {},
+    }
 
 
 def test_json_lists_hold_one_object_per_publication(shop: Shop) -> None:
@@ -553,6 +568,7 @@ def test_an_unreachable_database_is_one_line_without_the_password(
 
 
 def test_doctor_reports_a_database_without_the_tables_in_one_line(shop: Shop) -> None:
+    (shop.root.parent / "shop.db").touch()  # an empty database; a missing file has its own answer
     result = shop.run("doctor")
 
     assert result.exit_code == 1, result.output

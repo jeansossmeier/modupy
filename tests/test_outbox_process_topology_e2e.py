@@ -15,21 +15,11 @@ server or container is needed.
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
-<<<<<<< HEAD
-import subprocess
-import sys
-from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
-||||||| 4145127
-from collections.abc import Sequence
-=======
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
->>>>>>> 26ac8f8
 from pathlib import Path
 from textwrap import dedent
 from uuid import uuid4
@@ -39,15 +29,8 @@ import pytest
 from sqlalchemy import insert, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from modulith import EventPublication
 from modulith.adapters.db_broker import DatabaseBroker
-<<<<<<< HEAD
-from modulith.adapters.postgres_outbox import Base, PostgresPublicationStore
-||||||| 4145127
-from modulith.adapters.postgres_outbox import Base
-=======
 from modulith.adapters.postgres_outbox import Base, EventPublicationRow
->>>>>>> 26ac8f8
 from modulith.supervisor import Supervisor, WorkerSpec
 
 from conftest import _free_port
@@ -234,224 +217,6 @@ async def test_transactional_publish_in_one_worker_is_stored_and_delivered_in_an
     assert [(listener.split(":")[0], bool(done)) for listener, done in rows] == [
         ("__modulith.broker_route__", True)
     ]
-<<<<<<< HEAD
-
-
-# A PEP 562 lazy loader of a package's submodules.
-_LAZY_LOADER = """
-    import importlib
-
-    def __getattr__(name):
-        try:
-            return importlib.import_module(f"{__name__}.{name}")
-        except ModuleNotFoundError:
-            raise AttributeError(name) from None
-"""
-
-# The orders package defines ``on_placed`` in a file only billing imports, so
-# billing's import registers it and billing's worker delivers it.
-_UNREGISTERED_APP_FILES = {
-    "obx/__init__.py": "",
-    "obx/contracts/__init__.py": """
-        from dataclasses import dataclass
-
-        from modulith import event
-
-        @event
-        @dataclass(frozen=True)
-        class Placed:
-            order_id: str
-    """,
-    "obx/orders/__init__.py": """
-        from fastapi import APIRouter
-
-        from obx.orders import lazy, legacy  # noqa: F401
-
-        router = APIRouter()
-
-        async def helper(event):
-            pass
-
-        class Svc:
-            async def on_paid(self, event):
-                pass
-    """,
-    "obx/orders/legacy.py": """
-        async def still_here(event):
-            pass
-    """,
-    # lazy is imported by the orders package, lazysrc by nothing.
-    "obx/orders/lazy/__init__.py": _LAZY_LOADER,
-    "obx/orders/lazy/plain.py": "async def on_ok(event):\n    pass\n",
-    "obx/orders/lazysrc/__init__.py": _LAZY_LOADER,
-    "obx/orders/lazysrc/plain.py": "async def on_ok(event):\n    pass\n",
-    "obx/orders/updater.py": """
-        def apply(row, values):
-            for key, value in values.items():
-                setattr(row, key, value)
-
-        async def on_kept(event):
-            pass
-    """,
-    "obx/orders/sub/__init__.py": "def helper(x):\n    setattr(x, 'a', 1)\n",
-    "obx/orders/sub/deep.py": "async def on_deep(event):\n    pass\n",
-    "obx/orders/handlers.py": """
-        from obx.contracts import Placed
-
-        async def on_placed(event: Placed) -> None:
-            raise RuntimeError("billing ran on_placed")
-    """,
-    "obx/orders/_manifest.py": """
-        from modulith import declare_module
-
-        declare_module(declared_dependencies=["contracts"])
-    """,
-    "obx/billing/__init__.py": """
-        from fastapi import APIRouter
-
-        from modulith import listener
-        from obx.orders.handlers import on_placed
-
-        router = APIRouter()
-        listener(on_placed)
-    """,
-    "obx/billing/_manifest.py": """
-        from modulith import declare_module
-
-        declare_module(declared_dependencies=["contracts", "orders"])
-    """,
-}
-
-# Listener id -> whether the orders worker reports its row as one no worker delivers.
-_UNREGISTERED_LISTENERS = {
-    "obx.orders.handlers.on_placed": False,
-    "obx.orders.handlers.on_gone": True,
-    "obx.orders.on_gone": True,
-    "obx.orders.nofile.on_x": True,
-    "obx.orders.helper": False,
-    "obx.orders:obx.orders.Svc.on_paid": False,
-    "obx.orders:obx.orders.Gone.on_paid": True,
-    "obx.orders.legacy.on_old": True,
-    "obx.orders.lazy.on_x": False,
-    "obx.orders.lazy.plain.on_ok": False,
-    "obx.orders.lazy.plain.on_gone": True,
-    "obx.orders.lazy.nofile.on_x": True,
-    "obx.orders.lazysrc.plain.on_ok": False,
-    "obx.orders.lazysrc.plain.on_gone": True,
-    "obx.orders.lazysrc.nofile.on_x": True,
-    "obx.orders.updater.on_kept": False,
-    "obx.orders.updater.on_gone": True,
-    "obx.orders.sub.deep.on_deep": False,
-    "obx.orders.sub.deep.on_gone": True,
-}
-
-
-async def test_a_worker_reports_the_rows_of_its_listeners_whose_code_is_gone(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The orders worker judged a function in a file it never imported by the
-    file's existence, so a function removed from ``handlers.py``, which only
-    billing imports, was reported by no worker, and it reported every
-    instance listener of its package, its class still there or not. A
-    package's lazy-loading ``__getattr__`` then hid every gone listener of
-    its submodules, and a ``setattr`` on any object hid a whole file's. It
-    now reports exactly the rows whose code is gone; billing reports none of
-    them, and ``modulith outbox status`` still lists every listener no module
-    registers."""
-    root = tmp_path / "app"
-    for relpath, source in _UNREGISTERED_APP_FILES.items():
-        path = root / relpath
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(dedent(source))
-    outbox_url = f"sqlite+aiosqlite:///{tmp_path / 'business.db'}"
-    broker_url = f"sqlite+aiosqlite:///{tmp_path / 'broker.db'}"
-    engine = create_async_engine(outbox_url)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    store = PostgresPublicationStore(engine=engine)
-    rows = {
-        listener: EventPublication(
-            id=uuid4(),
-            payload=b'{"order_id": "o-1"}',
-            event_type="obx.contracts.Placed",
-            listener=listener,
-            published_at=datetime.now(UTC) - timedelta(minutes=1),
-        )
-        for listener in _UNREGISTERED_LISTENERS
-    }
-    for publication in rows.values():
-        await store.save(publication)
-    await store.dispose()
-    broker = DatabaseBroker(url=broker_url)
-    await broker._ensure_schema()
-    await broker.close()
-
-    env = {
-        "PYTHONPATH": f"{root}{os.pathsep}{_REPO_ROOT}",
-        "MODULITH_OUTBOX": "postgres",
-        "MODULITH_OUTBOX_URL": outbox_url,
-        "MODULITH_BROKER": "database",
-        "MODULITH_BROKER_URL": broker_url,
-    }
-    specs = [
-        WorkerSpec(module_name=name, package="obx", port=_free_port(), env=dict(env))
-        for name in ("orders", "billing")
-    ]
-    supervisor = Supervisor(specs)
-    caplog.set_level(logging.INFO)
-
-    def warnings_of(worker: str) -> list[str]:
-        return [
-            r.getMessage()
-            for r in caplog.records
-            if r.getMessage().startswith(f"[{worker}]") and "does not register" in r.getMessage()
-        ]
-
-    async def charged_and_warned() -> bool:
-        async with engine.connect() as conn:
-            attempts = (
-                await conn.execute(
-                    text("SELECT attempt_count FROM event_publications WHERE id = :id"),
-                    {"id": rows["obx.orders.handlers.on_placed"].id.hex},
-                )
-            ).scalar()
-        return bool(attempts) and bool(warnings_of("orders"))
-
-    await supervisor.start()
-    try:
-        assert await _eventually(charged_and_warned, timeout=60.0)
-    finally:
-        await supervisor.stop()
-    await engine.dispose()
-
-    [warning] = warnings_of("orders")
-    named = warning.split("them: ", 1)[1].split(". Rows of", 1)[0]
-    reported = {entry.rsplit(" (", 1)[0] for entry in named.split(", ")}
-    assert reported == {lid for lid, gone in _UNREGISTERED_LISTENERS.items() if gone}
-    assert warnings_of("billing") == []
-    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
-
-    status = subprocess.run(
-        [sys.executable, "-m", "modulith", "outbox", "status"],
-        cwd=root,
-        env={
-            **os.environ,
-            "PYTHONPATH": env["PYTHONPATH"],
-            "MODULITH_PACKAGE": "obx",
-            "MODULITH_OUTBOX": "postgres",
-            "MODULITH_OUTBOX_URL": outbox_url,
-            "XDG_STATE_HOME": str(tmp_path / "state"),
-        },
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert status.returncode == 0, status.stderr
-    listed = status.stdout.split("no listener:", 1)[1]
-    for listener in _UNREGISTERED_LISTENERS:
-        assert (f"  {listener}: 1" in listed) is (listener != "obx.orders.handlers.on_placed")
-||||||| 4145127
-=======
 
 
 async def test_events_of_a_listener_gone_since_the_last_deploy_are_delivered_or_reported(
@@ -507,4 +272,3 @@ async def test_events_of_a_listener_gone_since_the_last_deploy_are_delivered_or_
             ("obx.payments.on_placed", True, 0),
             ("obx.payments.send_receipt", False, 0),
         }
->>>>>>> 26ac8f8

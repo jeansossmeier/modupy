@@ -779,6 +779,22 @@ def configure(
             "outbox claim_strategy='none': concurrent sweepers may double-dispatch "
             "the same publication; listeners must be idempotent"
         )
+    unfenced = claim_strategy == "none" or (
+        claim_strategy == "lease" and not hasattr(store, "claim_batch")
+    )
+    if (
+        unfenced
+        and completion_mode in ("delete", "archive")
+        and getattr(store, "record_attempt", None) is None
+    ):
+        logger.warning(
+            "outbox store %s has no record_attempt, so failed attempts are recorded with "
+            "save: with completion_mode=%r and no claim fencing, a duplicate delivery that "
+            "fails can insert again a row another sweeper delivered and removed, and that "
+            "row is delivered again until it dead-letters",
+            type(store).__name__,
+            completion_mode,
+        )
 
     resolved_dead_letter = _resolve_dead_letter_threshold(store, dead_letter_after_attempts)
 
@@ -1185,7 +1201,8 @@ async def _record_failure(publication: EventPublication, exc: BaseException) -> 
     Lease mode: fence the failure write with ``fail_claim`` when a claim
     token is present. A stale token means we lost the lease mid-dispatch —
     revert the in-memory attempt bump so we don't pretend the failure was
-    recorded, and leave the peer claimant alone.
+    recorded, and leave the peer claimant alone. An unclaimed row a peer
+    already completed or removed is left alone the same way.
     """
     assert _store is not None
     publication.attempt_count += 1
@@ -1204,8 +1221,8 @@ async def _record_failure(publication: EventPublication, exc: BaseException) -> 
         # Revert optimistic bump — the failure was not persisted.
         publication.attempt_count -= 1
         logger.warning(
-            "stale claim token on fail for publication %s — abandoning "
-            "(another sweeper owns this row)",
+            "failure of publication %s not recorded — abandoning (another "
+            "sweeper owns, completed or removed this row)",
             publication.id,
         )
         return
@@ -1215,16 +1232,23 @@ async def _record_failure(publication: EventPublication, exc: BaseException) -> 
 
 
 async def _persist_failure(publication: EventPublication) -> bool:
-    """Write the publication's attempt state; False when a held claim was lost.
+    """Write the publication's attempt state; False when a held claim was
+    lost, or the row was completed or removed elsewhere.
 
     A claimed row goes through the token-fenced ``fail_claim`` (which also
-    releases the claim); an unclaimed one through ``save``.
+    releases the claim); an unclaimed one through ``record_attempt`` when the
+    store has it, else ``save``. ``record_attempt`` never inserts: under
+    ``claim_strategy="none"`` a peer may have delivered the row and the delete
+    or archive completion removed it, and ``save`` would bring it back.
     """
     assert _store is not None
     token = publication.claim_token
     fail_claim = getattr(_store, "fail_claim", None) if token else None
     if token is not None and fail_claim is not None:
         return bool(await fail_claim(publication, token))
+    record_attempt = getattr(_store, "record_attempt", None)
+    if record_attempt is not None:
+        return bool(await record_attempt(publication))
     await _store.save(publication)
     return True
 
@@ -1336,72 +1360,73 @@ async def _dispatch_publication(publication: EventPublication) -> None:
             return
         pm = _rt._runtime.plugin_manager
 
-        in_listener = _rt._in_listener.set(True)
+        outcome: BaseException | None = None
         try:
-            if pm is not None:
-                pm.hook.modulith_on_listener_dispatch(
-                    event=event, listener_name=publication.listener, publication=publication
+            in_listener = _rt._in_listener.set(True)
+            try:
+                if pm is not None:
+                    pm.hook.modulith_on_listener_dispatch(
+                        event=event, listener_name=publication.listener, publication=publication
+                    )
+                await invoke_listener(handler, event)
+            except (Exception, asyncio.CancelledError) as exc:
+                outcome = exc
+                if isinstance(exc, asyncio.CancelledError) and _being_cancelled():
+                    raise
+                # The traceback once: a retry fails the same way, up to ten times.
+                logger.warning(
+                    "listener %s failed on %s (publication %s, attempt %d of %d): %s",
+                    publication.listener,
+                    publication.event_type,
+                    publication.id,
+                    publication.attempt_count + 1,
+                    _dead_letter_after_attempts,
+                    error_text(exc),
+                    exc_info=exc if publication.attempt_count == 0 else None,
                 )
-            await invoke_listener(handler, event)
-        except (Exception, asyncio.CancelledError) as exc:
-            if isinstance(exc, asyncio.CancelledError) and _being_cancelled():
-                raise
-            # The traceback once: a retry fails the same way, up to ten times.
-            logger.warning(
-                "listener %s failed on %s (publication %s, attempt %d of %d): %s",
-                publication.listener,
-                publication.event_type,
-                publication.id,
-                publication.attempt_count + 1,
-                _dead_letter_after_attempts,
-                error_text(exc),
-                exc_info=exc if publication.attempt_count == 0 else None,
-            )
-            await _record_failure(publication, exc)
-            if pm is not None:
-                pm.hook.modulith_on_listener_error(
-                    event=event,
-                    listener_name=publication.listener,
-                    publication=publication,
-                    exception=exc,
+                try:
+                    await _record_failure(publication, exc)
+                finally:
+                    if pm is not None:
+                        pm.hook.modulith_on_listener_error(
+                            event=event,
+                            listener_name=publication.listener,
+                            publication=publication,
+                            exception=exc,
+                        )
+                return
+            finally:
+                _rt._in_listener.reset(in_listener)
+
+            try:
+                await _complete(publication)
+            except Exception as exc:
+                # Completion-marking failed AFTER a successful delivery. Route it
+                # through _record_failure like a listener failure: otherwise the
+                # record stays at attempt_count == 0 forever, _backoff_elapsed
+                # treats it as immediately eligible on every sweep, and it can
+                # never dead-letter — unbounded duplicate listener invocations.
+                # The re-invocation this schedules is the documented at-least-once
+                # property #3; listeners must be idempotent.
+                logger.exception(
+                    "completion (%s) failed for publication %s after successful "
+                    "delivery — recording the attempt so backoff and dead-lettering "
+                    "still apply",
+                    _completion_mode,
+                    publication.id,
                 )
+                await _record_failure(publication, exc)
+        finally:
+            # Fires on every exit, a stop's cancel or a failing store write
+            # included, so the dispatch span always ends. It reports the
+            # listener's own outcome, not the completion write's.
+            if pm is not None:
                 pm.hook.modulith_on_listener_complete(
                     event=event,
                     listener_name=publication.listener,
                     publication=publication,
-                    exception=exc,
+                    exception=outcome,
                 )
-            return
-        finally:
-            _rt._in_listener.reset(in_listener)
-
-        try:
-            await _complete(publication)
-        except Exception as exc:
-            # Completion-marking failed AFTER a successful delivery. Route it
-            # through _record_failure like a listener failure: otherwise the
-            # record stays at attempt_count == 0 forever, _backoff_elapsed
-            # treats it as immediately eligible on every sweep, and it can
-            # never dead-letter — unbounded duplicate listener invocations.
-            # The re-invocation this schedules is the documented at-least-once
-            # property #3; listeners must be idempotent.
-            logger.exception(
-                "completion (%s) failed for publication %s after successful "
-                "delivery — recording the attempt so backoff and dead-lettering "
-                "still apply",
-                _completion_mode,
-                publication.id,
-            )
-            await _record_failure(publication, exc)
-        # The listener itself succeeded, so the dispatch/complete span pairing
-        # reports exception=None regardless of the completion write's outcome.
-        if pm is not None:
-            pm.hook.modulith_on_listener_complete(
-                event=event,
-                listener_name=publication.listener,
-                publication=publication,
-                exception=None,
-            )
     finally:
         with _inflight_lock:
             _inflight_ids.discard(publication.id)
@@ -1543,6 +1568,17 @@ def _retry_schedule(publication: EventPublication) -> tuple[datetime, float] | N
     return anchor, min(2.0**exponent, _max_retry_backoff_seconds)
 
 
+def _backoff_schedule() -> list[float]:
+    """``_retry_schedule``'s backoff after 1, 2, ... attempts, up to the first
+    that reaches the cap (or 32 entries), for a store to skip rows still
+    waiting. A row past the last entry is held to it, a wait no longer than
+    its own, so the store never hides a due row."""
+    schedule = [min(1.0, _max_retry_backoff_seconds)]
+    while schedule[-1] < _max_retry_backoff_seconds and len(schedule) < 32:
+        schedule.append(min(2.0 ** len(schedule), _max_retry_backoff_seconds))
+    return schedule
+
+
 def _backoff_elapsed(publication: EventPublication) -> bool:
     """True when enough time has passed since the last attempt to retry this record."""
     schedule = _retry_schedule(publication)
@@ -1598,8 +1634,13 @@ async def _sweep(older_than: timedelta) -> bool:
     return await _sweep_unclaimed(older_than, runtime_ready=runtime_ready)
 
 
-# The most rows a ``find_incomplete`` page of the SQL store holds.
+# The most rows a store whose ``find_incomplete`` takes no ``limit`` is expected
+# to return at a time.
 _PAGE_SIZE = 100
+
+
+def _full_page(pending: list[EventPublication]) -> bool:
+    return len(pending) >= min(_claim_batch_size, _PAGE_SIZE)
 
 
 def _moved_on(publication: EventPublication, attempts_before: int) -> bool:
@@ -1640,13 +1681,18 @@ def _hosted_listener_ids(*, runtime_ready: bool) -> frozenset[str] | None:
 
 
 async def _find_pending(older_than: timedelta, *, runtime_ready: bool) -> list[EventPublication]:
-    """``find_incomplete`` for this process's rows. A page of a store that does
-    not take ``listeners`` may hold only a sibling worker's, which the sweep skips."""
+    """``find_incomplete`` for this process's due rows, ``claim_batch_size`` at
+    most. A page of a store that does not take ``listeners`` or
+    ``backoff_seconds`` may hold only a sibling worker's rows, or rows still
+    waiting, which the sweep skips."""
     assert _store is not None
     return await _store.find_incomplete(
         older_than,
         **_optional_kwargs(
-            _store.find_incomplete, listeners=_hosted_listener_ids(runtime_ready=runtime_ready)
+            _store.find_incomplete,
+            listeners=_hosted_listener_ids(runtime_ready=runtime_ready),
+            limit=_claim_batch_size,
+            backoff_seconds=_backoff_schedule(),
         ),
     )
 
@@ -1669,7 +1715,7 @@ async def _sweep_unclaimed(older_than: timedelta, *, runtime_ready: bool) -> boo
         attempts = pub.attempt_count
         await _dispatch_publication(pub)
         progressed |= _moved_on(pub, attempts)
-    return progressed and len(pending) >= _PAGE_SIZE
+    return progressed and _full_page(pending)
 
 
 async def _renew_swept_claim(publication: EventPublication, lease_seconds: float) -> bool:
@@ -1714,10 +1760,10 @@ def _declared_parameters(func: Callable[..., Any]) -> frozenset[str]:
 
 def _optional_kwargs(method: Callable[..., Any], **candidates: Any) -> dict[str, Any]:
     """The keywords beyond the protocol's required ones that a store's
-    ``claim_batch`` or ``find_incomplete`` names as parameters (see
-    ``ClaimingStore`` and ``PublicationStore``). A signature is read once per
-    function, a ``**kwargs`` store receives none of them, and a candidate of
-    ``None`` is never passed."""
+    ``claim_batch``, ``claim_publication`` or ``find_incomplete`` names as
+    parameters (see ``ClaimingStore`` and ``PublicationStore``). A signature is
+    read once per function, a ``**kwargs`` store receives none of them, and a
+    candidate of ``None`` is never passed."""
     declared = _declared_parameters(getattr(method, "__func__", method))
     return {
         name: value for name, value in candidates.items() if name in declared and value is not None
@@ -1741,6 +1787,7 @@ async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> bool:
             claim_batch,
             exclude_ids=delivering,
             listeners=_hosted_listener_ids(runtime_ready=runtime_ready),
+            backoff_seconds=_backoff_schedule(),
         ),
     )
     if claimed and not runtime_ready:
@@ -1831,10 +1878,11 @@ async def _sweep_advisory(older_than: timedelta, *, runtime_ready: bool) -> bool
                 "to the next sweep",
                 pub.id,
             )
+            progressed = False  # give the lock pool the interval to recover
             break
     if skipped:
         logger.info("outbox sweep: skipped %d row(s) locked by another dispatcher", skipped)
-    return progressed and len(pending) >= _PAGE_SIZE
+    return progressed and _full_page(pending)
 
 
 async def _dispatch_under_advisory_lock(
@@ -2172,8 +2220,12 @@ async def _dispose_owned_resources(
     store, engine = owned
 
     async def dispose() -> None:
-        await store.dispose(timeout=drain_timeout)
+        # The engine before the store: until the store is disposed, its pool
+        # listeners close a connection another loop opened (publish_sync()'s)
+        # on that loop.
+        await store._drain(drain_timeout)
         await engine.dispose()
+        await store.dispose(timeout=0.0)
 
     if task_loop is None or task_loop is asyncio.get_running_loop():
         await dispose()
@@ -2306,6 +2358,36 @@ async def status() -> dict[str, int]:
     return {"incomplete": incomplete, "completed": completed, "dead_lettered": dead}
 
 
+async def unknown_listeners() -> dict[str, int] | None:
+    """Pending publications per listener id that no listener registered in
+    this process has; None when this process cannot tell.
+
+    A process-per-module worker's sweep asks only for its own listeners'
+    rows, so a row naming a listener no module registers any more (renamed
+    without ``renamed_listeners``, removed, or of a dropped module) is never
+    delivered or charged, and never dead-letters. Counted only when this
+    process imported every module (bootstrapped with ``auto_discover`` on and
+    hosting no module, as the CLI is) and the store has
+    ``count_unknown_listeners``; otherwise None. Incomplete publications
+    include them; dead-lettered rows are left out. A listener registered after
+    import, such as in the app's lifespan, which the CLI never runs, counts
+    here too, although the app delivers its rows.
+    """
+    from .. import runtime as _rt
+
+    rt = _rt._runtime
+    counter = getattr(_store, "count_unknown_listeners", None)
+    if (
+        counter is None
+        or rt.event_bus is None
+        or rt._hosted_module is not None
+        or rt.config is None
+        or not rt.config.auto_discover
+    ):
+        return None
+    return dict(await counter(_local_listener_ids()))
+
+
 async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
     """Immediately retry a specific publication, bypassing backoff.
 
@@ -2314,9 +2396,9 @@ async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
     row first gets a fresh attempt budget. Returns ``"retried"`` once the row
     was delivered here, ``"failed"`` when the delivery ran here and failed
     again (the retry loop goes on with it), ``"held"`` when another dispatcher
-    holds its claim or lock (or the lock pool had no free connection) and the
-    row was left to it, and ``"not_found"`` for an unknown or already completed
-    id.
+    holds its live claim or its lock (or the lock pool had no free connection)
+    or another retry took the dead letter first, and the row was left to it,
+    and ``"not_found"`` for an unknown or already completed id.
 
     Uses the store's ``find_by_id`` capability (a direct point lookup) when
     available: ``find_incomplete``/``find_dead_lettered`` are both capped
@@ -2326,6 +2408,8 @@ async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
     bounded scan.
     """
     _, outcome = await _force_retry(publication_id)
+    if outcome == "not_found":
+        logger.warning("force_retry: publication %s not found or already complete", publication_id)
     return outcome
 
 
@@ -2345,10 +2429,9 @@ async def _force_retry(
         candidates += await list_dead_lettered()
         pub = next((c for c in candidates if c.id == publication_id), None)
     if pub is None:
-        logger.warning("force_retry: publication %s not found or already complete", publication_id)
         return None, "not_found"
-    if _is_dead_lettered(pub):
-        await _reopen(pub)
+    if _is_dead_lettered(pub) and not await _reopen(pub):
+        return pub, "held"
     return pub, await _dispatch_resubmitted(pub)
 
 
@@ -2388,7 +2471,7 @@ async def list_dead_lettered() -> list[EventPublication]:
         pubs = await _store.find_incomplete(timedelta(0))
         return [p for p in pubs if p.attempt_count >= _dead_letter_after_attempts]
     results: list[EventPublication] = []
-    after: tuple[datetime, UUID] | None = None
+    after: tuple[datetime | None, UUID] | None = None
     page_size = 100
     while True:
         try:
@@ -2401,7 +2484,6 @@ async def list_dead_lettered() -> list[EventPublication]:
         if len(page) < page_size:
             break
         last = page[-1]
-        assert last.published_at is not None
         after = (last.published_at, last.id)
     return results
 
@@ -2418,7 +2500,7 @@ async def list_failing() -> list[EventPublication]:
     if finder is None:
         raise NotImplementedError(f"{type(_store).__name__} does not implement find_failing")
     results: list[EventPublication] = []
-    after: tuple[datetime, UUID] | None = None
+    after: tuple[datetime | None, UUID] | None = None
     page_size = 100
     while True:
         page = await finder(after=after, limit=page_size)
@@ -2426,17 +2508,17 @@ async def list_failing() -> list[EventPublication]:
         if len(page) < page_size:
             return results
         last = page[-1]
-        assert last.published_at is not None
         after = (last.published_at, last.id)
 
 
 async def retry_all_dead_lettered() -> int:
     """Resubmit every dead-lettered publication with a fresh retry budget.
 
-    Each record's ``attempt_count``/``last_error`` is reset and re-saved before
+    Each record's ``attempt_count``/``last_error`` is reset before
     dispatch, so a transient failure that exhausted the budget gets a clean
     start rather than immediately re-dead-lettering. Returns the number of
-    publications resubmitted.
+    publications resubmitted. A row another retry reopened first is left to
+    it and not counted.
 
     Each reopened row is delivered under the fence the configured claim
     strategy gives a sweep (``_dispatch_resubmitted``), so a sweep in another
@@ -2450,10 +2532,11 @@ async def retry_all_dead_lettered() -> int:
 async def _retry_dead_lettered(
     dead: list[EventPublication],
 ) -> AsyncIterator[tuple[EventPublication, ForceRetryOutcome]]:
-    """Reopen and deliver each of ``dead``, yielding every row with its outcome."""
+    """Reopen and deliver each of ``dead``, yielding every row with its outcome,
+    but for those that are no longer the caller's to retry (``_reopen``)."""
     for pub in dead:
-        await _reopen(pub)
-        yield pub, await _dispatch_resubmitted(pub)
+        if await _reopen(pub):
+            yield pub, await _dispatch_resubmitted(pub)
 
 
 def _is_dead_lettered(publication: EventPublication) -> bool:
@@ -2462,13 +2545,24 @@ def _is_dead_lettered(publication: EventPublication) -> bool:
     return publication.is_dead_lettered or publication.attempt_count >= _dead_letter_after_attempts
 
 
-async def _reopen(publication: EventPublication) -> None:
-    """Give a dead-lettered row a fresh retry budget and save it."""
+async def _reopen(publication: EventPublication) -> bool:
+    """Give a dead-lettered row a fresh retry budget. False when it is no
+    longer the caller's to retry: another retry reopened it first, a peer
+    still delivers it, or it has been delivered since.
+
+    Goes through the store's ``reopen(publication_id)`` when it has one:
+    ``save`` would insert a row the delete or archive completion removed, and
+    have it delivered again."""
     assert _store is not None
+    reopen = getattr(_store, "reopen", None)
+    if reopen is not None and not await reopen(publication.id):
+        return False
     publication.attempt_count = 0
     publication.last_error = None
     publication.is_dead_lettered = False
-    await _store.save(publication)
+    if reopen is None:
+        await _store.save(publication)
+    return True
 
 
 async def _dispatch_resubmitted(publication: EventPublication) -> ForceRetryOutcome:
@@ -2479,7 +2573,8 @@ async def _dispatch_resubmitted(publication: EventPublication) -> ForceRetryOutc
     it is complete, ``"failed"`` that ``last_error`` holds the reason (or the log
     does, for a broker that was full), and ``"held"`` that nothing was attempted
     here, because a peer holds its claim or lock, or no lock connection was free.
-    The retry backoff does not apply.
+    The retry backoff does not apply, and a claim whose lease lapsed is taken
+    over without charging the delivery it cut off.
     """
     last_attempt = publication.last_attempt_at
     await _attempt_resubmitted(publication)
@@ -2492,8 +2587,12 @@ async def _attempt_resubmitted(publication: EventPublication) -> None:
     assert _store is not None
     store_any: Any = _store
     if _claim_strategy == "lease" and hasattr(_store, "claim_publication"):
-        claimed = await store_any.claim_publication(
-            publication.id, owner=_claim_owner, lease_seconds=_claim_lease_seconds
+        claim = store_any.claim_publication
+        claimed = await claim(
+            publication.id,
+            owner=_claim_owner,
+            lease_seconds=_claim_lease_seconds,
+            **_optional_kwargs(claim, take_lapsed=True),
         )
         if claimed is not None:
             await _dispatch_with_lease_renewal(claimed)
@@ -2585,4 +2684,5 @@ __all__ = [
     "status",
     "transaction",
     "unbind_session",
+    "unknown_listeners",
 ]

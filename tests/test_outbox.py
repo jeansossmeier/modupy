@@ -55,7 +55,7 @@ from modulith.adapters.shm_broker import ShmBroker
 from modulith.builtin import outbox
 from modulith.config import ConfigurationError
 from modulith.runtime import _PUBLISHER_MODULE_HEADER, _runtime, _set_journal_mode_wal
-from modulith.serializers import JsonEventSerializer
+from modulith.serializers import DEFAULT_MAX_PAYLOAD_BYTES, JsonEventSerializer
 
 # ---------------------------------------------------------------------------
 # Module-scope event + handlers (module scope so the serializer can resolve
@@ -3464,6 +3464,31 @@ async def test_persist_accepts_an_event_exactly_at_max_payload_bytes(tmp_path: P
 
 
 @pytest.mark.asyncio
+async def test_an_event_of_a_custom_serializer_is_not_held_to_max_payload_bytes(
+    tmp_path: Path,
+) -> None:
+    class Padded:
+        def serialize(self, event: Any) -> bytes:
+            return str(event.value).rjust(DEFAULT_MAX_PAYLOAD_BYTES + 1).encode()
+
+        def deserialize(self, data: bytes, event_type: str) -> OutboxEvent:
+            return OutboxEvent(value=int(data))
+
+    _bootstrap_with_listener(record)
+    engine, store = await _sqlite_outbox(tmp_path)
+    outbox._serializer = Padded()
+    try:
+        await _persist_in_session(engine, lambda: publish(OutboxEvent(value=1)))
+        await store.wait_for_dispatch()
+
+        assert received == [1]
+        assert await _stored_rows(engine) == [(f"{__name__}.record", True)]
+    finally:
+        await store.dispose()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_persist_broker_route_rejects_an_event_over_max_payload_bytes_before_saving(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4431,29 +4456,33 @@ def test_an_outbox_url_without_sqlalchemy_names_the_extra_to_install(
 ) -> None:
     """Every command died with a traceback ending in ModuleNotFoundError."""
     _bootstrap_postgres_outbox_url_without_discovery(tmp_path)
-    monkeypatch.setitem(sys.modules, "sqlalchemy", None)
+    for name in [n for n in sys.modules if n.partition(".")[0] == "sqlalchemy"]:
+        monkeypatch.setitem(sys.modules, name, None)
 
     with pytest.raises(ConfigurationError) as error:
         _runtime.bind_configured_outbox()
 
     assert str(error.value) == (
-        "outbox_url is set, but SQLAlchemy is not installed. Install 'modupy[postgres]', "
-        "or 'modupy[database]' for MySQL and SQLite."
+        "the outbox needs SQLAlchemy with asyncio support, which is not installed. "
+        "Run: pip install 'modupy[database]'"
     )
 
 
-def test_an_unusable_outbox_url_error_shows_a_url_for_sqlite_too() -> None:
-    _runtime.configure(
-        package="outboxtest",
-        auto_discover=False,
-        outbox="postgres",
-        outbox_url="nosuchdialect:///./app.db",
-    )
+@pytest.mark.parametrize(
+    ("url", "reason", "advised"),
+    [
+        ("nosuchdialect:///./app.db", "which SQLAlchemy does not know", "postgresql+asyncpg://"),
+        ("sqlite:///./app.db", "a synchronous driver", "sqlite+aiosqlite://"),
+    ],
+)
+def test_an_unusable_outbox_url_error_names_a_url_that_works(
+    url: str, reason: str, advised: str
+) -> None:
+    _runtime.configure(package="outboxtest", auto_discover=False, outbox="postgres", outbox_url=url)
     _runtime.ensure_bootstrapped()
-    with pytest.raises(ConfigurationError, match="cannot be used") as error:
+    with pytest.raises(ConfigurationError, match=reason) as error:
         _runtime.bind_configured_outbox()
-    assert "postgresql+asyncpg://..." in str(error.value)
-    assert "sqlite+aiosqlite:///./app.db" in str(error.value)
+    assert f"Use {advised}" in str(error.value)
 
 
 def test_a_missing_store_warning_asks_for_the_url_that_binds_one(
@@ -4473,7 +4502,7 @@ def test_a_missing_store_warning_asks_for_the_url_that_binds_one(
         asyncio.run(scenario())
 
     (message,) = [m for m in _modulith_warnings(caplog) if "no outbox store is bound" in m]
-    assert "Set outbox_url in [tool.modulith] (or MODULITH_OUTBOX_URL)" in message
+    assert "set [tool.modulith].outbox_url (or MODULITH_OUTBOX_URL)" in message
     assert "auto_discover" not in message
 
 
@@ -4502,6 +4531,11 @@ def test_publish_past_a_configured_outbox_warns_once_and_names_the_event(
         outbox.configure(StubStore(), JsonEventSerializer(allowed_event_types=[OutboxEvent]))
     assert outbox._store is not None
 
+    async def on_event(event: OutboxEvent) -> None: ...
+
+    assert _runtime.event_bus is not None
+    _runtime.event_bus.register(OutboxEvent, on_event)
+
     async def scenario() -> None:
         await publish(OutboxEvent(1))
         await publish(OutboxEvent(2))
@@ -4511,8 +4545,9 @@ def test_publish_past_a_configured_outbox_warns_once_and_names_the_event(
         asyncio.run(scenario())
 
     (message,) = _modulith_warnings(caplog)
-    assert message.startswith("OutboxEvent was published with no session bound")
-    assert "outbox.bind_session(session)" in message
+    assert "test_outbox.OutboxEvent was not saved in the outbox" in message
+    assert "with no session bound" in message
+    assert "transaction(session_maker)" in message
 
 
 def test_publish_with_a_bound_session_and_the_memory_outbox_does_not_warn(
@@ -4617,7 +4652,7 @@ async def test_a_full_shm_store_hands_a_swept_route_claim_back_uncharged(tmp_pat
         assert publication.id not in store.claims
         assert store.rows[publication.id].attempt_count == 0
         # A retry finds the store full as well: nothing is delivered or charged.
-        assert await outbox.force_retry(publication.id) == "held"
+        assert await outbox.force_retry(publication.id) == "failed"
         assert store.rows[publication.id].attempt_count == 0
     finally:
         await shm.close()
