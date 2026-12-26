@@ -473,6 +473,18 @@ def test_a_union_is_recorded_the_same_on_every_python_version(shop) -> None:
     ]
 
 
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="the name would stop the import")
+def test_an_event_with_an_annotation_that_does_not_resolve_is_recorded(shop) -> None:
+    shop.record(
+        "from modulith import event\n\n\n@event\nclass Placed:\n"
+        "    def __init__(self, order_id: str, debug: Missing = None) -> None:\n"
+        "        self.order_id, self.debug = order_id, debug\n"
+    )
+
+    assert '"debug": ' in RECORD.read_text(encoding="utf-8")
+    assert shop.run("verify").exit_code == 0
+
+
 def test_events_of_a_test_suite_are_not_recorded(shop, tmp_path: Path) -> None:
     tests = tmp_path / "fakeapp" / "orders" / "tests"
     tests.mkdir()
