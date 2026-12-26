@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from modulith import event, listener
+from modulith import bootstrap, event, listener
 from modulith.decorators import configure
 from modulith.testing import ModulithTestApp, Scenario
 
@@ -170,6 +170,7 @@ def test_within_publish_trigger_respects_seconds_budget(scenario):
     async def stall(evt: SlowTrigger) -> None:
         await asyncio.sleep(5)
 
+    bootstrap()  # else the first publish does it, inside the time measured
     start = time.monotonic()
     with pytest.raises(AssertionError, match="not seen within"):
         scenario.publish(SlowTrigger(n=1)).expect_event(NeverSeen).within(seconds=0.3)
