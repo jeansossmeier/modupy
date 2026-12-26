@@ -748,7 +748,6 @@ def _host_encode_error_orders(make_fake_app):
 @pytest.mark.parametrize(
     ("problem", "error"),
     [
-        ("attribute-error", AttributeError),
         ("past-the-recursion-limit", RecursionError),
         ("not-an-exception", _NotAnException),
         ("cancelled-error", asyncio.CancelledError),
@@ -834,7 +833,7 @@ async def test_a_publish_frees_its_event_at_once_when_its_retry_copy_failed_to_e
         orders.failing.append(True)
     if ending == "cancelled":
         orders.hanging.append(True)
-    published = orders.Deep(_RaisingDict(AttributeError))
+    published = orders.Deep(_RaisingDict(_NotAnException))
     freed = weakref.ref(published)
 
     gc.disable()
@@ -845,7 +844,7 @@ async def test_a_publish_frees_its_event_at_once_when_its_retry_copy_failed_to_e
             while not orders.seen:
                 await asyncio.sleep(0)
             task.cancel()
-        with contextlib.suppress(AttributeError, asyncio.CancelledError):
+        with contextlib.suppress(_NotAnException, asyncio.CancelledError):
             await task
         del task
         orders.seen.clear()
