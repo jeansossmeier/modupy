@@ -282,6 +282,12 @@ def quiet_uvicorn_lifecycle() -> None:
     install_filter_once("uvicorn.error", DebugFilter(_UVICORN_LIFECYCLE))
 
 
+def _quiet_consumer_starts() -> None:
+    """Take the line each broker's consumer logs when it starts down to DEBUG."""
+    for name in ("modulith.consumer", "modulith.adapters.db", "modulith.adapters.shm"):
+        install_filter_once(name, DebugFilter(r"(%s )?consumer %r \(group %r\) subscribed to %d "))
+
+
 # How long a worker whose supervisor died gets to finish the shutdown the
 # parent-death SIGTERM started before it exits hard: what the supervisor's own
 # stop() waits by default before it SIGKILLs a worker.
@@ -441,6 +447,7 @@ def create_app() -> FastAPI:
         # The command that started it and the proxy's access line have said all this.
         _mute_broker_default_announcements()
         quiet_uvicorn_lifecycle()
+        _quiet_consumer_starts()
         install_filter_once("uvicorn.access", DebugFilter())
 
     try:
