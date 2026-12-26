@@ -259,6 +259,27 @@ def test_render_manifests_readiness_and_liveness_probes() -> None:
     assert container["livenessProbe"]["tcpSocket"]["port"] == 8000
 
 
+def test_a_pod_goes_on_serving_before_it_stops_and_has_the_time_for_both(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Requests still reach a pod for some seconds after it is told to stop."""
+    text = render_manifests(_cfg(), _two_module_specs(), image="shop:dev")
+    env = _container_env(text)
+    for deployment in _docs_by_kind(text)["Deployment"]:
+        pod = deployment["spec"]["template"]["spec"]
+        [container] = pod["containers"]
+        interpreter, option, code = container["lifecycle"]["preStop"]["exec"]["command"]
+        # What starts the worker is the one program every image has.
+        assert (interpreter, option) == (container["command"][0], "-c")
+        waited: list[float] = []
+        monkeypatch.setattr("time.sleep", waited.append)
+        exec(code, {})
+        assert waited == [5]
+        graceful = int(str(env["UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN"]))
+        # What is left is for the consumer and the outbox to finish.
+        assert pod["terminationGracePeriodSeconds"] == 5 + graceful + 10
+
+
 def test_render_manifests_omits_resources() -> None:
     text = render_manifests(_cfg(), _two_module_specs(), image="shop:dev")
 

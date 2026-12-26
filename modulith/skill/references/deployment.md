@@ -179,7 +179,7 @@ It writes, into one YAML file:
 
 - one **Deployment** and one **Service** per module (`myapp-orders`, `myapp-payments`, ...), with `replicas` from `[tool.modulith.workers]`. `own_process` is ignored: every module gets its own Deployment;
 - one **Ingress** (`myapp-ingress`) routing `/<module>` to each Service;
-- each container keeps idle connections open for 620 s (`UVICORN_TIMEOUT_KEEP_ALIVE`), which must be longer than the ingress does or some requests get a 502, and gives open requests 20 s to finish when it stops (`UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN`; raise it together with `terminationGracePeriodSeconds`);
+- each container keeps idle connections open for 620 s (`UVICORN_TIMEOUT_KEEP_ALIVE`), which must be longer than the ingress does or some requests get a 502, and when it stops goes on serving for 5 s (a `preStop` hook, while the ingress and the nodes take the pod off their lists), then gives open requests 20 s to finish (`UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN`; raise it together with `terminationGracePeriodSeconds`, which is 35). The hook runs `python`, so it must be on the image's `PATH`;
 - each container runs `python -m uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE`, `MODULITH_APP_PACKAGE`, `MODULITH_TOPOLOGY`, `MODULITH_BROKER`, `MODULITH_CONTRACTS_MODULE`, the non-secret broker options and, when you set them, `MODULITH_OUTBOX` and the other settings a pod reads as environment variables. Settings from the environment you run the command in count as well as those in `pyproject.toml`;
 - probes on each pod: readiness `GET /health`, liveness a TCP check. There is no supervisor, no proxy and no `/_modulith/*` in this layout.
 

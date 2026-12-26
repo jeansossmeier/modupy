@@ -1342,9 +1342,10 @@ Each Deployment's `replicas` comes from that module's
 `[tool.modulith.workers]` count. Containers run
 `python -m uvicorn modulith._worker:create_app --factory --host 0.0.0.0
 --port <port>`. `UVICORN_TIMEOUT_KEEP_ALIVE=620` keeps idle connections open
-longer than the ingress does, and `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN=20` ends
-the requests still open 20 s after the signal to stop (see
-[Graceful Shutdown](#graceful-shutdown)).
+longer than the ingress does. When a pod stops, a `preStop` hook lets it serve
+5 s longer, `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN=20` then ends the requests still
+open after 20 s, and `terminationGracePeriodSeconds: 35` leaves the rest to the
+consumer and the outbox (see [Graceful Shutdown](#graceful-shutdown)).
 The manifest sets module, package, topology, broker, and
 `MODULITH_CONTRACTS_MODULE` explicitly, and `MODULITH_OUTBOX`,
 `MODULITH_SUBSCRIPTION_SOURCE`, `MODULITH_PRODUCTION`, `MODULITH_OBSERVABILITY`,
@@ -2089,14 +2090,30 @@ other targets, then names the target and its groups in an error and exits 1.
 
 ### Graceful Shutdown
 
-In Kubernetes:
+In Kubernetes, a pod that is told to stop keeps getting new requests for a few
+seconds, until the ingress and every node have taken it off their lists. Let it
+go on serving for that long before the signal reaches it, or those requests
+fail:
 
 ```yaml
-lifecycle:
-  preStop:
-    exec:
-      command: ["/bin/sh", "-c", "sleep 5"]  # wait for in-flight requests
+spec:
+  terminationGracePeriodSeconds: 35  # 5 to go on serving, 20 for open requests, 10 to stop
+  containers:
+    - name: app
+      lifecycle:
+        preStop:
+          exec:
+            command: ["python", "-c", "import time; time.sleep(5)"]
 ```
+
+The manifests from `modulith k8s-manifest` contain this; add it to a Deployment
+you write yourself. The hook runs in the container, and `python` is the one
+program every image that runs modupy has on its `PATH`, the `python:*-slim`
+images above and the one `modulith extract` writes included. An image that has
+it elsewhere, in a virtual environment say, needs the full path there: a hook
+that cannot run is skipped with a `FailedPreStopHook` event, and the pod stops at
+once as it did without one. From Kubernetes 1.30 on, `preStop: {sleep: {seconds:
+5}}` does the same without a program.
 
 Consumer shutdown is bounded: a poll task whose cancellation is absorbed (a
 driver that never finishes closing a cancelled connection) is cancelled again
@@ -2139,7 +2156,7 @@ A single process started with `modulith run` or `modulith dev` is uvicorn: after
 
 A database or SHM consumer's worst-case stop (41 s) is longer than that 30 s window, so SIGKILL can cut a slow stop short. The messages the consumer still held then come back through the reclaim described under [Recovering from Broker Failure](#recovering-from-broker-failure): after `reclaim_stale_seconds` on the database and SHM brokers, after `reclaim_min_idle_ms` on Redis.
 
-In Kubernetes the pod's `terminationGracePeriodSeconds` takes the place of the supervisor's 30 s window. The generated manifests leave it at Kubernetes's default of 30 s, and that window also covers a `preStop` hook such as the one above. Raise it above the `preStop` sleep plus the longest your in-flight requests, after-commit deliveries and consumer stop (up to 20 s on Redis, 41 s on the database broker) need, if you want stops to finish instead of relying on that reclaim. For requests longer than 20 s, raise `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` in the manifest as well.
+In Kubernetes the pod's `terminationGracePeriodSeconds` takes the place of the supervisor's 30 s window. It starts with the `preStop` hook, so the 35 s of the generated manifests are 5 s of the hook, up to 20 s for open requests and 10 s for the consumer and the outbox, and Kubernetes's own default of 30 s leaves 5 s less. Raise it above the `preStop` sleep plus the longest your in-flight requests, after-commit deliveries and consumer stop (up to 20 s on Redis, 41 s on the database broker) need, if you want stops to finish instead of relying on that reclaim. For requests longer than 20 s, raise `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` in the manifest by the same number of seconds.
 
 Windows has no signal delivery on `subprocess.Popen` (`terminate()`
 is an immediate `TerminateProcess`, with no softer step for a worker's
