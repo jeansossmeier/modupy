@@ -188,6 +188,7 @@ OUTCOMES: dict[outbox.ForceRetryOutcome, str] = {
     "retried": "delivered",
     "failed": "failed",
     "held": "not_attempted",
+    "not_found": "not_attempted",
 }
 
 
@@ -233,4 +234,6 @@ def outcome_text(publication: EventPublication, outcome: outbox.ForceRetryOutcom
         return "delivered"
     if outcome == "held":
         return "not attempted: another process holds it and delivers it"
+    if outcome == "not_found":
+        return "not attempted: another process has already retried it"
     return f"failed again: {publication.last_error or 'the log above says why'}"

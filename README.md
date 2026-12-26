@@ -568,7 +568,6 @@ modulith migrate   # creates the outbox tables in that database
 ```
 
 If your app has its own Alembic migrations, `--autogenerate` leaves these tables alone.
-Before Alembic 1.18, add `import modulith` to your `env.py` first, or it drops them together with every undelivered event.
 
 Your tables stay yours. A module that has none yet starts with a model and a sessionmaker:
 

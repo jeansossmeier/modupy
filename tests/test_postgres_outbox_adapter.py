@@ -1300,21 +1300,89 @@ async def test_retry_all_leaves_a_row_a_peer_claimed_to_that_peer(engine: Any) -
     outbox.configure(store, JsonEventSerializer(), dead_letter_after_attempts=2, start_loop=False)
     _bootstrap_with_listener(record)
     await store.save(_pub(1, attempt_count=2, last_error="boom"))
-    real_save = store.save
+    real_reopen = store.reopen
 
-    async def save_then_peer_claims(publication: EventPublication) -> None:
-        await real_save(publication)
+    async def reopen_then_peer_claims(publication_id: UUID) -> bool:
+        reopened = await real_reopen(publication_id)
         await store.claim_batch(
             owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
         )
+        return reopened
 
-    store.save = save_then_peer_claims  # type: ignore[method-assign]
+    store.reopen = reopen_then_peer_claims  # type: ignore[method-assign]
 
     resubmitted = await outbox.retry_all_dead_lettered()
 
     assert resubmitted == 1
     assert received == []
     assert await _completed_rows(engine) == 0
+
+
+async def _assert_a_dead_letter_retried_elsewhere_is_delivered_once(
+    engine: Any, completion_mode: str, claim_strategy: str = "lease"
+) -> None:
+    """``--retry-all`` works through a list it read at the start. While its first
+    event is delivered, somebody else retries the second one, and under
+    ``delete`` and ``archive`` that row is gone when its turn comes."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(
+        store,
+        JsonEventSerializer(),
+        completion_mode=completion_mode,
+        claim_strategy=claim_strategy,
+        start_loop=False,
+    )
+    now = datetime.now(UTC)
+
+    async def handler(event: G04Event) -> None:
+        received.append(event.value)
+        if event.value == 1:
+            assert await outbox.force_retry(second.id) == "retried"
+
+    _bootstrap_with_listener(handler)
+    first = _pub(1, handler, attempt_count=10, published_at=now - timedelta(seconds=9))
+    second = _pub(2, handler, attempt_count=10, published_at=now)
+    for pub in (first, second):
+        await store.save(pub)
+    completed_before = await store.count_completed() + await store.count_archived()
+
+    resubmitted = await outbox.retry_all_dead_lettered()
+
+    assert received == [1, 2]
+    assert resubmitted == 1
+    assert await store.count_open() == await store.count_dead_lettered() == 0
+    completed = await store.count_completed() + await store.count_archived()
+    assert completed - completed_before == (0 if completion_mode == "delete" else 2)
+
+
+@pytest.mark.parametrize("claim_strategy", ["lease", "none"])
+@pytest.mark.parametrize("completion_mode", ["update", "delete", "archive"])
+async def test_a_dead_letter_retried_elsewhere_is_delivered_once_on_sqlite(
+    engine: Any, completion_mode: str, claim_strategy: str
+) -> None:
+    await _assert_a_dead_letter_retried_elsewhere_is_delivered_once(
+        engine, completion_mode, claim_strategy
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("claim_strategy", ["lease", "advisory_lock"])
+@pytest.mark.parametrize("completion_mode", ["update", "delete", "archive"])
+async def test_a_dead_letter_retried_elsewhere_is_delivered_once_on_postgres(
+    pg_engine: Any, completion_mode: str, claim_strategy: str
+) -> None:
+    await _assert_a_dead_letter_retried_elsewhere_is_delivered_once(
+        pg_engine, completion_mode, claim_strategy
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("completion_mode", ["update", "delete", "archive"])
+async def test_a_dead_letter_retried_elsewhere_is_delivered_once_on_mysql(
+    mysql_url: str, completion_mode: str
+) -> None:
+    async with _mysql_engine(mysql_url) as engine:
+        await _assert_a_dead_letter_retried_elsewhere_is_delivered_once(engine, completion_mode)
 
 
 async def test_retry_all_under_advisory_lock_delivers_while_holding_the_row_lock(
@@ -1425,6 +1493,96 @@ async def test_force_retry_leaves_a_row_a_peer_claimed_to_that_peer(engine: Any)
     assert outcome == "held"
     assert received == []
     assert (row.claim_owner, row.claim_token, row.completed_at) == ("peer", held.claim_token, None)
+
+
+async def test_retry_all_leaves_a_row_that_failed_elsewhere_to_the_retry_loop(
+    engine: Any,
+) -> None:
+    """Somebody else retried it while the list was worked through, and it is on
+    its fresh budget now: starting that over would hide the failure."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+
+    async def handler(event: G04Event) -> None:
+        received.append(event.value)
+        if event.value == 2:
+            raise RuntimeError("card declined")
+        assert await outbox.force_retry(second.id) == "failed"
+
+    _bootstrap_with_listener(handler)
+    first = _pub(1, handler, attempt_count=10, published_at=datetime.now(UTC) - timedelta(hours=1))
+    second = _pub(2, handler, attempt_count=10)
+    for pub in (first, second):
+        await store.save(pub)
+
+    assert await outbox.retry_all_dead_lettered() == 1
+
+    assert received == [1, 2]
+    row = await _stored_row(engine, second.id)
+    assert (row.attempt_count, row.last_error) == (1, "RuntimeError: card declined")
+
+
+@pytest.mark.parametrize("claim_strategy", ["lease", "none"])
+async def test_force_retry_does_not_bring_back_a_row_delivered_after_it_was_read(
+    engine: Any, claim_strategy: str
+) -> None:
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(
+        store,
+        JsonEventSerializer(),
+        completion_mode="delete",
+        claim_strategy=claim_strategy,
+        start_loop=False,
+    )
+    _bootstrap_with_listener(record)
+    pub = _pub(1, attempt_count=10, last_error="boom")
+    await store.save(pub)
+    real_find = store.find_by_id
+
+    async def find_then_peer_delivers(publication_id: UUID) -> EventPublication | None:
+        found = await real_find(publication_id)
+        await store.delete(publication_id)
+        return found
+
+    store.find_by_id = find_then_peer_delivers  # type: ignore[method-assign]
+
+    assert await outbox.force_retry(pub.id) == "held"
+    assert received == []
+    assert await store.count_open() == await store.count_dead_lettered() == 0
+
+
+async def test_force_retry_delivers_the_row_of_a_process_that_died(engine: Any) -> None:
+    """Its claim has lapsed, so nobody holds the row: a retry somebody asked for
+    does not wait for the next sweep, and is not charged for the interruption."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(record)
+    pub = _pub(1, attempt_count=3, last_error="boom")
+    await store.save(pub)
+    await _claim_start_and_die(store, engine)
+
+    outcome = await outbox.force_retry(pub.id)
+
+    row = await _stored_row(engine, pub.id)
+    assert outcome == "retried"
+    assert received == [1]
+    assert (row.attempt_count, row.completed_at is not None) == (3, True)
+
+
+async def test_after_commit_dispatch_leaves_a_lapsed_claim_to_the_sweep(engine: Any) -> None:
+    """The sweep charges the interrupted delivery; taking the row here would not."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(record)
+    pub = _pub(1)
+    await store.save(pub)
+    await _claim_start_and_die(store, engine)
+
+    await store._dispatch_after_commit(pub.id)
+
+    assert received == []
+    await outbox._sweep(timedelta(0))
+    assert (await _stored_row(engine, pub.id)).attempt_count == 1
 
 
 async def test_force_retry_gives_a_dead_lettered_row_a_fresh_budget_and_delivers_it_once(
@@ -2791,9 +2949,9 @@ async def test_lowered_threshold_dead_letters_rows_over_it_and_delivers_the_rest
 async def test_a_dead_letter_reopened_for_retry_is_not_charged_an_earlier_interruption(
     engine: Any,
 ) -> None:
-    """retry_all_dead_lettered reopens a dead row through save() with a fresh
-    budget. An interruption from before the row died must not be charged
-    against that budget."""
+    """retry_all_dead_lettered reopens a dead row with a fresh budget. An
+    interruption from before the row died must not be charged against that
+    budget."""
     store = PostgresPublicationStore(engine=engine, dead_letter_after_attempts=2)
     pub = _pub(1, published_at=datetime.now(UTC) - timedelta(seconds=5))
     await store.save(pub)
@@ -2801,9 +2959,7 @@ async def test_a_dead_letter_reopened_for_retry_is_not_charged_an_earlier_interr
     pub.attempt_count = 2
     pub.last_error = "boom"
     await store.save(pub)
-    pub.attempt_count = 0
-    pub.last_error = None
-    await store.save(pub)
+    assert await store.reopen(pub.id)
 
     [reopened] = await store.claim_batch(
         owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)

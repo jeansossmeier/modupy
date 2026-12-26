@@ -11,7 +11,8 @@ import asyncio
 import gc
 import logging
 import threading
-from collections.abc import AsyncIterator, Iterator
+import weakref
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,15 +21,16 @@ from typing import Any
 import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import Column, Integer, MetaData, Table, create_engine, func, select
+from sqlalchemy import Column, Integer, MetaData, String, Table, create_engine, func, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
+    AsyncSession,
     async_scoped_session,
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy.orm import Session, scoped_session, sessionmaker
+from sqlalchemy.orm import Session, registry, scoped_session, sessionmaker
 from sqlalchemy.pool import NullPool
 
 from modulith import event, publish, publish_sync
@@ -53,7 +55,18 @@ class OrderShipped:
     order_id: int
 
 
-orders = Table("orders", MetaData(), Column("id", Integer, primary_key=True))
+orders = Table(
+    "orders", MetaData(), Column("id", Integer, primary_key=True), Column("status", String(20))
+)
+
+
+class Order:
+    def __init__(self, order_id: int) -> None:
+        self.id = order_id
+        self.status = "open"
+
+
+registry().map_imperatively(Order, orders)
 delivered: list[int] = []
 
 
@@ -227,6 +240,23 @@ async def test_transaction_works_with_a_scoped_session(
     await store.wait_for_dispatch()
     await scoped.remove()
 
+    assert delivered == [1]
+
+
+async def test_transaction_opens_a_session_class_like_a_sessionmaker(
+    engine: AsyncEngine, store: PostgresPublicationStore
+) -> None:
+    class AppSession(AsyncSession):
+        def __init__(self) -> None:
+            super().__init__(engine)
+
+    async with transaction(AppSession) as session:
+        session.add(Order(1))
+        await publish(OrderPlaced(1))
+    await store.wait_for_dispatch()
+
+    assert isinstance(session, AppSession)
+    assert await _count(engine, orders) == 1
     assert delivered == [1]
 
 
@@ -561,6 +591,99 @@ async def test_expunge_all_does_not_bring_back_a_rolled_back_savepoints_event(
     assert _outbox_messages(caplog) == []
 
 
+async def _place(session: AsyncSession) -> None:
+    session.add(Order(2))
+
+
+async def _change(session: AsyncSession) -> None:
+    order = await session.get(Order, 1)
+    assert order is not None
+    order.status = "paid"
+
+
+async def _delete(session: AsyncSession) -> None:
+    await session.delete(await session.get(Order, 1))
+
+
+@pytest.mark.parametrize("write", [_place, _change, _delete])
+async def test_expunge_all_drops_an_event_with_the_unsaved_change_it_reports(
+    engine: AsyncEngine,
+    store: PostgresPublicationStore,
+    caplog: pytest.LogCaptureFixture,
+    write: Callable[[AsyncSession], Awaitable[None]],
+) -> None:
+    """``expunge_all()`` forgets both, so delivering the event would report what
+    never happened."""
+    maker = async_sessionmaker(engine)
+    async with maker() as setup:
+        setup.add(Order(1))
+        await setup.commit()
+
+    async with transaction(maker) as session:
+        await write(session)
+        await publish(OrderPlaced(2))
+        session.expunge_all()
+        session.add(Order(3))
+        await publish(OrderPlaced(3))
+    await store.wait_for_dispatch()
+
+    assert delivered == [3]
+    assert await _count(engine, EventPublicationRow) == 1
+    async with engine.connect() as conn:
+        saved = (await conn.execute(select(orders).order_by(orders.c.id))).all()
+    assert [tuple(order) for order in saved] == [(1, "open"), (3, "open")]
+    [message] = _outbox_messages(caplog)
+    assert "dropped 1 outbox publication(s) of test_outbox_wiring.OrderPlaced" in message
+    assert "Call session.flush() before session.expunge_all()" in message
+
+
+async def test_expunge_all_loses_only_the_events_that_leave_with_unsaved_rows(
+    engine: AsyncEngine, store: PostgresPublicationStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with transaction(async_sessionmaker(engine)) as session:
+        session.add(Order(1))
+        await session.flush()
+        await publish(OrderPlaced(1))
+        session.expunge_all()  # order 1 is written
+        forgotten = Order(2)
+        session.add(forgotten)
+        await publish(OrderPlaced(2))
+        session.expunge_all()
+        back_again = Order(3)
+        session.add(back_again)
+        await publish(OrderPlaced(3))
+        session.expunge_all()
+        session.add(back_again)
+    await store.wait_for_dispatch()
+
+    assert sorted(delivered) == [1, 3]
+    assert await _count(engine, orders) == 2
+    [message] = _outbox_messages(caplog)
+    assert "dropped 1 outbox publication(s)" in message
+
+
+async def test_closing_a_session_reports_its_unsaved_events_once(
+    engine: AsyncEngine, store: PostgresPublicationStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``close()`` calls ``expunge_all()``; the session works as before afterwards."""
+    async with async_sessionmaker(engine)() as session:
+        token = bind_session(session)
+        session.add(Order(1))
+        await publish(OrderPlaced(1))
+        await session.close()
+        [message] = _outbox_messages(caplog)
+        assert "discarded 1 outbox publication(s)" in message
+        assert "expunge_all" not in vars(session.sync_session)
+        session.add(Order(2))
+        await publish(OrderPlaced(2))
+        await session.commit()
+        unbind_session(token)
+    await store.wait_for_dispatch()
+
+    assert delivered == [2]
+    assert len(_outbox_messages(caplog)) == 1
+
+
 async def test_flushed_publications_are_not_kept_in_memory(
     engine: AsyncEngine, store: PostgresPublicationStore
 ) -> None:
@@ -588,6 +711,51 @@ async def test_bind_session_names_what_it_takes(
                 bind_session(wrong)
     async with maker() as session:
         unbind_session(bind_session(session))
+
+
+async def test_binding_none_steps_out_of_the_transaction(
+    engine: AsyncEngine, store: PostgresPublicationStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with transaction(async_sessionmaker(engine)) as session:
+        token = bind_session(None)
+        await publish(OrderPlaced(1))
+        assert delivered == [1]
+        unbind_session(token)
+        await publish(OrderPlaced(2))
+        assert delivered == [1]
+        await session.execute(orders.insert())
+    await store.wait_for_dispatch()
+
+    assert delivered == [1, 2]
+    [message] = _outbox_messages(caplog)
+    assert "it was published with no session bound" in message
+
+
+class UnitOfWork:
+    """An application's own wrapper around the session it commits."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.add = session.add
+        self.info = session.info
+
+
+async def test_a_wrapper_stays_bound_when_only_the_binding_holds_it(
+    engine: AsyncEngine, store: PostgresPublicationStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with async_sessionmaker(engine)() as session:
+        token = bind_session(UnitOfWork(session))
+        wrapper = weakref.ref(outbox._bound_session())
+        gc.collect()
+        await publish(OrderPlaced(1))
+        assert delivered == []
+        await session.commit()
+        unbind_session(token)
+    gc.collect()
+    assert wrapper() is None
+    await store.wait_for_dispatch()
+
+    assert delivered == [1]
+    assert _outbox_messages(caplog) == []
 
 
 async def test_an_unbound_publish_warns_once_per_event_type(

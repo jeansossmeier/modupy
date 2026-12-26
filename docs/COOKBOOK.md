@@ -442,9 +442,7 @@ The chain also creates the `broker_*` tables of the database broker (recipe 8)
 in that database. They stay unused unless you select that broker.
 
 Your own Alembic history can live in the same database: `alembic revision
---autogenerate` leaves modupy's tables alone. Before Alembic 1.18, add
-`import modulith` to your `env.py`; without it the revision drops them, and
-every undelivered event with them.
+--autogenerate` leaves modupy's tables alone.
 
 Alembic's own command works as the alternative. modupy ships its alembic
 config inside the installed package, and `MODULITH_DB_URL` (a sync-driver URL)
@@ -508,7 +506,9 @@ finally:
 A publish joins whatever transaction the bound session has open, and only a
 later `commit()` delivers it. A transaction that ends uncommitted (a rollback,
 or the session closing) discards its publications, and the adapter logs a
-WARNING naming their event types. The same goes for a session that was closed
+WARNING naming their event types. So does `session.expunge_all()` when it
+forgets changes that were not flushed yet together with their events: the
+commit then saves neither. Call `session.flush()` before it. The same goes for a session that was closed
 before the publish: its WARNING comes when the session object is dropped. A
 publish made after `unbind_session` is not transactional: it dispatches
 directly, with no outbox row, exactly like a publish outside any bound scope.
@@ -666,7 +666,8 @@ batch at once, uncharged. Only a stop that outlasts the 10 s shutdown
 grace period cancels the sweep, and a delivery right after a commit the same
 way: the row being delivered is then released
 at once, and only the rows not yet reached stay leased until the lease
-expires.
+expires. A plain `def` listener cannot be cancelled: it keeps running on its
+thread after its row was released, and the process exits only when it returns.
 
 Under `"lease"` a fork-started child can also keep a crashed process's row
 locks. A claim or completion transaction holds row locks until it commits. If

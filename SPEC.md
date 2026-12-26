@@ -652,6 +652,7 @@ When `publish()` is called:
 - If a session is bound (by `transaction()` or `bind_session()`), the event is serialized and added as a record in the same session, queued in `session.info["_modulith_pending"]`.
 - After commit, the queued records are dispatched.
 - If commit fails (rollback), the session pops the pending list and nothing is dispatched. A session that is dropped with publications nobody committed logs a WARNING naming their event types.
+- `session.expunge_all()` before a flush also evicts the records. They are added back at the commit, unless changes of the application left the session together with them and are still out of it: then neither is saved, and a WARNING names the event types.
 
 When `publish()` is called outside a transaction context, the bus dispatches directly without persistence (the outbox doesn't apply). On this direct path, an event that routes to a cross-process broker is sent inline (awaited), and a broker publish failure **propagates to the caller** — fail-loud by design: with no outbox row persisted, a swallowed send would lose the event for every remote consumer with zero trace. Callers that need `publish()` decoupled from broker availability use the transactional outbox path (`transaction()` + durable store), where the send happens after commit with retry/dead-letter handling.
 
@@ -711,9 +712,9 @@ Exposed via the CLI and as plugin-callable APIs:
 
 - `modulith outbox status` — counts of incomplete, completed, dead-lettered
 - `modulith outbox log [TEXT]` — what happened to the publications of the last 24 hours (`--since`), one line each, the archived ones included: state, listener, attempts and last error. `TEXT` keeps those whose payload, event type or listener contains it, or whose id it is; the database does the search. The payload itself is printed only with `--payload`
-- `modulith outbox retry <id>` — force retry of a specific publication, ignoring its backoff, under the same claim or advisory lock the sweep takes; a dead-lettered row gets a fresh attempt budget, and a row a live peer holds is left to it. Exit code 1 when the listener failed again or the row was left to its holder
+- `modulith outbox retry <id>` — force retry of a specific publication, ignoring its backoff, under the same claim or advisory lock the sweep takes; a dead-lettered row gets a fresh attempt budget, and a row a live peer holds is left to it. A lapsed lease holds nothing, so the row of a process that died is delivered. Exit code 1 when the listener failed again or the row was left to its holder
 - `modulith outbox purge --older-than=30d` — clean up completed records; `--dry-run` counts them
-- `modulith outbox dead-letter` — list dead-lettered events for manual inspection; `--retry-all` resubmits them, prints each one's outcome (delivered, failed again with its error, or not attempted because a peer holds it) and exits 1 when any failed again. `--event` and `--listener` narrow both to a class or dotted name; a module's name selects all its listeners
+- `modulith outbox dead-letter` — list dead-lettered events for manual inspection; `--retry-all` resubmits them, prints each one's outcome (delivered, failed again with its error, or not attempted because a peer holds it or retried it first) and exits 1 when any failed again. `--event` and `--listener` narrow both to a class or dotted name; a module's name selects all its listeners
 - `modulith outbox failing` — list publications that are failing but not yet dead-lettered, with attempts, last error and next retry time
 
 A list prints one line per publication whatever its error holds. `status`, `log`, `dead-letter` and `failing` take `--json`: the counts as one object, the others as `{"publications": [...]}`, whose objects hold `id`, `event_type`, `listener`, `state`, `attempt_count`, `last_error`, `published_at`, `last_attempt_at`, `next_retry_at` and `completed_at`, plus `outcome` for `--retry-all` and `payload` for `log --payload`. `retry`, `purge` and `--retry-all` first name the database they change. A database that cannot be used, or that lacks the tables, ends any of them with one `error:` line and exit code 1.
@@ -1025,14 +1026,15 @@ history.
 
 An application's own `alembic revision --autogenerate` would propose to drop
 modupy's tables, since its metadata does not list them. The entry point
-`alembic.autogenerate.modupy` (group `alembic.plugins`, Alembic 1.18+) takes
-the drops of the outbox tables, the `broker_*` tables and
-`modulith_alembic_version` out of the revision, in any schema, and logs one
-INFO line. Older versions of Alembic load no plugins; there, importing
-`modulith` in `env.py` registers the same rule. `modulith migrate` and the
-outbox-health check of `modulith doctor` warn when the project's Alembic
-environment runs without the rule, and when one of its revisions already drops
-a modupy table.
+`alembic.autogenerate.modupy` (group `alembic.plugins`) takes the drops of the
+outbox tables, the `broker_*` tables and `modulith_alembic_version` out of the
+revision, in any schema, and logs one INFO line. A table with one of these
+names but without modupy's columns is the application's own, and its drop
+stays. The extras require Alembic 1.18, the first version that loads plugins.
+`modulith migrate` and the outbox-health check of `modulith doctor` warn when
+the project's Alembic environment runs without the rule, and when one of its
+revisions already drops a modupy table. The check reads files and imports
+nothing of the application; an environment it cannot read gets no warning.
 
 ### 10.2 Redis Streams Broker
 

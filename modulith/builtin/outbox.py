@@ -144,18 +144,20 @@ class _SessionBinding:
 
     The session is held weakly for the same reason: once its owner has dropped
     it nobody can commit it, so a binding that ``unbind_session`` never ended
-    must not keep it alive to swallow the context's later publishes.
+    must not keep it alive to swallow the context's later publishes. A wrapper
+    of the application's around a session is held until the binding ends: the
+    code that commits may hold the session inside it, and not the wrapper.
     """
 
     __slots__ = ("_session", "ended", "previous")
 
     def __init__(self, session: Any, previous: Any | None) -> None:
         self._session: Callable[[], Any | None]
-        try:
+        if any(cls.__module__.partition(".")[0] == "sqlalchemy" for cls in type(session).__mro__):
             self._session = weakref.ref(session)
-        except TypeError:  # a session type without weak references
+        else:
             self._session = lambda: session
-        self.ended = False
+        self.ended = session is None  # bind_session(None): nothing is bound
         # The value ``_current_session`` held before this bind: ``unbind_session``
         # follows these links to find the holder a token's bind created.
         self.previous = previous
@@ -254,15 +256,19 @@ def bind_session(session: Any) -> Any:
     this session under the same rule, and its publishes after then take the
     unbound path (direct dispatch, no outbox row).
 
+    ``bind_session(None)`` steps out of the binding around it: until its token
+    is unbound, publishes take the unbound path.
+
     Raises ``TypeError`` for an object the bound store cannot save through,
     such as a connection or a sessionmaker, and ``ConfigurationError`` in the
     setup of a ``def`` dependency with ``yield``, whose context the route
     never sees. An ``async def`` dependency works, for a sync session too.
     """
-    check = getattr(_store, "check_session", None)
-    if check is not None:
-        check(session)
-    _refuse_a_bind_the_route_cannot_see()
+    if session is not None:
+        check = getattr(_store, "check_session", None)
+        if check is not None:
+            check(session)
+        _refuse_a_bind_the_route_cannot_see()
     return _current_session.set(_SessionBinding(session, _current_session.get()))
 
 
@@ -366,7 +372,8 @@ class transaction(Generic[_S]):
         it was opened here."""
         if self._block is not None:
             raise RuntimeError("write transaction(...) in each `with`: one call runs one block")
-        borrowed = hasattr(self._sessions, "commit")
+        # A session class has commit() too, and is called like a sessionmaker.
+        borrowed = hasattr(self._sessions, "commit") and not isinstance(self._sessions, type)
         session = self._sessions if borrowed else self._sessions()
         needed = "async with" if inspect.iscoroutinefunction(session.commit) else "with"
         if statement != needed:
@@ -2194,7 +2201,9 @@ async def shutdown() -> None:
 
     Everything in flight, a sweep's delivery and the after-commit ones, shares
     one ``_shutdown_grace_seconds`` to finish and is then cancelled. Its rows
-    are released uncharged.
+    are released uncharged. Python cannot stop the thread of a ``def`` listener:
+    it runs on after its row was released, and the process exits when it returns.
+    An ``async def`` listener that swallows the cancellation is waited for here.
 
     See ``_stop_retry_loop`` for how the loop is stopped.
     """
@@ -2362,9 +2371,10 @@ async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
     row first gets a fresh attempt budget. Returns ``"retried"`` once the row
     was delivered here, ``"failed"`` when the delivery ran here and failed
     again (the retry loop goes on with it), ``"held"`` when another dispatcher
-    holds its claim or lock (or the lock pool had no free connection) and the
-    row was left to it, and ``"not_found"`` for an unknown or already completed
-    id.
+    holds its claim or lock, or reopened it first (or the lock pool had no free
+    connection), and the row was left to it, and ``"not_found"`` for an unknown
+    or already completed id. A claim that lapsed, as that of a process that
+    died, holds nothing: the row is delivered.
 
     Uses the store's ``find_by_id`` capability (a direct point lookup) when
     available: ``find_incomplete``/``find_dead_lettered`` are both capped
@@ -2395,8 +2405,8 @@ async def _force_retry(
     if pub is None:
         logger.warning("force_retry: publication %s not found or already complete", publication_id)
         return None, "not_found"
-    if _is_dead_lettered(pub):
-        await _reopen(pub)
+    if _is_dead_lettered(pub) and not await _reopen(pub):
+        return pub, "held"
     return pub, await _dispatch_resubmitted(pub)
 
 
@@ -2481,10 +2491,11 @@ async def list_failing() -> list[EventPublication]:
 async def retry_all_dead_lettered() -> int:
     """Resubmit every dead-lettered publication with a fresh retry budget.
 
-    Each record's ``attempt_count``/``last_error`` is reset and re-saved before
-    dispatch, so a transient failure that exhausted the budget gets a clean
-    start rather than immediately re-dead-lettering. Returns the number of
-    publications resubmitted.
+    Each record's ``attempt_count``/``last_error`` is reset before dispatch, so
+    a transient failure that exhausted the budget gets a clean start rather
+    than immediately re-dead-lettering. Returns the number of publications
+    resubmitted, without those that another process resubmitted since they were
+    listed.
 
     Each reopened row is delivered under the fence the configured claim
     strategy gives a sweep (``_dispatch_resubmitted``), so a sweep in another
@@ -2492,16 +2503,17 @@ async def retry_all_dead_lettered() -> int:
     the peer's to deliver, and a row whose listener fails again goes back to
     the retry loop; both still count as resubmitted.
     """
-    return len([pub async for pub, _ in _retry_dead_lettered(await list_dead_lettered())])
+    outcomes = [o async for _, o in _retry_dead_lettered(await list_dead_lettered())]
+    return len(outcomes) - outcomes.count("not_found")
 
 
 async def _retry_dead_lettered(
     dead: list[EventPublication],
 ) -> AsyncIterator[tuple[EventPublication, ForceRetryOutcome]]:
-    """Reopen and deliver each of ``dead``, yielding every row with its outcome."""
+    """Reopen and deliver each of ``dead``, yielding every row with its outcome:
+    ``"not_found"`` for one that is not a dead letter any more."""
     for pub in dead:
-        await _reopen(pub)
-        yield pub, await _dispatch_resubmitted(pub)
+        yield pub, await _dispatch_resubmitted(pub) if await _reopen(pub) else "not_found"
 
 
 def _is_dead_lettered(publication: EventPublication) -> bool:
@@ -2510,13 +2522,20 @@ def _is_dead_lettered(publication: EventPublication) -> bool:
     return publication.is_dead_lettered or publication.attempt_count >= _dead_letter_after_attempts
 
 
-async def _reopen(publication: EventPublication) -> None:
-    """Give a dead-lettered row a fresh retry budget and save it."""
+async def _reopen(publication: EventPublication) -> bool:
+    """Give a dead-lettered row a fresh retry budget. False, with nothing
+    changed, when another process took the row since it was read, which a store
+    without the ``reopen`` capability cannot tell."""
     assert _store is not None
+    reopen = getattr(_store, "reopen", None)
+    if reopen is not None and not await reopen(publication.id):
+        return False
     publication.attempt_count = 0
     publication.last_error = None
     publication.is_dead_lettered = False
-    await _store.save(publication)
+    if reopen is None:
+        await _store.save(publication)
+    return True
 
 
 async def _dispatch_resubmitted(publication: EventPublication) -> ForceRetryOutcome:
@@ -2541,7 +2560,10 @@ async def _attempt_resubmitted(publication: EventPublication) -> None:
     store_any: Any = _store
     if _claim_strategy == "lease" and hasattr(_store, "claim_publication"):
         claimed = await store_any.claim_publication(
-            publication.id, owner=_claim_owner, lease_seconds=_claim_lease_seconds
+            publication.id,
+            owner=_claim_owner,
+            lease_seconds=_claim_lease_seconds,
+            **_optional_kwargs(store_any.claim_publication, take_lapsed=True),
         )
         if claimed is not None:
             await _dispatch_with_lease_renewal(claimed)

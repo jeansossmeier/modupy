@@ -48,6 +48,7 @@ import logging
 import weakref
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from itertools import pairwise
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -235,6 +236,7 @@ _store_stack: list[PostgresPublicationStore] = []
 # ``session.info`` keys. ``_modulith_pending`` lists the queued ids in publish
 # order; the others are dicts keyed by those ids.
 _UNFLUSHED_ROWS = "_modulith_unflushed_rows"
+_EXPUNGED_WITH = "_modulith_expunged_with"
 _DROPPED_SESSION_GUARD = "_modulith_dropped_session_guard"
 
 
@@ -249,6 +251,9 @@ def _enqueue(session: Session, row: EventPublicationRow) -> None:
         info[_DROPPED_SESSION_GUARD] = weakref.finalize(
             session, _warn_dropped_with_session, pending, types
         )
+        # SQLAlchemy has no event for expunge_all(), and the one it fires for
+        # each evicted object comes when the session has forgotten its changes.
+        vars(session)["expunge_all"] = partial(_expunge_all, weakref.ref(session))
     info["_modulith_pending"].append(row.id)
     info["_modulith_pending_types"][row.id] = row.event_type
     info.setdefault(_UNFLUSHED_ROWS, {})[row.id] = row
@@ -260,7 +265,9 @@ def _take_pending(session: Session) -> tuple[list[UUID], dict[UUID, str]]:
     guard = info.pop(_DROPPED_SESSION_GUARD, None)
     if guard is not None:
         guard.detach()
+        vars(session).pop("expunge_all", None)
     info.pop(_UNFLUSHED_ROWS, None)
+    info.pop(_EXPUNGED_WITH, None)
     return info.pop("_modulith_pending", []), info.pop("_modulith_pending_types", {})
 
 
@@ -290,16 +297,52 @@ def _forget_flushed_rows(session: Session, flush_context: Any) -> None:
             del rows[publication_id]
 
 
+def _expunge_all(session_ref: weakref.ref[Session]) -> None:
+    """``Session.expunge_all`` for a session with queued events: it first notes
+    which unsaved changes of the application leave together with them."""
+    session = session_ref()
+    assert session is not None  # the caller holds it
+    unflushed = session.info.get(_UNFLUSHED_ROWS, {})
+    if evicted := [row.id for row in unflushed.values() if row in session]:
+        changed = [*session.new, *filter(session.is_modified, session.dirty), *session.deleted]
+        changed = [obj for obj in changed if not isinstance(obj, EventPublicationRow)]
+        session.info.setdefault(_EXPUNGED_WITH, {}).update(dict.fromkeys(evicted, changed))
+    type(session).expunge_all(session)
+
+
 def _readd_expunged_rows(session: Session) -> None:
     """Put back rows the application expunged before a flush wrote them.
 
     ``session.expunge_all()``, which bulk code calls to free memory, also
     evicts the publication rows, and the business rows would then commit
-    without their events.
+    without their events. An event that left together with business changes
+    nobody saved goes with them: it would report what never happened.
     """
-    for row in session.info.get(_UNFLUSHED_ROWS, {}).values():
-        if _is_transient(row):
+    if session.in_nested_transaction():
+        return
+    unflushed = session.info.get(_UNFLUSHED_ROWS, {})
+    expunged_with = session.info.get(_EXPUNGED_WITH, {})
+    lost = []
+    for publication_id, row in unflushed.items():
+        if not _is_transient(row):
+            continue
+        if any(object_session(left) is None for left in expunged_with.get(publication_id, ())):
+            lost.append(publication_id)
+        else:
             session.add(row)
+    if not lost:
+        return
+    pending, types = session.info["_modulith_pending"], session.info["_modulith_pending_types"]
+    logger.warning(
+        "dropped %d outbox publication(s) of %s: session.expunge_all() removed them from the "
+        "session together with changes that were not saved yet, so this commit saves neither. "
+        "Call session.flush() before session.expunge_all() to keep both.",
+        len(lost),
+        _type_names(lost, types),
+    )
+    for publication_id in lost:
+        del types[publication_id], unflushed[publication_id]
+    pending[:] = [publication_id for publication_id in pending if publication_id in types]
 
 
 def _is_transient(row: EventPublicationRow) -> bool:
@@ -337,6 +380,21 @@ def _schedule_after_commit_dispatch(session: Session) -> None:
             len(pending),
         )
         return
+    try:
+        _start_deliveries(store, session, pending)
+    except Exception:
+        # Raised from here, it would tell the caller of commit() that the data
+        # was not saved.
+        logger.exception(
+            "could not start the delivery of %d publication(s) after their commit; they are "
+            "saved, and the retry sweep delivers them",
+            len(pending),
+        )
+
+
+def _start_deliveries(
+    store: PostgresPublicationStore, session: Session, pending: list[UUID]
+) -> None:
     store._note_database(session, pending)
     # One commit can publish thousands of events; without a limit their
     # deliveries would queue for the pool until every one timed out.
@@ -826,9 +884,8 @@ class PostgresPublicationStore:
         attempt/error/dead-letter fields. It never reopens an
         already-completed row: a stale failed re-save (e.g. the crash sweep
         racing the after-commit task) must not resurrect a delivered
-        publication by blanking ``completed_at``. Reopening a dead-lettered
-        row clears ``dispatch_started``, so the fresh budget is not charged
-        for an interruption from before the row died.
+        publication by blanking ``completed_at``. ``reopen`` is what gives a
+        dead-lettered row a fresh budget.
         """
         session = _bound_session()
         dead = publication.attempt_count >= self.dead_letter_after_attempts
@@ -852,8 +909,6 @@ class PostgresPublicationStore:
             if existing.completed_at is not None:
                 # Already delivered — never reopen. Drop this stale re-save.
                 return
-            if existing.is_dead_lettered and not dead:
-                existing.dispatch_started = False
             existing.attempt_count = publication.attempt_count
             existing.last_error = publication.last_error
             existing.last_attempt_at = _to_utc(publication.last_attempt_at)
@@ -1380,22 +1435,35 @@ class PostgresPublicationStore:
         return [claimed[row.id] for row in rows if row.id in claimed]
 
     async def claim_publication(
-        self, publication_id: UUID, *, owner: str, lease_seconds: float
+        self,
+        publication_id: UUID,
+        *,
+        owner: str,
+        lease_seconds: float,
+        take_lapsed: bool = False,
     ) -> EventPublication | None:
         """Claim one row with the same lease-conditional UPDATE as
         ``claim_batch`` and commit. Returns the claimed publication carrying
         its ``claim_token``, or None when the row is completed, dead-lettered,
-        gone, or claimed by anyone — a lapsed claim is left to ``claim_batch``,
-        which charges it. The caller delivers the row at once, so the claim
-        marks its dispatch as started."""
+        gone, or claimed by anyone. A lapsed claim, which a dead process or an
+        endless listener leaves behind, is left to ``claim_batch``, which
+        charges it, unless ``take_lapsed``: a retry somebody asked for takes
+        it uncharged. The caller delivers the row at once, so the claim marks
+        its dispatch as started."""
         now = datetime.now(UTC)
         until = now + timedelta(seconds=lease_seconds)
         token = uuid4().hex
         async with self._open_session() as s:
+            previous_token = None
+            if take_lapsed:
+                token_of_row = select(EventPublicationRow.claim_token).where(
+                    EventPublicationRow.id == publication_id
+                )
+                previous_token = (await s.execute(token_of_row)).scalar_one_or_none()
             claimed = await _try_claim_row(
                 s,
                 publication_id,
-                previous_token=None,
+                previous_token=previous_token,
                 now=now,
                 values={
                     "claim_owner": owner,
@@ -1413,6 +1481,34 @@ class PostgresPublicationStore:
             pub = _row_to_pub(row)
             pub.claim_token = token
             return pub
+
+    async def reopen(self, publication_id: UUID) -> bool:
+        """Give a dead-lettered row a fresh retry budget. Returns False (no
+        write applied) when it is not a dead letter any more: another process
+        reopened or delivered it after the caller read it, and saving that
+        reading again would bring back a row its delivery removed. Its attempt
+        time stays, and ``dispatch_started`` is cleared, so the fresh budget is
+        not charged for an interruption from before the row died."""
+        async with self._open_session() as s:
+            result = await s.execute(
+                update(EventPublicationRow)
+                .where(
+                    EventPublicationRow.id == publication_id,
+                    EventPublicationRow.completed_at.is_(None),
+                    or_(
+                        EventPublicationRow.is_dead_lettered.is_(True),
+                        EventPublicationRow.attempt_count >= self.dead_letter_after_attempts,
+                    ),
+                )
+                .values(
+                    attempt_count=0,
+                    last_error=None,
+                    is_dead_lettered=False,
+                    dispatch_started=False,
+                )
+            )
+            await s.commit()
+            return bool(cast(CursorResult[Any], result).rowcount)
 
     async def renew_claim(self, publication_id: UUID, token: str, lease_seconds: float) -> bool:
         """Extend a still-held claim's lease. Returns False (no write applied)
@@ -1692,7 +1788,13 @@ class PostgresPublicationStore:
         return size or _DELIVERIES_AT_ONCE
 
     def _note_database(self, session: Session, pending: list[UUID]) -> None:
-        name = _database_name(session.get_bind(mapper=EventPublicationRow))
+        """Remember where ``session`` wrote ``pending``, for ``_report_missing_row``."""
+        try:
+            name = _database_name(session.get_bind(mapper=inspect(EventPublicationRow)))
+        except Exception:
+            # A get_bind() of the application's; this is only for a log message.
+            logger.debug("cannot tell which database a session wrote to", exc_info=True)
+            return
         if name != self.store_location and name not in self._same_database:
             self._written_to.update(dict.fromkeys(pending, name))
 
@@ -1868,9 +1970,10 @@ class PostgresPublicationStore:
     async def dispose(self, *, timeout: float = 10.0) -> None:
         """Drain in-flight dispatches and deactivate this store.
 
-        A delivery still running after ``timeout`` seconds is cancelled, so a
-        listener that never returns cannot hold up the process's exit. Its row
-        is released uncharged and delivered again by the next sweep.
+        A delivery still running after ``timeout`` seconds is cancelled. Its
+        row is released uncharged and delivered again by the next sweep. The
+        thread of a ``def`` listener runs on until the listener returns, and a
+        listener that swallows the cancellation is waited for here.
 
         Removes this store from the live-store stack — wherever it sits, so
         disposal in any order is safe (nested construct/dispose restores the
