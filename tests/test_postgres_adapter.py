@@ -27,6 +27,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -946,6 +947,8 @@ async def test_try_lock_publication_closes_connection_on_execute_error(
         driver = "asyncpg"
 
     class _RaisingConn:
+        sync_connection = SimpleNamespace(connection=None)  # ended if no answer comes
+
         def __init__(self) -> None:
             self.closed = False
             self.invalidated = False
@@ -1002,6 +1005,8 @@ async def test_try_lock_publication_does_not_leave_an_open_transaction(
         driver = "asyncpg"
 
     class _FakeConn:
+        sync_connection = SimpleNamespace(connection=None)  # ended if no answer comes
+
         def __init__(self) -> None:
             self.autocommit = False
 
