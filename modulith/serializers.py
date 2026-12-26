@@ -16,7 +16,8 @@ covers nested dataclasses, ``NamedTuple`` and ``TypedDict``, enums and
 ``Literal``, ``NewType`` and type aliases, unions, and lists, tuples, sets
 and dicts of these. An abstract annotation arrives as ``list``
 (``Sequence``, ``Iterable``, ``Collection``), ``frozenset`` (``Set``),
-``set`` (``MutableSet``) or ``dict`` (``Mapping``, ``defaultdict``).
+``set`` (``MutableSet``) or ``dict`` (``Mapping``, ``defaultdict``). The keys
+of a dict arrive sorted.
 
 Any other value is sent in its JSON form. What becomes of it:
 
@@ -1697,7 +1698,8 @@ class _LiteralShape(_ChoiceShape):
     def fits(self, obj: Any, fitted: _Fitted) -> bool:
         return any(type(obj) is type(choice) and obj == choice for choice in self.choices)
 
-    holds = fits
+    def holds(self, value: Any, fitted: _Fitted) -> bool:
+        return self.fits(value, fitted)
 
 
 class _EnumShape(_ChoiceShape):
@@ -1706,7 +1708,7 @@ class _EnumShape(_ChoiceShape):
         self.choices = tuple(self.cls.__members__.values())
         self.forms = _ids(*(type(wire) for wire, _ in self.sent))
         self.exact = id(self.cls)
-        if all(isinstance(m, (str, int, float)) and m == m.value for m in self.choices):
+        if issubclass(self.cls, (str, int, float)) and all(m == m.value for m in self.choices):
             self.as_is = self.bare = _NULL | _ids(self.cls)  # each is its own value
         elif all(id(type(m._value_)) in _AS_IS and m._value_ is m.value for m in self.choices):
             self.encode = operator.attrgetter("_value_")
@@ -2611,9 +2613,9 @@ class _UnionShape(_Shape):
                 if unparsed and loop is not None:
                     raise _reaches_itself(loop.hint)
             merged = [failed for failed in tried[:-1] if isinstance(failed[1], _MergedKeys)]
-            _, exc, trail, r.culprit = merged[-1] if merged else tried[-1]
+            _, error, trail, r.culprit = merged[-1] if merged else tried[-1]
             r.trail = list(trail)
-            raise exc
+            raise error
         finally:
             r.strict = strict
             tried.clear()  # the raised error's traceback holds this frame
