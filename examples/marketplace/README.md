@@ -140,10 +140,6 @@ as `[tool.modulith.workers]` says. It carries no connection strings. Each pod
 reads the broker URL from a `marketplace-broker` Secret and the rest of its
 environment from a `marketplace-env` Secret, and you create both.
 
-Run `openapi` again and it replaces the document it wrote. `k8s-manifest` never
-replaces a file, because you may have edited it: it exits 1 without writing
-until you add `--force`.
-
 ## Run the platform, then extract a service
 
 This section needs Docker. Postgres holds everything: the business tables, the
@@ -175,13 +171,13 @@ command returns once that event is delivered.
 
 ```bash
 $ modulith migrate
-migrated postgresql+psycopg://***@localhost:55432/marketplace to head
+migrated postgresql+psycopg://marketplace:***@localhost:55432/marketplace to head
 $ python -m marketplace.schema
 $ python -m marketplace.catalog SKU-MUG "Stoneware mug" 1200 10
 $ modulith doctor
 modulith doctor — marketplace (topology single, broker database, outbox postgres)
 ✓ modules — 8 found: catalog, contracts, inventory, notifications, orders, payments, reporting, shipping
-✓ broker connection — database answers at postgresql+asyncpg://***@localhost:55432/marketplace (unused while topology is 'single')
+✓ broker connection — database answers at postgresql+asyncpg://marketplace:***@localhost:55432/marketplace (unused while topology is 'single')
 ✓ outbox health — 0 incomplete, 1 completed, 0 dead-lettered
 ✓ boundary health — 0 violation(s)
 ✓ listener registration — 17 listener(s) registered, 17 of them declared in a manifest

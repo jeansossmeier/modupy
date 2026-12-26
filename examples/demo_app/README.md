@@ -96,18 +96,8 @@ python -m shop.schema
 $ uvicorn shop.main:app
 INFO:     Waiting for application startup.
 INFO:modulith:discovered 4 module(s): contracts, inventory, notifications, orders
-<<<<<<< HEAD
-INFO:modulith:outbox=memory, broker=memory, topology=single
-INFO:modulith:outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
-INFO:modulith:bootstrapped
-||||||| 26ac8f8
-INFO:modulith:outbox=memory, broker=memory, topology=single
-INFO:modulith:outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
-INFO:modulith:ready
-=======
 INFO:modulith:package=shop, outbox=memory, broker=memory, topology=single
 INFO:modulith:outbox disabled: an event published just before a crash is lost. To store events, set outbox = 'postgres' and outbox_url, run `modulith migrate` and wire the session as the README's "Never lose an event" shows
->>>>>>> 081e4a9
 INFO:     Application startup complete.
 INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
 ```
@@ -133,13 +123,10 @@ and it never flushes in between. Under the memory outbox `reserve_stock` runs
 inline while the order's transaction is still open; a flushed order row would
 hold SQLite's write lock and block the listener's own session.
 
-Each service function and listener publishes in a `transaction(sessionmaker)`
-block, which commits before the function returns. The route therefore answers
-only after the commit: a failed commit is a 500, never a false 200. And each
-listener checks for its row by primary key first, so a redelivered event
-changes nothing. Two calls that race can both pass that check; the loser's
-commit then fails on the primary key, and the code finds the winner's row and
-stops, so two racing orders for one id are also answered 200 and 409.
+Each service function and listener binds a session, publishes, commits and
+unbinds before it returns. The route therefore answers only after the commit:
+a failed commit is a 500, never a false 200. And each listener checks for its
+row by primary key first, so a redelivered event changes nothing.
 
 ## Stage 2: a durable outbox on SQLite
 
@@ -186,15 +173,7 @@ Stop the stage 1 server with Ctrl-C if it still runs, then start this one:
 ```bash
 $ uvicorn shop.main:app
 INFO:modulith:discovered 4 module(s): contracts, inventory, notifications, orders
-<<<<<<< HEAD
-INFO:modulith:outbox=postgres, broker=memory, topology=single
-INFO:modulith:bootstrapped
-||||||| 26ac8f8
-INFO:modulith:outbox=postgres, broker=memory, topology=single
-INFO:modulith:ready
-=======
 INFO:modulith:package=shop, outbox=postgres, broker=memory, topology=single
->>>>>>> 081e4a9
 INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
 ```
 
@@ -323,7 +302,7 @@ export MODULITH_OUTBOX=postgres MODULITH_OUTBOX_URL=postgresql+asyncpg://modulit
 ```bash
 $ python -m shop.schema
 $ modulith migrate
-migrated postgresql+psycopg://***@localhost:55433/modulith to head
+migrated postgresql+psycopg://modulith:***@localhost:55433/modulith to head
 $ uvicorn shop.main:app
 INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
 ```

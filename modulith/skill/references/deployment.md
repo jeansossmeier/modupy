@@ -39,8 +39,6 @@ modulith run → myapp.main:app on http://0.0.0.0:8000
 
 In one process this hands over to uvicorn with `--host 0.0.0.0 --port 8000 --log-level info`; `uvicorn myapp.main:app --host 0.0.0.0` is the same thing. With `--topology processes` (or `topology = "processes"` in `pyproject.toml`) it runs the supervisor, the proxy and one worker per module.
 
-Behind nginx, an ingress or a load balancer, set `FORWARDED_ALLOW_IPS` on the `modulith run` process to the address it connects from (`FORWARDED_ALLOW_IPS=127.0.0.1` for nginx on the same host). Unset, the process topology's proxy trusts `X-Forwarded-For` and `X-Forwarded-Proto` from no address, so the modules see the ingress as the client and `http` as the scheme, and one WARNING says so: `ignored X-Forwarded-For/X-Forwarded-Proto from 127.0.0.1, which FORWARDED_ALLOW_IPS does not list`.
-
 `modulith dev` is for development only: it binds `127.0.0.1`, reloads on change in one process, and turns boundary violations into warnings.
 
 A container image needs your package, its dependencies and its `pyproject.toml` (modupy reads `[tool.modulith]` from the nearest one at or above the working directory):
@@ -113,31 +111,9 @@ overall: warn (1 warning)
 | `broker connection` | the broker answered; for a broker from a plugin, that it is installed | in one process, which sends nothing to it: the same as an error | no installed adapter provides `broker`, or it did not answer within 5 s |
 | `boundary health` | no violation | only warnings; or errors that are all in the baseline file | an error-level violation that is not in the baseline; or, with `strict_boundaries = true`, any violation that stops the start, warnings and baselined ones included. Fix with [modules-and-contracts.md](modules-and-contracts.md) |
 | `process-split readiness` | at least 80% of cross-module interactions are `publish()` calls rather than direct imports of another module | under 80%, or a shared table when no import or event links the modules; the details name the modules | never |
-<<<<<<< HEAD
-<<<<<<< HEAD
-| `schema drift` | event fields unchanged since the last run | an event's fields changed or an event was removed: plan a compatible rollout | the cache file is corrupt |
-| `outbox health` | no dead letter, at most 1,000 incomplete | a dead letter, more than 1,000 incomplete, or a durable outbox with no store bound | more than 100 dead letters, or no answer in 10 s. See [outbox.md](outbox.md) |
-| `listener registration` | every listener a manifest declares is registered, and every file with a `@listener` is imported | a file with a `@listener` that nothing imports: add the import the line gives | a declared listener was not registered, usually because its file is not imported |
-||||||| 4145127
-| `schema drift` | event fields unchanged since the last run | an event's fields changed or an event was removed: plan a compatible rollout | the cache file is corrupt |
-| `outbox health` | no dead letter, at most 1,000 incomplete | a dead letter, more than 1,000 incomplete, or a durable outbox with no store bound | more than 100 dead letters, or no answer in 10 s. See [outbox.md](outbox.md) |
-| `listener registration` | every listener a manifest declares is registered | never | a declared listener was not registered, usually because its file is not imported |
-=======
-| `schema drift` | every event class is as `.modulith-schemas.json` records it, or the project keeps no such record | a change stored events survive is not recorded yet: `modulith events --update-schemas` | a change that stored events or an old process cannot survive, with the safe way; or the record cannot be read |
-||||||| 26ac8f8
-| `schema drift` | every event class is as `.modulith-schemas.json` records it, or the project keeps no such record | a change stored events survive is not recorded yet: `modulith events --update-schemas` | a change that stored events or an old process cannot survive, with the safe way; or the record cannot be read |
-=======
 | `schema drift` | every event class is as `.modulith-event-schemas.json` records it, or the project keeps no such record | a change stored events survive is not recorded yet: `modulith events --update-schemas` | a change that stored events or an old process cannot survive, with the safe way; or the record cannot be read |
->>>>>>> 081e4a9
 | `outbox health` | no dead letter, at most 1,000 incomplete | a dead letter; more than 1,000 incomplete; the app's own Alembic dropping modupy's tables; an `outbox_url` with no `outbox`, which saves nothing; or, in one process, an `outbox` with no `outbox_url` | more than 100 dead letters; missing tables (`modulith migrate`); no answer in 5 s; or, under the process topology, no `outbox_url`, without which no worker starts. See [outbox.md](outbox.md) |
-<<<<<<< HEAD
-| `listener registration` | every file with listeners is imported, and every listener a manifest declares is registered | nothing imports a file with listeners, but a computed import may | nothing imports a file with listeners, or a declared listener was not registered |
->>>>>>> 26ac8f8
-||||||| 26ac8f8
-| `listener registration` | every file with listeners is imported, and every listener a manifest declares is registered | nothing imports a file with listeners, but a computed import may | nothing imports a file with listeners, or a declared listener was not registered |
-=======
 | `listener registration` | every file with listeners is imported, and every listener a manifest declares is registered | nothing imports a file with listeners, but a computed import, an entry point or a task autodiscovery may | nothing imports a file with listeners, or a declared listener was not registered |
->>>>>>> 081e4a9
 | `shm notifier` | the `shm` broker's notification file is attached | not attached: delivery still works, more slowly. Stop every worker and delete the file it names | never |
 | `actuator token` | single process, or mode `open`/`disabled`, or a token is set | `actuator_mode = "auto"` and no token: `/_modulith/*` will not be mounted on `0.0.0.0` | `actuator_mode = "token"` and no token: `modulith run` will refuse to start |
 | `single-host broker` | single process, a networked broker, or no container detected | `shm` or a SQLite `database` broker inside a container | the same under Kubernetes with `production = true` |
@@ -190,13 +166,7 @@ pip install 'modupy[otel]'
 - A dispatch span is a child of its publish span, also after an outbox commit, on a retry and across processes. Spans your listener starts are children of the dispatch span.
 - `observability` under `[tool.modulith]` (or `MODULITH_OBSERVABILITY`): unset means on when OpenTelemetry is installed; `false` creates no spans; `true` makes startup fail when OpenTelemetry is missing: `observability = true needs OpenTelemetry, which is not installed.`
 - Under the process topology, a provider set up only in `main.py` does not exist in the workers. Set it up in code every module imports.
-<<<<<<< HEAD
-- The proxy and the workers write uvicorn access lines without query strings. `--log-level warning` on `modulith run` silences INFO lines in every process. A worker's ERROR prints as `ERROR:  [orders] ERROR:    ...`, so an alert can match on the level.
-||||||| 26ac8f8
-- The proxy and the workers write uvicorn access lines without query strings. `--log-level warning` on `modulith run` silences INFO lines in every process.
-=======
 - Under the process topology the proxy writes one access line per request, without the query string and with the worker that answered: `"GET /orders/ord-1 HTTP/1.1" 200 OK (orders)`. The workers' own access lines come with `--log-level debug`; `--log-level warning` silences INFO lines in every process.
->>>>>>> 081e4a9
 
 ## `modulith k8s-manifest`
 
@@ -213,26 +183,14 @@ It writes, into one YAML file:
 - each container runs `python -m uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE`, `MODULITH_APP_PACKAGE`, `MODULITH_TOPOLOGY`, `MODULITH_BROKER`, `MODULITH_CONTRACTS_MODULE`, the non-secret broker options and, when `pyproject.toml` sets them to something other than their default, `MODULITH_OUTBOX` and the other settings a pod reads as environment variables. These win over the same variable in the `myapp-env` Secret. A setting that only your shell holds is left out, with a note on stderr: put it in `pyproject.toml` or in that Secret;
 - probes on each pod: readiness `GET /health`, liveness a TCP check. There is no supervisor, no proxy and no `/_modulith/*` in this layout.
 
-<<<<<<< HEAD
-Options: `--output` (default `modulith-k8s.yaml`, `-` for stdout), `--image` (default `<package>:latest`), `--namespace`, `--port` (8000), `--host` (Ingress host), `--force` (replace an existing output file; without it the command exits 1).
-||||||| 4145127
-Options: `--output` (default `modulith-k8s.yaml`, `-` for stdout), `--image` (default `<package>:latest`), `--namespace`, `--port` (8000), `--host` (Ingress host).
-=======
 Options: `--output` (default `modulith-k8s.yaml`, `-` for stdout), `--image` (default `<package>:latest`), `--namespace`, `--port` (8000), `--host` (Ingress host, a DNS name without a scheme, port or path).
 
-<<<<<<< HEAD
-On stderr it warns, as `modulith run --topology processes` does, about what `main.py` sets up that no pod runs: `WARNING:  myapp.main:app sets up what no worker runs: ...`. Fix a login check named there before you deploy ([processes-and-brokers.md](processes-and-brokers.md)). `note: there is no myapp.main:app to check` means it found no app to read; go through that list by hand.
->>>>>>> 26ac8f8
-||||||| 26ac8f8
-On stderr it warns, as `modulith run --topology processes` does, about what `main.py` sets up that no pod runs: `WARNING:  myapp.main:app sets up what no worker runs: ...`. Fix a login check named there before you deploy ([processes-and-brokers.md](processes-and-brokers.md)). `note: there is no myapp.main:app to check` means it found no app to read; go through that list by hand.
-=======
 On stderr it warns, as `modulith run myapp.main:app --topology processes` does, about what `main.py` sets up that no pod runs: `WARNING:  myapp.main:app sets up what no worker runs: ...`. Fix a login check named there before you deploy ([processes-and-brokers.md](processes-and-brokers.md)). `note: there is no myapp.main:app to check` means it found no app to read; go through that list by hand.
->>>>>>> 081e4a9
 
 Before applying:
 
 1. Configure a broker that pods can share. With `shm`, `memory`, or a `sqlite` broker URL the command exits 1; for `shm` the message is `the 'shm' broker only works within a single process/host and cannot back a Kubernetes deployment ...`.
-2. Create the Secret the manifest reads the broker URL from. The URL is never written into the file, and the command does not need it:
+2. Create the Secret the manifest reads the broker URL from. The URL is never written into the file:
 
    ```bash
    kubectl create secret generic myapp-broker --from-literal=url=<broker connection URL> --namespace shop
@@ -246,7 +204,7 @@ Before applying:
 
 4. Build the image as above, with your `pyproject.toml` in it: the pods read `[tool.modulith]` from there. The settings that have no environment variable, such as `outbox_options`, come from nowhere else; the command names the ones you use on stderr and in the manifest's first comment.
 
-Regenerate with `--force` and roll out after adding or removing a module. A retired module's consumer group is not reported in this layout; drop it yourself ([processes-and-brokers.md](processes-and-brokers.md)).
+Regenerate and roll out after adding or removing a module. A retired module's consumer group is not reported in this layout; drop it yourself ([processes-and-brokers.md](processes-and-brokers.md)).
 
 ## `modulith openapi`
 
@@ -257,16 +215,8 @@ skipped (no router): payments
 ```
 
 - Merges every module's routes into one OpenAPI document, with paths under `/<module>` and each schema name prefixed with `<module>_`. Use it for API portals and client generators; under the process topology no running process serves a merged document.
-<<<<<<< HEAD
-- Options: `--output` (default `openapi.json`, `-` for stdout), `--title` (default: the package name), `--api-version` (default: `[project].version`, else `0.0.0`), `--force` (replace an existing output file that holds no OpenAPI document; without it the command exits 1 for one, and regenerates its own document in place).
-- It imports your modules and needs FastAPI installed. It exits 1 when no module has a `router`, or when two modules cannot be merged (`error: could not merge OpenAPI documents: ...`).
-||||||| 4145127
-- Options: `--output` (default `openapi.json`), `--title` (default: the package name), `--api-version` (default: `[project].version`, else `0.0.0`).
-- It imports your modules and needs FastAPI installed. It exits 1 when no module has a `router`, or when two modules cannot be merged (`error: could not merge OpenAPI documents: ...`).
-=======
 - Options: `--output` (default `openapi.json`, `-` for stdout), `--title` (default: the package name), `--api-version` (default: `[project].version`, else `0.0.0`).
 - It imports your modules and needs FastAPI installed. It exits 1 when no module has a `router`, or when two modules cannot be merged (`error: could not merge OpenAPI documents: ...`). Two modules whose `HTTPBearer()` differ, by a `description` for example, each need a `scheme_name=`.
->>>>>>> 26ac8f8
 - It reads each module's `router`, not `main.py`, so routes defined on the app itself are absent.
 
 ## Spreading across machines
@@ -306,19 +256,7 @@ extracted 'payments' to payments-service (8 file(s)):
 
 **Before you run it**
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-- The main app already runs with `topology = "processes"` and a networked broker. `extract` copies the configured `broker` and `outbox` into the service and picks its dependencies from them; it does not refuse a `memory` or `shm` configuration, it just writes a service that receives nothing from the main app (for `memory`, `MODULITH_BROKER` is blank in `.env.example`, and the service starts on a local `shm` store of its own).
-||||||| 4145127
-- The main app already runs with `topology = "processes"` and a networked broker. `extract` copies the configured `broker` and `outbox` into the service and picks its dependencies from them; it does not refuse a `memory` or `shm` configuration, it just writes a service that cannot receive anything (`MODULITH_BROKER=memory` in `.env.example`).
-=======
-- The main app already runs with `topology = "processes"` and a networked broker. `extract` copies the configured `broker` and `outbox` into the service and picks its dependencies from them; with `memory`, `shm` or a SQLite broker it still writes the service, and warns that no event passes between the two until both sides use the same networked broker.
->>>>>>> 26ac8f8
-||||||| 26ac8f8
-- The main app already runs with `topology = "processes"` and a networked broker. `extract` copies the configured `broker` and `outbox` into the service and picks its dependencies from them; with `memory`, `shm` or a SQLite broker it still writes the service, and warns that no event passes between the two until both sides use the same networked broker.
-=======
 - The main app already runs with `topology = "processes"` and a networked broker. `extract` copies the configured `broker` and `outbox` into the service and picks its dependencies from them; with `memory`, `shm` or a SQLite broker it still writes the service, and warns that no event passes between the two until both sides use the same networked broker. An app in one process sends the service nothing, with any broker.
->>>>>>> 081e4a9
 - `modulith verify` is clean for that module and it shares no table with another module.
 - No login check or middleware the module needs sits in `main.py`, which is not copied. `extract` warns about those it finds: `WARNING:  myapp.main:app sets up what no worker runs: ...`. Put them on the module's own `router`.
 - A plugin your application registers itself under `[project.entry-points."modulith"]` is not copied; `extract` warns and lists it. Add its distribution to the service's dependencies, or its event routing and tracing are gone there.
@@ -328,16 +266,8 @@ extracted 'payments' to payments-service (8 file(s)):
 **What it writes**
 
 - the module, the contracts package, and every package-level helper file they import (listed in the generated README under "Copied helper modules");
-<<<<<<< HEAD
-- `pyproject.toml`: `modupy` pinned to the installed version with the needed extras, plus the source project's `[project].dependencies` and `requires-python`, and a `[tool.modulith]` table carrying the package name, the explicitly set `outbox`, `broker`, `production` and similar app-level options (not `topology` or `outbox_url`), and the broker options without the URL;
-- `Dockerfile`: starts from the oldest Python `requires-python` accepts (the version `extract` runs on when it names none), installs the service and runs `uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE` and `MODULITH_APP_PACKAGE` set;
-||||||| 4145127
-- `pyproject.toml`: `modupy` pinned to the installed version with the needed extras, plus the source project's `[project].dependencies`, and a `[tool.modulith]` table carrying the package name, the explicitly set `outbox`, `broker`, `production` and similar app-level options (not `topology` or `outbox_url`), and the broker options without the URL;
-- `Dockerfile`: installs the service and runs `uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE` and `MODULITH_APP_PACKAGE` set;
-=======
 - `pyproject.toml`: `modupy` pinned to the installed version with the needed extras, plus the source project's `[project].dependencies`, and a `[tool.modulith]` table carrying the package name, the explicitly set `outbox`, `broker`, `production` and similar app-level options (not `topology` or `outbox_url`), and the broker options without the URL;
 - `Dockerfile`: installs the service and runs `uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE` and `MODULITH_APP_PACKAGE` set, and the same two uvicorn timeouts as a generated pod;
->>>>>>> 26ac8f8
 - `.env.example`: `MODULITH_BROKER`, `MODULITH_BROKER_URL`, `MODULITH_OUTBOX`, `MODULITH_OUTBOX_URL` and the other variables to fill in;
 - `README.md`: how to run it, how to create its tables (`MODULITH_OUTBOX_URL=... modulith migrate`), and "Extraction notes" for anything you must finish by hand.
 

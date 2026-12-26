@@ -196,13 +196,7 @@ $ modulith outbox dead-letter
   3e93b869-...  myapp.contracts.events.OrderCreated  listener=myapp.assistant.write_thank_you_note  attempts=1  last_error=KeyError: 'MODEL_API_KEY'
 ```
 
-<<<<<<< HEAD
-`modulith outbox dead-letter --retry-all` gives each one a fresh retry budget and runs its listener **inside that command's process**. The command therefore needs everything the listener needs: model credentials, network access to the provider, the database URL. Run without `MODEL_API_KEY` (and `dead_letter_after_attempts = 1`), it prints `failed:    1` and the event with `last_error='MODEL_API_KEY'`, the event goes straight back to the dead letters, and the command exits 1. Run with it, the CLI process writes the note, and `modulith outbox status` shows `dead-lettered: 0`.
-||||||| 4145127
-`modulith outbox dead-letter --retry-all` gives each one a fresh retry budget and runs its listener **inside that command's process**. The command therefore needs everything the listener needs: model credentials, network access to the provider, the database URL. Run without `MODEL_API_KEY` (and `dead_letter_after_attempts = 1`), it printed `resubmitted 1 dead-lettered publication(s)`, the replay failed again with `'MODEL_API_KEY'` and went straight back to the dead letters, and the command still exited 0. Run with it, the note was written by the CLI process and `modulith outbox status` showed `dead-lettered: 0`. Check `modulith outbox status` after every replay.
-=======
 `modulith outbox dead-letter --retry-all` gives each one a fresh retry budget and runs its listener **inside that command's process**. The command therefore needs everything the listener needs: model credentials, network access to the provider, the database URL. Run without `MODEL_API_KEY`, its line for the event ends in `failed again: KeyError: 'MODEL_API_KEY'` and the command exits 1. Run with it, the CLI process writes the note, the line ends in `delivered` and the exit code is 0. `--listener assistant` replays only that module's dead letters.
->>>>>>> 26ac8f8
 
 The brokers keep their own dead letters: `modulith broker dead-letter --retry-all` hands each delivery back to the consumer group whose delivery died, so it runs in that module's workers.
 
