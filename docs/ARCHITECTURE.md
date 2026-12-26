@@ -754,6 +754,13 @@ and a failed row's backoff as elapsed, sooner by the skew, so with 1 s of skew
 the first retry's 1 s backoff is over at once. A clock that runs behind only
 delays a recovery or a retry.
 
+**A server that does not answer.** On Postgres and MySQL a store call that gets
+no answer within 60 s fails with `TimeoutError`, so a connection that died
+without closing costs one call and does not hold the retry loop for good. A
+sweep may have a large table to read: each one that was cut off doubles the
+limit of the next, up to ten times, until one finishes within 60 s. The
+`modulith outbox` commands limit only the opening of their connection.
+
 Note what `FOR UPDATE SKIP LOCKED` does and does not buy on its own: under
 `"none"` and `"advisory_lock"` the row locks taken by the sweep query are
 released when that query's transaction ends, *before* dispatch begins, so they

@@ -953,6 +953,9 @@ hook whose scheme or destination is empty.
 - Refuses to start when another program holds a worker's port or the proxy's,
   with one `error:` line that names the port. It first waits 3 s for a worker port
   whose holder answers, and 35 s for a silent one, such as the worker of a killed run
+- Refuses to start on settings no worker could start with: a durable `outbox` without an `outbox_url`, since a
+  worker does not run the main file that may bind a store, and a broker without an adapter when a module has a
+  listener. With `auto_discover = false` the workers report these themselves
 - Stdout/stderr stream back with module-name prefixes. `--log-level` applies to
   every worker, unless the application configures logging itself
 - The proxy keeps an idle client connection open for 75 s (`UVICORN_TIMEOUT_KEEP_ALIVE`), longer than a load balancer does
