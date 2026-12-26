@@ -922,7 +922,7 @@ hook whose scheme or destination is empty.
 - Stdout/stderr stream back with module-name prefixes
 - The proxy keeps an idle client connection open for 75 s (`UVICORN_TIMEOUT_KEEP_ALIVE`), longer than a load balancer does
 - SIGTERM and Ctrl-C stop the proxy first and the workers after it, and a second Ctrl-C kills them; crashed workers restart with exponential backoff
-  (crash detection is process exit — there is no periodic health-check polling)
+- A crash is a process that exits. A worker that hangs without exiting is detected only with `worker_liveness_timeout_seconds` set (off by default): the supervisor then polls each worker's `/health` and kills one that has not answered for that long, which restarts it like a crash
 - Topology changes (worker count, module isolation) without app code changes
 
 Usage:
@@ -965,7 +965,7 @@ default = 1
 reports = 4
 ```
 
-There is no `[tool.modulith.supervisor]` subtable; the subtables configuration resolution reads are listed in [§6.3](#63-configuration-resolution). The supervisor's restart policy is built in, not configurable via pyproject (`modulith/supervisor.py`): per-instance exponential backoff starting at 1s, doubling to a 60s cap, with a crash-loop circuit breaker that stops respawning an instance after more than 5 crashes in a row with no healthy run in between (the spacing between crashes is irrelevant — a module crashing every few minutes trips it just the same), and a backoff reset once an instance has stayed up past the healthy-uptime threshold (defaults to the 60s cap), which also clears the crash streak. Crash detection is process-exit-based — the supervisor awaits each worker process; there is no periodic health-check polling.
+There is no `[tool.modulith.supervisor]` subtable; the subtables configuration resolution reads are listed in [§6.3](#63-configuration-resolution). The supervisor's restart policy is built in, not configurable via pyproject (`modulith/supervisor.py`): per-instance exponential backoff starting at 1s, doubling to a 60s cap, with a crash-loop circuit breaker that stops respawning an instance after more than 5 crashes in a row with no healthy run in between (the spacing between crashes is irrelevant — a module crashing every few minutes trips it just the same), and a backoff reset once an instance has stayed up past the healthy-uptime threshold (defaults to the 60s cap), which also clears the crash streak. The supervisor awaits each worker process, so a crash is an exit; `worker_liveness_timeout_seconds` under `[tool.modulith]` (unset by default) adds the health polling of [§9.3](#93-the-supervisor).
 
 Startup failure modes for the cross-process broker are deliberately loud:
 
@@ -1210,12 +1210,12 @@ Spring's Scenario abstraction. Builder pattern:
 
 ```python
 class Scenario:
-    def publish(event) -> Self
-    def call(callable, *args, **kwargs) -> Self
-    def expect_event(type) -> Self     # typed: within() returns that type
-    def matching(predicate) -> Self
-    def within(seconds: float) -> Any  # terminal: returns the matched event;
-                                       # raises AssertionError when it never arrives
+    def publish(event) -> Self: ...
+    def call(callable, *args, **kwargs) -> Self: ...
+    def expect_event(type) -> Self: ...     # typed: within() returns that type
+    def matching(predicate) -> Self: ...
+    def within(seconds: float) -> Any: ...  # terminal: returns the matched event;
+                                            # raises AssertionError when it never arrives
 ```
 
 `within()` is the terminal operation: it fires the trigger and polls for the expected event, with the trigger and the poll sharing one `seconds` budget, which does not run while modulith bootstraps. A call after `within()` begins a new step that takes nothing over from the last; without a trigger of its own it looks at the events published since the last trigger. The `AssertionError` of a miss names the likely cause, the events published and the outcome of each delivery. A test that sets up a step and never runs it with `within()` fails. Handles the eventual-consistency dance — async listeners need awaiting in tests. Internally polls the published events list with timeout, no `asyncio.sleep` in user code.
@@ -1330,18 +1330,15 @@ With `--json`, stdout holds exactly one JSON document, or nothing when the comma
 ### 13.1 Greenfield Adoption
 
 ```bash
-# 1. Install
-uv add modupy
-
-# 2. Define modules as subpackages (zero config). Each needs an __init__.py:
-#    a directory without one is not a package, and discovery skips it.
-mkdir -p myapp/contracts myapp/orders myapp/inventory
-touch myapp/__init__.py myapp/contracts/__init__.py myapp/orders/__init__.py myapp/inventory/__init__.py
-
-# 3. Add a first event, listener and publish (below), then run
-#    (the FastAPI app object lives in myapp/main.py)
-uvicorn myapp.main:app --reload
+uvx --from 'modupy[cli]' modulith init myapp --install   # the quickstart project, with its tests
+cd myapp
+uv run modulith dev myapp.main:app
+uv run modulith add module billing                       # a module, its router and its test
 ```
+
+By hand, a module is a subpackage of the application package, with no configuration.
+Each needs an `__init__.py`: a directory without one is not a package, and discovery skips it.
+A first event, listener and publish look like this:
 
 ```python
 # myapp/contracts/__init__.py
@@ -1383,7 +1380,7 @@ The first `publish()` bootstraps modupy ([§6.1](#61-lazy-bootstrap)): it discov
 
 ```bash
 # 1. Install (the CLI needs the cli extra)
-uv add 'modupy[cli]'
+uv add 'modupy[fastapi,cli]'
 
 # 2. Audit existing structure (writes MIGRATION.md by default; --output to change;
 #    --force to replace a file that already exists.
@@ -1566,13 +1563,15 @@ suites (see Appendix B). The directory is the inventory.
 
 ### Examples: `examples/`
 
-Three runnable examples of growing scale, then three single-file extension references.
+Three runnable examples of growing scale, two for AI products, then three single-file extension references.
 
 | Example | Status | Notes |
 |---|---|---|
 | `quickstart/` (package `myapp`) | ✅ | Small: three modules plus contracts, wired purely through events; the same code runs single-process and under `--topology=processes`. No infrastructure |
 | `demo_app/` (package `shop`) | ✅ | Mid: three modules plus contracts with per-module persistence, idempotent listeners, the durable outbox through `outbox_url`, `modulith migrate` and the outbox CLI, and process-per-module on the default SHM broker. A SQLite file; Docker only to swap in Postgres and Redis |
 | `marketplace/` (packages `marketplace`, `marketplace_platform`) | ✅ | Large: seven modules plus contracts, with a separate platform package registered as a plugin. Docker Postgres |
+| `agent_desk/` (package `desk`) | ✅ | Mid: a help desk whose LangGraph agent runs in a process of its own, with a benchmark of the API while the agent hangs, blocks or crashes |
+| `ai_studio/` (package `studio`) | ✅ | Mid: a shop's reviews with three AI modules of different shapes, one of them in a process of its own |
 | `naming_convention_verifier.py` | ✅ | Reference: a custom verification rule |
 | `redis_streams_broker.py` | ✅ | Reference: a producer-side broker adapter (example scheme `redis-streams-example`); cross-process delivery also needs a consumer for the same scheme |
 | `versioned_json_serializer.py` | ✅ | Reference: a custom outbox storage serializer |
@@ -1634,6 +1633,7 @@ Documentation makes or breaks adoption. The set that ships in the repository:
 - **[Cookbook](docs/COOKBOOK.md)** — short recipes for common patterns (publish-then-listen, outbox with FastAPI, process-per-module deployment)
 - **[Deployment guide](docs/DEPLOYMENT.md)** — single-process, process-per-module and distributed topologies
 - **[Stability guide](docs/STABILITY.md)** — API stability and versioning
+- **[Agent Skill](modulith/skill/SKILL.md)** — the same knowledge for AI coding assistants, shipped in the wheel and copied into a project by `modulith skill install`
 - **[Contributing](CONTRIBUTING.md)** — development setup, tests and the pull request checklist
 
 ### Appendix D — Versioning Policy

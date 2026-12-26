@@ -70,7 +70,7 @@ Settings, their environment variables and their precedence are in [configuration
 | 1 | a violation, an invalid value for an option, a configuration error, or nothing to act on | read the message; it names the key, file or module |
 | 2 | a usage error (missing argument, unknown option), or an internal error with a traceback | fix the command line; a traceback is a bug to report, not a boundary violation |
 
-With `--json` (`verify`, `doctor`, `info`, `broker dead-letter`), stdout holds one JSON document, or nothing when the command could not run. Notes and warnings go to stderr, and the exit code is the same.
+With `--json` (`verify`, `doctor`, `info`, `events`, `broker dead-letter` and `outbox status`, `log`, `failing` and `dead-letter`), stdout holds one JSON document, or nothing when the command could not run. Notes and warnings go to stderr, and the exit code is the same.
 
 `modulith dev` and single-process `modulith run` replace themselves with uvicorn, so after a successful start their exit code is uvicorn's.
 
@@ -518,4 +518,4 @@ skipped (no router): payments
 | `modulith outbox status` exits 1 on a fresh project, so "the outbox is broken" | the default outbox is `memory` and stores nothing | nothing to fix; turn the outbox on only when asked ([outbox.md](outbox.md)) |
 | `modulith migrate` to create the app's tables | it creates only the outbox and broker tables | create your tables with your own migrations |
 | `modulith broker drop-group GROUP --yes --force` to silence a startup warning | the group's undelivered messages are deleted | ask the user; a module that is only switched off still needs its backlog |
-| `modulith info` passes, so `modulith run --topology processes` will start | `info` does not check `own_process` and `workers` names against the modules | the names are checked when the workers are derived; read the first error line of `run` |
+| `modulith info` passes, so `modulith run myapp.main:app --topology processes` will start | `info` does not check `own_process` and `workers` names against the modules | the names are checked when the workers are derived; read the first error line of `run` |

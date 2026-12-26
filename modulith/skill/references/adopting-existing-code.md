@@ -16,12 +16,16 @@ Contents: [Rules](#rules-for-the-whole-adoption) · [Audit](#step-1-audit) · [M
 4. Never add a new violation to the baseline to make it pass. The baseline holds the violations that existed when adoption began; it only shrinks.
 5. Keep `strict_boundaries` off until `modulith verify --fail-on-warnings` passes without a baseline.
 
-Install the command (`pip install 'modupy[cli]'`, or `uv add 'modupy[cli]'`), then name the import package. CLI commands otherwise take `[project] name` and fail when it differs (`error: the application package 'shop_api' failed to import (ModuleNotFoundError: No module named 'shop_api')`), and a test that publishes from its own body takes the test file for the package ([modules-and-contracts.md](modules-and-contracts.md)):
+Install modupy with its command (`pip install 'modupy[fastapi,cli]'`, or `uv add 'modupy[fastapi,cli]'`), then name the import package. CLI commands otherwise take `[project] name` and fail when it differs (`error: the application package 'shop_api' failed to import (ModuleNotFoundError: No module named 'shop_api')`):
 
 ```toml
 [tool.modulith]
 package = "myapp"
 ```
+
+No `pyproject.toml`, only a `requirements.txt`? Create one with just this table; add no `[project]` table.
+
+Run `modulith skill install`, so that every assistant working in the repository has this skill, and commit what it writes.
 
 The package must import from the project root. In a `src/` layout that is not installed, every command fails the same way until you install the project or run with `PYTHONPATH=src`.
 

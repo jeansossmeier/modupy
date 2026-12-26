@@ -23,17 +23,34 @@ are optional and gated on real need.
 ## Step 1 — Install and audit
 
 ```bash
-uv add 'modupy[cli]'         # or: pip install 'modupy[cli]'
-modulith audit                 # writes MIGRATION.md (--output to change, --force to replace one)
+uv add 'modupy[fastapi,cli]'   # or: pip install 'modupy[fastapi,cli]'
 ```
 
-(The `cli` extra installs the `modulith` command's dependencies; the bare
-`modulith` package is import-only. The command writes the report to the
-file itself and prints a short summary; `--output -` prints the report
-instead.)
+The `cli` extra brings the `modulith` command, and `fastapi` what it needs to
+serve one process per module later on; `modupy` alone is only the library. Then
+name your package, the one you import, in `pyproject.toml`:
 
-`modulith audit` reads your codebase non-destructively and produces a
-Markdown report. It never replaces a file that already exists: when
+```toml
+[tool.modulith]
+package = "app"
+```
+
+Without it the commands look for a package named like `[project] name`, and in
+a project called `shop-api` whose code lives in `app/` they stop with
+`the application package 'shop_api' failed to import`. If you have no
+`pyproject.toml`, create one that holds just this table.
+
+```bash
+modulith audit                 # writes MIGRATION.md (--output to change, --force to replace one)
+modulith skill install         # optional: teaches your AI coding assistant modupy
+```
+
+Do not run `modulith init` here: it writes a new sample project, it does not
+add modupy to the code you have.
+
+`modulith audit` reads your codebase non-destructively, writes a Markdown
+report and prints a short summary; `--output -` prints the report instead. It
+never replaces a file that already exists: when
 `MIGRATION.md` (or the `--output` file) is there, it exits with code 1
 naming the file and leaves it unchanged, and `--force` replaces it. Run
 without a path, it audits your application package: the one
@@ -112,7 +129,7 @@ app/
 └── main.py
 ```
 
-Imports change shape but the logic is identical. Run your existing test
+Every directory in it needs an `__init__.py`. Imports change shape but the logic is identical. Run your existing test
 suite to verify nothing broke. **At this point modupy is doing nothing
 yet — you've just reorganized files.**
 
@@ -146,6 +163,9 @@ flowchart LR
     F["A PR fixes<br>a violation"] --> G["modulith verify<br>--update-baseline<br>rewrites a smaller file"]
     G --> B
 ```
+
+For one import you decide to keep, write `# modulith: ignore[<rule>]` on its
+line instead: it silences that rule there and nowhere else.
 
 This is where modupy starts being useful. The verifier prevents the
 common pattern where someone "just imports something quickly" across
@@ -262,7 +282,7 @@ safe extraction.
 When you have real users in production and event loss matters, five things
 turn the outbox on:
 
-1. Install the Postgres extra.
+1. Install the driver for your database.
 2. Set `outbox = "postgres"` and `outbox_url` (or `MODULITH_OUTBOX_URL`) under
    `[tool.modulith]`.
 3. Run `modulith migrate`.
@@ -275,17 +295,19 @@ command, Postgres schemas and binding your own store follow under
 [More outbox options](#more-outbox-options).
 
 ```bash
-uv add 'modupy[postgres]'
+uv add 'modupy[postgres]'      # MySQL or SQLite: 'modupy[database]'
 ```
 
 ```toml
 [tool.modulith]
-outbox = "postgres"
+package = "app"
+outbox = "postgres"                                           # the SQL outbox, whatever the database
 outbox_url = "postgresql+asyncpg://user:pass@localhost/mydb"  # your business database, or MODULITH_OUTBOX_URL
 ```
 
 `outbox_url` is the async SQLAlchemy URL of the database your business data
-lives in. With it set, modupy binds the outbox store for you.
+lives in, such as `mysql+aiomysql://...` or `sqlite+aiosqlite:///app.db` for the
+other two. With it set, modupy binds the outbox store for you.
 
 Run the packaged schema migration. `modulith migrate` applies it to
 `outbox_url`, swapping the async driver for the sync one Alembic runs on, and
@@ -328,17 +350,23 @@ sessionmaker. The end of the block commits, before the route returns, and an
 exception rolls back the data and its events:
 
 ```python
-# app/orders/service.py
+# app/orders/_internal/service.py
+from uuid import uuid4
+
 from modulith import publish
 from modulith.builtin.outbox import transaction
 
-from app.contracts.events import OrderCreated  # your event types
+from app.contracts.events import OrderCreated
+from app.database import async_session_maker  # your own sessionmaker
+from app.orders._internal.models import Order  # and your own model
 
 
-async def place_order(order_id: str) -> None:
+async def create_order(customer_id: str) -> str:
+    order_id = str(uuid4())
     async with transaction(async_session_maker) as session:
-        session.add(Order(id=order_id))
-        await publish(OrderCreated(order_id=order_id))
+        session.add(Order(id=order_id, customer_id=customer_id))
+        await publish(OrderCreated(order_id=order_id, customer_id=customer_id))
+    return order_id
 ```
 
 Put the block in the function, not in a `yield` dependency: FastAPI runs that
@@ -351,8 +379,29 @@ sync one your sessions use. Code that already owns its commit can bind its sessi
 itself with `bind_session`/`unbind_session`; see recipe 6 in
 [docs/COOKBOOK.md](docs/COOKBOOK.md).
 
-Call `modulith.bootstrap()` and then `outbox.start()` in your ASGI lifespan's
-startup half, and `await outbox.shutdown()` in its shutdown half: module-scope
+Start the outbox with your app. If it has a lifespan already, add these calls to it:
+
+```python
+# app/main.py
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from modulith import bootstrap
+from modulith.builtin import outbox
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    bootstrap()
+    outbox.start()
+    yield
+    await outbox.shutdown()
+
+
+app = FastAPI(lifespan=lifespan)
+```
+
+It belongs in the lifespan, in this order: module-scope
 code runs before the server's event loop exists, so `configure()` there cannot
 start the retry loop that redelivers rows a crashed process left behind, and
 that loop skips every row until bootstrap has run. Keep the outbox table in the
@@ -363,6 +412,13 @@ modupy binds the store in every process-topology worker and, while
 `auto_discover` is on (the default), in the single-process server and the
 `modulith outbox` CLI; without discovery, call `outbox.configure()` yourself. A
 worker with a durable `outbox` and no store refuses to start.
+
+From now on events wait in the database across deploys, so record their fields
+once with `modulith events --update-schemas` and commit
+`.modulith-schemas.json`: `modulith verify` then fails on a change to an event
+that a saved one could not survive. `modulith outbox log <order id>` shows what
+happened to one order, and `modulith doctor` says before a deploy whether the
+outbox can work.
 
 Now `publish()` calls inside a transaction are atomically persisted.
 A crash after the commit does not lose the event. Rolled-back transactions
@@ -382,8 +438,9 @@ store from `outbox_url`: `claim_strategy`, `claim_lease_seconds`,
 (`"update"` keeps history visible; `"delete"` and `"archive"` are the
 alternatives) and `renamed_listeners`, which delivers the events saved for a
 listener you have since
-[renamed or moved](docs/DEPLOYMENT.md#renaming-or-moving-a-listener). `pool_size` and `max_overflow` size the connection pool of the
-engine it builds. `sqlite_wal = true` switches a SQLite `outbox_url` database to
+[renamed or moved](docs/DEPLOYMENT.md#renaming-or-moving-a-listener).
+`pool_size` and `max_overflow` size the connection pool of the engine it
+builds. `sqlite_wal = true` switches a SQLite `outbox_url` database to
 WAL journal mode, so readers no longer block a commit. It is off by default, is
 ignored for other databases, persists in the database file, and cannot be used
 on network filesystems. Any other key in the table is rejected at startup. An
@@ -453,7 +510,7 @@ outbox.configure(
 )
 ```
 
-The session binding above is the same either way.
+The `transaction()` blocks above are the same either way.
 
 ### Upgrading to 0.11.0: sync bound-method listener ids
 
@@ -464,13 +521,16 @@ now gets the same stored outbox listener id an `async def` method already had:
 `functools.partial` keep their ids.
 
 An outbox row stored under the old, unprefixed id no longer matches any
-listener after the upgrade. Drain the outbox first: stop publishing, then let
-the retry sweep deliver (or clear) every pending and failed row for such
-listeners before you deploy. A row left behind is never delivered to the
-method. In a single-process app each sweep logs `no registered listener` and
-counts a failed attempt until the row dead-letters (after 10 attempts by
-default). In a process-per-module worker the sweep skips the row as belonging
-to another worker, so it stays pending with no attempts and no error recorded.
+listener after the upgrade. Deploy the new version with a line that maps each
+old id to the new one, and the sweep delivers those rows:
+
+```toml
+[tool.modulith.outbox_options.renamed_listeners]
+"app.orders.service.Service.on_order" = "app.orders:app.orders.service.Service.on_order"
+```
+
+[Renaming or moving a listener](docs/DEPLOYMENT.md#renaming-or-moving-a-listener)
+says what happens to such rows without it.
 
 ---
 

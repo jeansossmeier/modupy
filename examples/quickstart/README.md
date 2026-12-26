@@ -31,7 +31,7 @@ pip install 'modupy[fastapi,cli]'
 The project is not installed: `uvicorn` and `modulith` both put the current
 directory on the import path. `pyproject.toml` names the package under
 `[tool.modulith]` (`package = "myapp"`), and that is all the CLI needs to find
-the modules; it also lets a test publish an event from its own body.
+the modules.
 
 ```bash
 $ modulith info
@@ -89,10 +89,11 @@ $ curl -s localhost:8000/inventory/ord-1
 {"order_id":"ord-1","reserved":true}
 ```
 
-For development, let uvicorn restart on every edit:
+For development, `modulith dev` restarts it on every edit and prints one line
+per published event, with who listened and how long that took:
 
 ```bash
-uvicorn myapp.main:app --reload
+modulith dev myapp.main:app
 ```
 
 ## Run the same code, one process per module

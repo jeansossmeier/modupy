@@ -1768,7 +1768,13 @@ modupy configures no exporter. Set up an OpenTelemetry tracer provider in your a
 
 ### Adding a New Module
 
-1. Create the subpackage: `myapp/my_module/__init__.py`
+1. Run `modulith add module my_module`. It writes the package `myapp/my_module/` with a router, a test for it, and the line in `main.py` that mounts the router:
+
+   ```python
+   app.include_router(my_module_router, prefix="/my_module")
+   ```
+
+   By hand, the package needs an `__init__.py` that re-exports `router`, and `main.py` needs that line: without it the routes answer 404 in one process and work with one process per module, which never runs `main.py`.
 2. Optionally add a manifest: `myapp/my_module/_manifest.py`
 3. Restart: in single-process, restart the app; in topology mode, restart `modulith run`, because it derives its workers and proxy routes once at startup, so a module added later has no worker to restart (under Kubernetes, regenerate the manifests with `modulith k8s-manifest` and roll them out)
 

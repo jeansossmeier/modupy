@@ -3,7 +3,7 @@
 Read this when:
 
 - an event must not be lost: the order was saved, so `OrderCreated` has to reach `payments`;
-- you are turning the outbox on, or putting a database session around a `publish()`;
+- you are turning the outbox on, or writing code that saves data and publishes an event about it;
 - a listener keeps failing, or `modulith outbox ...` shows rows you have to act on.
 
 ## Contents
@@ -25,7 +25,7 @@ Read this when:
 The default is `outbox = "memory"`: nothing is stored.
 `publish()` runs every listener of the event, waits for all of them and re-raises the first error.
 
-| Situation | Outbox off (`memory`) | Outbox on, published inside a bound session |
+| Situation | Outbox off (`memory`) | Outbox on, published inside `transaction()` |
 |---|---|---|
 | A listener raises | `publish()` raises in your caller; nothing retries the listener | the failure is recorded and the listener is retried; your request has already returned |
 | The process dies while listeners run | the ones that had not finished never run, and nothing remembers the event | the event is in the database and is delivered after the restart |
@@ -35,7 +35,7 @@ Check which one a project uses with `modulith info` (the `outbox:` line), or the
 
 ## Turn it on
 
-All four steps are required. With step 4 skipped, nothing is saved: every event is delivered directly, as before, and the first publish of each event type logs a WARNING that says `was not saved in the outbox`.
+The first four steps are required. With step 4 skipped, nothing is saved: every event is delivered directly, as before, and the first publish of each event type logs a WARNING that says `was not saved in the outbox`.
 
 **1. Install the database extra.**
 
@@ -144,6 +144,8 @@ Why each lifespan line is there:
 - `bootstrap()` is otherwise lazy and first runs at the first `publish()`. Until then no store is bound and `outbox.start()` does nothing, so rows a crashed process left behind would wait for the next order. The publish that finally starts the loop logs a WARNING that starts `the outbox retry loop starts only now`.
 - `outbox.start()` must run inside the server's event loop, which is why it sits in the lifespan and not at module scope.
 - `outbox.shutdown()` gives deliveries in flight 10 seconds, then cancels them; their rows are delivered again after the restart. It is final for the process: do not start a second lifespan in the same process.
+
+**5. Record the event schemas.** From now on events wait in the database across deploys. Run `modulith events --update-schemas` and commit `.modulith-schemas.json`: `modulith verify` then fails on a change to an event that a saved one could not survive, and names the safe way.
 
 ## What "published inside a transaction" means
 
@@ -297,7 +299,7 @@ A lease is renewed while its listener runs, for at most ten lease lengths (600 s
 
 ## Tests
 
-The pytest fixtures give every test a fresh runtime, which reads the same `pyproject.toml`. With `outbox_url` set, a test that publishes inside a bound session writes to that database.
+The pytest fixtures give every test a fresh runtime, which reads the same `pyproject.toml`. With `outbox_url` set, a test that publishes inside `transaction()` writes to that database.
 Mark a test `@pytest.mark.modulith_no_outbox` to bind no store, so every `publish()` in it is delivered in memory.
 Fixtures, `Scenario` and patterns are in [testing.md](testing.md).
 
@@ -334,7 +336,7 @@ Run `modulith doctor` after any change to outbox settings. All its checks are in
 | A URL without a driver, such as `postgresql://` or `sqlite:///` | the store needs an async driver, and the default one is synchronous on most SQLAlchemy versions; startup then stops with a `ConfigurationError` | `postgresql+asyncpg://`, `mysql+aiomysql://`, `sqlite+aiosqlite:///` |
 | Catching every exception inside a listener "so it never fails" | the row is marked delivered and the event is gone | let it raise: the outbox retries and dead-letters it |
 | Running `modulith outbox dead-letter --retry-all` from a laptop to "poke production" | the listeners run on the laptop, with the laptop's environment | run it in the app's environment |
-| Assuming a listener that publishes is durable because the first event was | each hop needs its own bound, committed session | open a `transaction()` in the listener too |
+| Assuming a listener that publishes is durable because the first event was | each hop needs a transaction of its own | open a `transaction()` in the listener too |
 | Expecting `modulith outbox status` to see a store configured in a lifespan | the command is another process | set `outbox_url` |
 
 Further reading: [Durable Single-Process](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#durable-single-process-outbox-pattern) and [ARCHITECTURE.md section 7](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md#7-the-transactional-outbox).

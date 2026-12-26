@@ -42,6 +42,8 @@ QUICKSTART_README = QUICKSTART / "README.md"
 PITCH = "The 30-second pitch"
 QUICKSTART_SECTIONS = (PITCH, "Quickstart")
 PATH_COMMENT = re.compile(r"^#\s*([\w./-]+\.py)\s*$")
+# A file the reader adds to the quickstart later on: defined, but not part of the example.
+NEW_FILE_COMMENT = re.compile(r"^#\s*([\w./-]+\.py), a new file$", re.MULTILINE)
 BANNER = re.compile(r"discovered (\d+) module\(s\): (.+)")
 EMPTY_INIT = re.compile(r"`((?:[\w.-]+/)+__init__\.py)`")
 TREE_BRANCHES = ("├──", "└──")
@@ -173,6 +175,11 @@ def test_readme_examples_define_every_module_they_import() -> None:
     blocks = _python_blocks()
     package = _example_package(blocks)
     defined = {_module_name(path) for _block, path in blocks if path is not None}
+    defined |= {
+        _module_name(path)
+        for block, _path in blocks
+        for path in NEW_FILE_COMMENT.findall(block.body.partition("\n")[0])
+    }
 
     dangling: list[str] = []
     for block, path in blocks:

@@ -164,7 +164,7 @@ modulith → process topology: 2 worker(s) [inventory,orders:9001, payments:9002
 3. **Each module consumes in its own group**, `modulith-<module>` (for example `modulith-payments`). Replicas of a module share the group, so one of them handles each event.
 4. **Events travel as JSON.** Fields may be `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, `Enum`, a nested dataclass, a `list`, `tuple`, `set`, `frozenset` or `dict` of those. Anything else makes `publish()` raise `TypeError: cannot JSON-serialize OrderCreated.customer: a Customer has no JSON form.` A payload over `max_payload_bytes` (16 MiB) is refused with a `ConfigurationError`.
 5. **Delivery is asynchronous and at least once.** `publish()` returns once the broker has the event, before any other module handled it, so a read right after a write can find the old state. Listeners must be safe to run twice. Events are not ordered: a worker runs up to `dispatch_concurrency` listeners at once (10), and a retry runs after later events.
-6. **Without the outbox, the send happens inside `publish()`**, and a broker failure raises in your caller. With the outbox and a bound session, the send is saved with your data and made after the commit ([outbox.md](outbox.md)).
+6. **Without the outbox, the send happens inside `publish()`**, and a broker failure raises in your caller. With the outbox, inside `transaction()`, the send is saved with your data and made after the commit ([outbox.md](outbox.md)).
 7. **A direct call into another module runs in the caller's process.** If `payments` imports and calls `orders.is_fulfilled()`, it runs against the `payments` worker's own copy of `orders`' memory. Read shared state from the database, or react to events.
 
 ## Brokers
@@ -313,6 +313,6 @@ The proxy serves three endpoints on the public port:
 | Probing `/health` on port 8000 | the proxy answers 404 for it | `/_modulith/live` and `/_modulith/health` |
 | Running `shm`, or `database` on SQLite, across machines or pods | each host has its own file; events never arrive | PostgreSQL, MySQL or Redis |
 | Expecting `modulith broker dead-letter --retry-all` to run the listeners | it only re-queues; the workers must be running | start the workers, then check `modulith broker dead-letter` again |
-| Editing `pyproject.toml` or a template under `modulith dev --topology processes` and waiting for a reload | only a changed `.py` file restarts the workers | restart the command |
+| Editing `pyproject.toml` or a template under `modulith dev myapp.main:app --topology processes` and waiting for a reload | only a changed `.py` file restarts the workers | restart the command |
 
 Further reading: [Process-Per-Module Topology](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#process-per-module-topology) and [ARCHITECTURE.md sections 8 and 10](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md#8-cross-process-delivery).
