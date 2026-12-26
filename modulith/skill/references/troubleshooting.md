@@ -320,7 +320,7 @@ WARNING:  broker group 'modulith-inventory' is not derived by any module of this
 ## Outbox commands find no store
 
 ```text
-no outbox store: outbox is 'postgres', but no store is bound in this process.
+error: no outbox store: outbox is 'postgres', but no store is bound in this process.
 Set outbox_url (MODULITH_OUTBOX_URL), or call outbox.configure(...) where a module is imported: main.py does not run here.
 ```
 
