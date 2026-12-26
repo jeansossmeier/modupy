@@ -197,23 +197,56 @@ def install_access_log_filter() -> None:
     install_filter_once("uvicorn.error", LogTargetQueryFilter(_WEBSOCKET_LINE, 1))
 
 
+# What httpx logs for each request it sends: method, URL, HTTP version, status
+# and reason phrase.
+_HTTPX_REQUEST_LINE = 'HTTP Request: %s %s "%s %d %s"'
+
+
+def quiet_httpx() -> None:
+    """Log the requests httpx sends only when debugging, without their query strings.
+
+    httpx logs each one at INFO. A level the application gave the ``httpx``
+    logger stays.
+    """
+    install_filter_once("httpx", LogTargetQueryFilter(_HTTPX_REQUEST_LINE, 1))
+    httpx_logger = logging.getLogger("httpx")
+    if httpx_logger.level == logging.NOTSET and logging.getLogger().level > logging.DEBUG:
+        httpx_logger.setLevel(logging.WARNING)
+
+
+def _name_levels_in_unhandled_logs() -> None:
+    """Start each record that reaches no handler, which Python prints bare, with
+    its level, which the supervisor reads off the line."""
+    from uvicorn.logging import DefaultFormatter
+
+    if logging.lastResort is not None:
+        logging.lastResort.setFormatter(
+            DefaultFormatter("%(levelprefix)s %(name)s: %(message)s", use_colors=False)
+        )
+
+
+def _apply_server_log_level() -> None:
+    """Show the application's and modulith's records at uvicorn's log level.
+
+    uvicorn sets up only its own loggers, so without this a worker drops
+    everything below WARNING whatever ``--log-level`` says. An application that
+    gave the root logger a handler keeps its own setup, and one that does so
+    later replaces this one.
+    """
+    root = logging.getLogger()
+    if root.handlers or logging.lastResort is None:
+        return
+    level = logging.getLogger("uvicorn.error").getEffectiveLevel()
+    root.setLevel(level)
+    logging.lastResort.setLevel(level)
+    quiet_httpx()
+
+
 # How long a worker whose supervisor died gets to finish the shutdown the
 # parent-death SIGTERM started before it exits hard: what the supervisor's own
 # stop() waits by default before it SIGKILLs a worker.
 _ORPHAN_GRACE_SECONDS = 30.0
 _PARENT_POLL_SECONDS = 1.0
-
-
-def _let_the_supervisor_speak() -> None:
-    """Leave out what the command that started the supervisor has printed, and
-    name the level of a record nobody configured logging for.
-
-    Without a handler such a record reaches stderr as its bare message, and the
-    supervisor, which relays the line, could not tell an error from a warning.
-    """
-    _mute_broker_default_announcements()
-    if logging.lastResort is not None:
-        logging.lastResort.setFormatter(logging.Formatter("%(levelname)s:  %(message)s"))
 
 
 def _start_parent_watchdog() -> None:
@@ -270,10 +303,17 @@ class _WorkerConfigurationError(ConfigurationError, RuntimeError, SystemExit):
 
 @contextmanager
 def _mistakes_in_one_line() -> Iterator[None]:
+    """For the steps that read settings, never for an import of the application's:
+    an error its own code raises keeps the traceback that names the file."""
+    from ._bootstrap_failure import bootstrap_failure
+
     try:
         yield
-    except ConfigurationError as exc:
-        raise _WorkerConfigurationError(str(exc)) from exc
+    except Exception as exc:
+        message = bootstrap_failure(exc)
+        if message is None:
+            raise
+        raise _WorkerConfigurationError(message) from exc
 
 
 def _import_named(dotted: str, variable: str) -> ModuleType:
@@ -283,13 +323,12 @@ def _import_named(dotted: str, variable: str) -> ModuleType:
     except ModuleNotFoundError as exc:
         if exc.name is None or not f"{dotted}.".startswith(f"{exc.name}."):
             raise  # something the module itself imports
-        raise ConfigurationError(
+        raise _WorkerConfigurationError(
             f"{variable}={os.environ.get(variable)!r}: there is no module {dotted!r}. Check "
             "the name, and that the application is installed or in the working directory"
         ) from exc
 
 
-@_mistakes_in_one_line()
 def create_app() -> FastAPI:
     """Build a FastAPI app exposing only this worker's module.
 
@@ -315,8 +354,13 @@ def create_app() -> FastAPI:
     imported with it, but their listeners are ignored in this worker. Mounts
     the module's ``router`` under
     ``/<module>`` and adds a ``/health`` endpoint; a module that exposes no
-    ``router`` still starts (listener-only workers are legitimate) but says so
-    at WARNING, because otherwise its 404s have no explanation anywhere.
+    ``router`` still starts (listener-only workers are legitimate) but says so,
+    because otherwise its 404s have no explanation anywhere: at INFO when the
+    module has listeners, at WARNING when it has none, and at DEBUG under a
+    supervisor, which has said it for every module.
+
+    A setting that keeps the worker from starting is one line and exit 1; an
+    error the application's own code raises keeps its traceback.
 
     The OpenAPI schema and doc UIs are served under the module prefix too
     (``/<module>/openapi.json``, ``/<module>/docs``, ``/<module>/redoc``), which
@@ -330,27 +374,31 @@ def create_app() -> FastAPI:
     WebSocket handshake lines never carry a query string, whoever launched
     uvicorn: the supervisor, a Kubernetes manifest or the Dockerfile
     ``modulith extract`` writes.
+
+    Logs reach stderr at uvicorn's ``--log-level``, each line starting with its
+    level, unless the application configures the root logger itself.
     """
     module_name = os.environ.get("MODULITH_MODULE")
     app_package = os.environ.get("MODULITH_APP_PACKAGE")
     if not module_name or not app_package:
-        raise ConfigurationError(
+        raise _WorkerConfigurationError(
             "process-per-module worker requires the MODULITH_MODULE and "
             "MODULITH_APP_PACKAGE environment variables to be set"
         )
     names = list(dict.fromkeys(name.strip() for name in module_name.split(",")))
     if not all(names):
-        raise ConfigurationError(
+        raise _WorkerConfigurationError(
             f"MODULITH_MODULE={module_name!r} names an empty module: expected a "
             "module name, or module names separated by commas"
         )
     module_name = ",".join(names)
 
     install_access_log_filter()
+    _name_levels_in_unhandled_logs()
     _start_parent_watchdog()
     supervised = bool(os.environ.get("MODULITH_SUPERVISOR_PID"))
     if supervised:
-        _let_the_supervisor_speak()
+        _mute_broker_default_announcements()  # the command that started it has printed them
 
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse
@@ -367,8 +415,9 @@ def create_app() -> FastAPI:
     _import_named(app_package, "MODULITH_APP_PACKAGE")
     # auto_discover=False: bootstrap must NOT walk and import sibling modules —
     # selective import is the whole point of an isolated worker.
-    configure(package=app_package, auto_discover=False, topology="processes")
-    bootstrap()
+    with _mistakes_in_one_line():
+        configure(package=app_package, auto_discover=False, topology="processes")
+        bootstrap()
 
     contracts_module = _runtime.config.contracts_module if _runtime.config else "contracts"
     _import_contracts(app_package, contracts_module)
@@ -396,10 +445,13 @@ def create_app() -> FastAPI:
             _runtime.plugin_manager.hook.modulith_after_module_load(
                 module=ModuleInfo(name=name, package=package)
             )
+    # After everything of the application's that may configure logging.
+    _apply_server_log_level()
     if known is not None:
         _report_unlisted_listeners(app_package, names, known["consumers"])
-    _runtime.bind_configured_outbox()
-    _require_outbox_store()
+    with _mistakes_in_one_line():
+        _runtime.bind_configured_outbox()
+        _require_outbox_store()
     instance = uuid4().hex
 
     @asynccontextmanager
@@ -622,7 +674,7 @@ def create_app() -> FastAPI:
         if router is not None:
             mounted = len(app.router.routes)
             app.include_router(router, prefix=f"/{name}")
-            logger.info("mounted router for module %r under /%s", name, name)
+            logger.debug("mounted router for module %r under /%s", name, name)
             # Asks each route whether it would answer GET /health, because FastAPI
             # may keep an included router as one wrapper route rather than
             # flattening its routes into app.routes.
@@ -649,17 +701,12 @@ def create_app() -> FastAPI:
             # Without it the worker still boots and still reports healthy, so an
             # APIRouter defined in a submodule (orders/api.py) and never
             # re-exported turns into a 404 on every path under /<module> with
-            # nothing to explain it.
-            #
-            # WARNING rather than INFO because uvicorn configures only its own
-            # loggers and leaves the root logger without a handler: INFO from this
-            # logger is dropped in any deployment that doesn't set logging up
-            # itself, and the one line explaining a dark worker has to survive the
-            # default configuration. It costs a listener-only module one line per
-            # process start, which the message names as the expected case. Under a
-            # supervisor, _log_http_surface has said so for every module.
+            # nothing to explain it. A module with listeners has a purpose
+            # without a router, so only one without any is worth a WARNING. Under
+            # a supervisor, _log_http_surface has said so for every module.
+            alone = logging.INFO if _listens(package) else logging.WARNING
             logger.log(
-                logging.DEBUG if supervised else logging.WARNING,
+                logging.DEBUG if supervised else alone,
                 "module %r exposes no 'router' attribute — this worker serves no "
                 "HTTP routes, so every request to /%s/... returns 404. Expected "
                 "for a listener-only module; otherwise %s.",
@@ -670,13 +717,26 @@ def create_app() -> FastAPI:
                 "(e.g. 'from .api import router' in its __init__.py)",
             )
 
-    logger.info("worker app built for module %r (package %r)", module_name, app_package)
+    logger.debug("worker app built for module %r (package %r)", module_name, app_package)
     return app
 
 
 def consumer_group(module_name: str) -> str:
     """The broker consumer group a module's workers share."""
     return f"modulith-{module_name}"
+
+
+def _listens(package: str) -> bool:
+    """Whether the module ``package`` registered any listener."""
+    from .runtime import _runtime
+
+    bus = _runtime.event_bus
+    assert bus is not None  # bootstrapped
+    return any(
+        _runtime._listener_owners.get(handler) == package
+        for event_type in bus.registered_event_types()
+        for handler in bus.listeners_for(event_type)
+    )
 
 
 def _report_unlisted_listeners(

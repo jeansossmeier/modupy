@@ -279,7 +279,6 @@ def test_extract_env_example_configures_the_runtime_outbox_with_one_url():
     assert "MODULITH_DB_URL" not in text  # neither the service nor `modulith migrate` needs it
 
 
-<<<<<<< HEAD
 @pytest.mark.parametrize("explicit", [False, True])
 def test_a_service_extracted_from_an_in_memory_app_starts_with_the_files_written_for_it(
     explicit: bool, tmp_path: Path, monkeypatch, make_fake_app
@@ -363,16 +362,9 @@ def test_the_service_runs_on_the_python_the_source_project_requires(
     assert dockerfile.startswith(f"FROM python:{image or running}-slim\n")
 
 
-def test_extract_readme_lists_the_outbox_variables_and_scopes_the_db_url():
-    table = _readme_section(_extracted_readme(), "Environment variables")
-||||||| 4145127
-def test_extract_readme_lists_the_outbox_variables_and_scopes_the_db_url():
-    table = _readme_section(_extracted_readme(), "Environment variables")
-=======
 def test_extract_readme_lists_the_outbox_variables():
     readme = _extracted_readme()
     table = _readme_section(readme, "Environment variables")
->>>>>>> 26ac8f8
 
     assert "| `MODULITH_OUTBOX` |" in table
     assert "| `MODULITH_OUTBOX_URL` |" in table
@@ -829,16 +821,16 @@ def test_extract_lists_files_it_cannot_scan_as_blockers(make_fake_app, monkeypat
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     make_fake_app({"orders": "", "inventory": ""}, extra_files={"contracts/__init__.py": ""})
     orders = tmp_path / "fakeapp" / "orders"
-    # An Emacs lock file: a symlink to nowhere.
-    (orders / ".#api.py").symlink_to(orders / "no-such-target")
-    (orders / "generated.py").write_text(_DEEP_EXPRESSION, encoding="utf-8")
+    (orders / "api.py").symlink_to(orders / "no-such-target")
+    # Nested past what the parser reads.
+    (orders / "generated.py").write_text(f"x = {'-' * 100_000}1\n", encoding="utf-8")
     out_dir = tmp_path / "orders-service"
 
     result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
-    assert "fakeapp/orders/.#api.py could not be parsed" in result.output
+    assert "fakeapp/orders/api.py could not be read" in result.output
     assert "fakeapp/orders/generated.py could not be parsed" in result.output
     assert not out_dir.exists()
 

@@ -52,7 +52,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from types import FrameType
 from typing import TYPE_CHECKING, Any
@@ -60,10 +60,9 @@ from typing import TYPE_CHECKING, Any
 from ._uvicorn import KEEP_ALIVE_S
 from ._worker import (
     LIVENESS_PROBE_TARGET,
-    LogTargetQueryFilter,
     install_access_log_filter,
-    install_filter_once,
     module_router,
+    quiet_httpx,
     unexported_router_hint,
 )
 
@@ -133,7 +132,9 @@ async def _health_answer(host: str, port: int, timeout: float) -> bool | None:
             writer.close()
 
     try:
-        return (await asyncio.wait_for(status_line(), timeout)).startswith(b"HTTP/")
+        # Not wait_for: on Python 3.11 it drops a cancel landing as the poll ends.
+        async with asyncio.timeout(timeout):
+            return (await status_line()).startswith(b"HTTP/")
     except TimeoutError:  # an OSError too, so caught first
         return False
     except OSError:
@@ -178,8 +179,20 @@ async def _exited(proc: asyncio.subprocess.Process) -> int:
 _REUSE_ADDRESS = os.name == "posix" and sys.platform != "cygwin"
 # The address every worker binds (see _default_command) and the proxy routes to.
 _WORKER_HOST = "127.0.0.1"
-# How often a respawn waiting for its port re-probes it.
+# Well past the proxy's 4 s idle expiry (proxy._KEEPALIVE_EXPIRY), so the proxy
+# does not reuse a connection its worker is closing. A command-line flag, so an
+# inherited UVICORN_TIMEOUT_KEEP_ALIVE cannot shorten it.
+_WORKER_KEEPALIVE_SECONDS = 30
+# How often a start or a respawn waiting for a port re-probes it.
 _PORT_POLL_INTERVAL = 0.1
+# How long a start waits for a worker port to be released. The workers of a
+# killed supervisor end by themselves: one that still answers notices within a
+# second, one whose event loop is blocked is ended after 30 s more (see
+# ``modulith._worker._start_parent_watchdog``).
+_ANSWERING_HOLDER_SECONDS = 3.0
+_SILENT_HOLDER_SECONDS = 35.0
+# How often a starting deployment is asked whether it is up yet.
+_READY_POLL_INTERVAL = 0.2
 
 
 def _port_held(port: int) -> bool:
@@ -203,7 +216,7 @@ def _port_held(port: int) -> bool:
         failure = exc
     else:
         return False
-    logger.warning("cannot probe port %d: %s; not waiting for it to be released", port, failure)
+    logger.warning("cannot probe port %d: %s; taking it as free", port, failure)
     return False
 
 
@@ -337,17 +350,22 @@ def _build_worker_env(spec: WorkerSpec) -> dict[str, str]:
     env > broker_options order and prevents a pyproject URL forwarded in
     ``spec.env`` from clobbering a deployment ``MODULITH_BROKER_URL``.
 
-    ``FORWARDED_ALLOW_IPS`` is dropped from the inherited environment so
-    workers trust forwarded headers only from the local proxy at 127.0.0.1.
+    ``FORWARDED_ALLOW_IPS``, under both names uvicorn reads, is dropped from the
+    inherited environment so workers trust forwarded headers only from the local
+    proxy at 127.0.0.1.
     So are ``MODULITH_EVENT_CONSUMERS`` and ``MODULITH_REMOTE_EVENT_TYPES``,
     which only ``spec.env`` may set (see ``derive_specs_from_config``): without
     them a worker sends every event to the broker rather than trust a list
     made for another layout.
     """
     env = dict(os.environ)
-    env.pop("FORWARDED_ALLOW_IPS", None)
-    env.pop("MODULITH_EVENT_CONSUMERS", None)
-    env.pop("MODULITH_REMOTE_EVENT_TYPES", None)
+    for name in (
+        "FORWARDED_ALLOW_IPS",
+        "UVICORN_FORWARDED_ALLOW_IPS",
+        "MODULITH_EVENT_CONSUMERS",
+        "MODULITH_REMOTE_EVENT_TYPES",
+    ):
+        env.pop(name, None)
     if spec.env:
         for key, value in spec.env.items():
             if key.startswith("MODULITH_BROKER") and env.get(key):
@@ -366,12 +384,7 @@ def _build_worker_env(spec: WorkerSpec) -> dict[str, str]:
 
 
 def _default_command(spec: WorkerSpec, port: int) -> list[str]:
-    """The production worker command: uvicorn hosting one module's app.
-
-    The worker keeps an idle connection far longer than the proxy's pools do
-    (httpx: 5 s), so the proxy never sends a request on one the worker is
-    closing. The proxy's own server adds the ``Date`` and ``Server`` headers.
-    """
+    """The production worker command: uvicorn hosting one module's app."""
     return [
         sys.executable,
         "-m",
@@ -383,9 +396,11 @@ def _default_command(spec: WorkerSpec, port: int) -> list[str]:
         "--port",
         str(port),
         "--timeout-keep-alive",
-        "30",
-        "--no-date-header",
-        "--no-server-header",
+        str(_WORKER_KEEPALIVE_SECONDS),
+        # Beats an inherited WEB_CONCURRENCY, which would make uvicorn fork
+        # several servers and restart them itself, out of the supervisor's sight.
+        "--workers",
+        "1",
     ]
 
 
@@ -434,7 +449,8 @@ class _RestartPolicy:
         roughly max_restarts/window would keep a window's in-window count at
         or below max_restarts forever, so it would be respawned indefinitely
         without ever tripping. Consecutive counting catches any steady
-        crash loop regardless of how far apart the crashes are.
+        crash loop whose runs stay shorter than ``healthy_uptime``, however
+        far apart its crashes are.
     """
 
     def __init__(
@@ -541,8 +557,6 @@ class Supervisor:
         # Instances the breaker has given up on — surfaced for health reporting.
         self._failed_instances: set[str] = set()
         self._stopping = False
-        # Ports held by another process before their worker first started.
-        self._taken_ports: set[int] = set()
         # Set by hold_restarts() and stop(): nothing is respawned from then on.
         # A monitor mid-backoff (up to restart_max_delay) wakes on it instead of
         # blocking stop() until the shutdown_timeout cancellation backstop.
@@ -585,16 +599,6 @@ class Supervisor:
                 sys.platform,
             )
         for name, spec, port in self._instance_plan():
-            if _port_held(port):
-                self._taken_ports.add(port)
-                logger.warning(
-                    "worker %s: port %d is already in use, by another program or by a worker "
-                    "of an earlier run that is still stopping. The module answers once the "
-                    "port is free; to use other ports, start with --worker-port-base (or "
-                    "[tool.modulith] worker_port_base)",
-                    name,
-                    port,
-                )
             proc = await self._spawn(name, spec, port)
             self._monitor_tasks.append(
                 asyncio.create_task(self._monitor_worker(name, spec, port, proc))
@@ -765,15 +769,11 @@ class Supervisor:
             delay = policy.on_crash(uptime=uptime, now=time.monotonic())
             if delay is None:
                 if port_still_held:
-                    holder = (
-                        ""
-                        if port in self._taken_ports
-                        else ", probably one the dead worker started"
-                    )
                     advice = (
-                        f"Port {port} was still held by another process{holder}, when it "
-                        "was last respawned: stop that process or move the workers with "
-                        "--worker-port-base, then restart the supervisor."
+                        f"Port {port} was still held by another process, another program "
+                        "or one the dead worker started, when it was last respawned: stop "
+                        "that process or move the workers with --worker-port-base, then "
+                        "restart the supervisor."
                     )
                 else:
                     advice = "Fix the module and restart the supervisor."
@@ -856,8 +856,8 @@ class Supervisor:
         It is armed once the worker's port first accepts a connection, which
         uvicorn does only after the app's startup, so a slow start is never
         taken for a hang while a worker that blocks before it ever answers is
-        still caught. It never kills during ``stop()``, which gives workers
-        their own time to exit.
+        still caught. It never kills once a shutdown has begun (see
+        ``hold_restarts``), which gives workers their own time to exit.
         """
         timeout = self._liveness_timeout
         assert timeout is not None
@@ -873,7 +873,7 @@ class Supervisor:
                 if answer is False and answered_at is None:
                     answered_at = polled_at
                 silent = answered_at is not None and time.monotonic() - answered_at >= timeout
-                if silent and not self._stopping and proc.returncode is None:
+                if silent and not self._stop_event.is_set() and proc.returncode is None:
                     logger.error(
                         "worker %s has not answered /health for %gs (pid %s); killing "
                         "it, and restarting it as after a crash",
@@ -895,23 +895,21 @@ class Supervisor:
         inherits its listening socket and can outlive it. Every respawn
         would then fail to bind, and each failure would count as a crash,
         so a hold of a few tens of seconds would make the breaker abandon the
-        module for good. Waiting here costs no crash. Past the bound the
+        module for good. Another program can take the port too, between two
+        workers. Waiting here costs no crash. Past the bound the
         respawn goes ahead, and the breaker handles a port that stays held.
         ``stop()`` ends the wait at once. The processes holding the port are
         left alone.
         """
         if not _port_held(port):
-            self._taken_ports.discard(port)
             return False
         bound = self._restart_max_delay
         logger.warning(
-            "worker %s: port %d is still in use, %s; waiting up to %gs for it to be "
-            "released before respawning",
+            "worker %s: port %d is in use, by another program or by a process the dead "
+            "worker started; waiting up to %gs for it before respawning. Stop it, or move "
+            "the workers with --worker-port-base",
             name,
             port,
-            "as it was before the worker first started"
-            if port in self._taken_ports
-            else "probably by a process the dead worker started",
             bound,
         )
         deadline = time.monotonic() + bound
@@ -922,7 +920,6 @@ class Supervisor:
                 )
             except TimeoutError:
                 if not _port_held(port):
-                    self._taken_ports.discard(port)
                     return False
             else:
                 return False
@@ -935,17 +932,16 @@ class Supervisor:
 
         Each line is re-emitted at the severity the WORKER gave it, never at a
         fixed level: re-logging everything at INFO would put the supervisor's
-        own level filter in charge of what an operator sees, and since nothing
-        configures the root logger in a plain deployment, that would silently
-        swallow every warning a worker emits — including the one saying a
-        module exposes no ``router`` and therefore 404s every request.
+        own level filter in charge of what an operator sees, and with
+        ``--log-level warning`` that would swallow every warning a worker
+        emits, a listener's failure included.
 
         ``default_level`` is the severity for a line that carries no level
         token, and differs by stream because the two streams mean different
-        things. On stderr an untagged line comes either through
-        ``logging.lastResort`` (nothing configures logging in a worker
-        process, and lastResort only emits WARNING and above) or from an
-        interpreter-level traceback, so WARNING is its floor. stdout is not a
+        things. A worker starts its log lines with their level (see
+        ``modulith._worker``), so on stderr an untagged line comes from a
+        traceback, a warning Python prints, or an application whose own log
+        format does not start with one: WARNING is its floor. stdout is not a
         logging stream at all — uvicorn logs to stderr — so a line there is
         application ``print()`` output making no severity claim, and stays at
         INFO. Untagged lines are never promoted past their floor, which is
@@ -1001,12 +997,12 @@ class Supervisor:
         logger.log(level or default_level, "[%s] %s", prefix, text)
 
     def hold_restarts(self) -> None:
-        """Respawn nothing from here on: a shutdown has begun.
+        """Respawn nothing and kill nothing as hung from here on: a shutdown has begun.
 
         ``stop()`` runs only once the proxy has drained. Until then a worker
         that got the shutdown signal as well (systemd signals the whole control
         group, a Windows console every process attached to it) would look
-        crashed and be started again.
+        crashed and be started again, or, with its port closed, look hung.
         """
         self._stop_event.set()
 
@@ -1122,9 +1118,57 @@ def _rules_from_specs(specs: list[WorkerSpec]) -> list[RoutingRule]:
     ]
 
 
-# What httpx logs for each request it sends: method, URL, HTTP version, status
-# and reason phrase.
-_HTTPX_REQUEST_LINE = 'HTTP Request: %s %s "%s %d %s"'
+def _trusting_forwarded_headers(app: Any, allowed: str) -> Any:
+    """``app`` behind uvicorn's proxy-headers middleware for the peers ``allowed`` lists.
+
+    The first request that brings those headers from any other peer logs one
+    WARNING. Behind an ingress the operator did not list, every client would
+    otherwise become the ingress and https become http with nothing to say so.
+    """
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    trusting: Any = ProxyHeadersMiddleware(app, trusted_hosts=allowed)
+    warned = False
+
+    async def serve(scope: Any, receive: Any, send: Any) -> None:
+        nonlocal warned
+        if not warned and scope["type"] != "lifespan" and scope.get("client"):
+            peer = scope["client"][0]
+            # uvicorn before 0.31 keeps the hosts in a plain set, "*" included.
+            trusted = peer in trusting.trusted_hosts or "*" in trusting.trusted_hosts
+            if not trusted and any(
+                name in (b"x-forwarded-for", b"x-forwarded-proto") for name, _ in scope["headers"]
+            ):
+                warned = True
+                logger.warning(
+                    "ignored X-Forwarded-For/X-Forwarded-Proto from %s, which "
+                    "FORWARDED_ALLOW_IPS does not list. If that is your ingress or load "
+                    "balancer, set FORWARDED_ALLOW_IPS to its address or network: until "
+                    "then workers take it for every client, and https for http. If it is a "
+                    "client, ignoring them is right. Logged once.",
+                    peer,
+                )
+        await trusting(scope, receive, send)
+
+    return serve
+
+
+async def _announce_ready(server: Any, host: str, worker_ports: Sequence[int]) -> None:
+    """Log the deployment's URL once the proxy and every worker accept requests.
+
+    The proxy logs its own address before the workers it starts with are up, so
+    their startup lines bury it and it promises too much.
+    """
+    while not server.started:
+        await asyncio.sleep(_READY_POLL_INTERVAL)
+    for worker_port in worker_ports:
+        while not await _health_answer(_WORKER_HOST, worker_port, _LIVENESS_POLL_INTERVAL):
+            await asyncio.sleep(_READY_POLL_INTERVAL)
+    # The bound port, which --port 0 leaves to the system.
+    port = server.servers[0].sockets[0].getsockname()[1]
+    logger.info(
+        "ready, every worker is up: http://%s:%d", f"[{host}]" if ":" in host else host, port
+    )
 
 
 async def _serve_uvicorn(
@@ -1134,6 +1178,7 @@ async def _serve_uvicorn(
     *,
     on_signal: Callable[[int], None] | None = None,
     restart: asyncio.Event | None = None,
+    worker_ports: Sequence[int] = (),
 ) -> None:
     """Default proxy server: run uvicorn until a shutdown signal arrives.
 
@@ -1152,30 +1197,37 @@ async def _serve_uvicorn(
     The access lines it writes carry no query string: the proxy sees every
     client's request, and tokens passed as query parameters must not reach the
     logs. Each worker does the same in ``create_app``. The proxy forwards
-    through httpx, which logs every request it sends at INFO with the URL it
-    requested, query string included; those lines lose the query too. A filter
-    rather than a higher level for the ``httpx`` logger, because that line is
-    this process's only record of which worker answered a forwarded request or
-    a readiness probe.
+    through httpx, whose own line per request names the worker replica that
+    answered; it shows at DEBUG only, without the query (see ``quiet_httpx``).
 
     After a shutdown signal, requests still in flight get ``_SHUTDOWN_TIMEOUT``
     seconds to finish, the time ``stop()`` then gives the workers, before
     uvicorn cancels them; one waiting on a worker that never answers would
     otherwise hold the proxy, and every worker behind it, up for good.
+
+    The proxy trusts ``X-Forwarded-For`` and ``X-Forwarded-Proto`` only from
+    the addresses in ``FORWARDED_ALLOW_IPS``, and from no one when it is unset:
+    uvicorn's own default trusts 127.0.0.1, which would let any client on this
+    host (an SSH tunnel, ``kubectl port-forward``) choose the client address
+    and scheme the proxy forwards to every worker. See
+    ``_trusting_forwarded_headers``.
+
+    ``worker_ports`` are the workers to wait for before the ready line.
     """
     import uvicorn
 
     keep_alive = os.environ.get("UVICORN_TIMEOUT_KEEP_ALIVE", "")
     config = uvicorn.Config(
-        app,
+        _trusting_forwarded_headers(app, os.environ.get("FORWARDED_ALLOW_IPS", "")),
         host=host,
         port=port,
         log_level=logging.getLogger().getEffectiveLevel(),
         timeout_keep_alive=int(keep_alive) if keep_alive.isdecimal() else KEEP_ALIVE_S,
         timeout_graceful_shutdown=_SHUTDOWN_TIMEOUT,
+        proxy_headers=False,
     )
     install_access_log_filter()
-    install_filter_once("httpx", LogTargetQueryFilter(_HTTPX_REQUEST_LINE, 1))
+    quiet_httpx()
 
     class Server(uvicorn.Server):
         def handle_exit(self, sig: int, frame: FrameType | None) -> None:
@@ -1192,7 +1244,9 @@ async def _serve_uvicorn(
         config.timeout_graceful_shutdown = _RESTART_TIMEOUT
         server.should_exit = True
 
-    exiting = asyncio.create_task(exit_on(restart)) if restart is not None else None
+    tasks = [asyncio.create_task(_announce_ready(server, host, worker_ports))]
+    if restart is not None:
+        tasks.append(asyncio.create_task(exit_on(restart)))
     try:
         await server.serve()
         if not server.started and server.lifespan.should_exit:
@@ -1204,8 +1258,8 @@ async def _serve_uvicorn(
             raise _port_in_use_error(port) from None
         raise
     finally:
-        if exiting is not None:
-            exiting.cancel()
+        for task in tasks:
+            task.cancel()
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -1329,6 +1383,41 @@ def _check_replica_overlap(specs: list[WorkerSpec]) -> None:
             owners[port] = spec.module_name
 
 
+async def _await_worker_ports(specs: list[WorkerSpec]) -> None:
+    """Refuse a worker port another program holds: that worker would never bind,
+    and restart until the crash-loop breaker abandons its module.
+
+    The holder may be a worker of an earlier run whose supervisor was killed,
+    which is about to exit, so a held port is first given that time.
+    """
+    from .config import ConfigurationError
+
+    started = time.monotonic()
+    for spec in specs:
+        for port in _replica_ports(spec):
+            warned = False
+            while _port_held(port):
+                answers = await _health_answer(_WORKER_HOST, port, 1.0)
+                bound = _ANSWERING_HOLDER_SECONDS if answers else _SILENT_HOLDER_SECONDS
+                if time.monotonic() - started >= bound:
+                    raise ConfigurationError(
+                        f"worker port {port} ({spec.module_name}) is already in use, perhaps by "
+                        "another modupy app; move the workers with --worker-port-base, "
+                        "[tool.modulith] worker_port_base or MODULITH_WORKER_PORT_BASE"
+                    )
+                if not warned:
+                    warned = True
+                    logger.warning(
+                        "worker port %d (%s) is already in use, by another program or by a "
+                        "worker of an earlier run that is still stopping; waiting up to %gs "
+                        "for it. To use other ports, start with --worker-port-base",
+                        port,
+                        spec.module_name,
+                        bound,
+                    )
+                await asyncio.sleep(_PORT_POLL_INTERVAL)
+
+
 async def run_supervised(
     specs: list[WorkerSpec],
     proxy_host: str,
@@ -1383,8 +1472,9 @@ async def run_supervised(
 
     Raises ``ConfigurationError`` before spawning anything when ``proxy_port``
     equals any worker replica's port (see ``_check_proxy_port``), when two
-    replicas share a port, or, with the default server, when another process
-    already listens on ``(proxy_host, proxy_port)``.
+    replicas share a port, when another process already listens on
+    ``(proxy_host, proxy_port)`` (with the default server), or when one keeps a
+    worker's port (with the default supervisor, see ``_await_worker_ports``).
 
     ``restart`` is for a caller that starts the deployment again (``modulith
     dev`` on a source change): setting it stops the proxy and the workers as a
@@ -1414,6 +1504,9 @@ async def run_supervised(
     # An injected ``serve`` binds nothing of ours, so there is nothing to probe.
     if serve is None and _proxy_port_in_use(proxy_host, proxy_port):
         raise _port_in_use_error(proxy_port)
+    # Likewise an injected supervisor, which need not bind the specs' ports.
+    if supervisor is None:
+        await _await_worker_ports(specs)
 
     deployment_token = secrets.token_hex(16)
     for spec in specs:
@@ -1463,7 +1556,12 @@ async def run_supervised(
     serve_fn = (
         serve
         if serve is not None
-        else functools.partial(_serve_uvicorn, on_signal=note_signal, restart=restart)
+        else functools.partial(
+            _serve_uvicorn,
+            on_signal=note_signal,
+            restart=restart,
+            worker_ports=[port for spec in specs for port in _replica_ports(spec)],
+        )
     )
 
     # A SIGTERM/SIGINT arriving after workers are spawned but before serve_fn
@@ -1479,20 +1577,39 @@ async def run_supervised(
     # callbacks fire on one signal. Cancelling the task then throws straight
     # into ``Server.main_loop``, and ``Server.shutdown()`` never runs:
     # listening sockets stay open, in-flight requests die mid-response with a
-    # 500, and the app's lifespan shutdown is skipped. So compare the current
-    # disposition against the one asyncio installed for us and stand down when
-    # they differ — whoever replaced it owns the shutdown from that point.
-    # Nobody replacing it (a serve_fn that installs no handlers) still gets the
-    # cancel, which is what keeps the spawn window covered.
+    # 500, and the app's lifespan shutdown is skipped. So the Python-level
+    # disposition here is ``_note_arrival``, which runs only for a signal that
+    # arrives before anything replaces it, and the callback stands down for
+    # any other signal: whoever replaced it saw that one and owns the
+    # shutdown. The callback runs at a later loop turn, by which time serve_fn
+    # may have taken the signal over without seeing a signal _note_arrival
+    # took; that one is raised again for serve_fn's handler. Nobody replacing
+    # it (a serve_fn that installs no handlers) still gets the cancel, which
+    # is what keeps the spawn window covered. Either way the supervisor
+    # learns at once that shutdown has begun.
     loop = asyncio.get_running_loop()
     main_task = asyncio.current_task()
     shutdown_signalled = False
     installed_signals: list[signal.Signals] = []
-    own_dispositions: dict[signal.Signals, Any] = {}
+    # Signals _note_arrival took that the callback has not acted on yet.
+    unseen: list[int] = []
+
+    def _note_arrival(signum: int, frame: FrameType | None) -> None:
+        # Called by a replacement handler that chains to this one, the signal
+        # was seen by that handler; raising it again would loop.
+        if signal.getsignal(signum) is _note_arrival:
+            unseen.append(signum)
 
     def _handle_shutdown_signal(sig: signal.Signals) -> None:
         nonlocal shutdown_signalled
-        if signal.getsignal(sig) is not own_dispositions[sig]:
+        if sig not in unseen:
+            if serve is not None:  # its handler does not call note_signal
+                sup.hold_restarts()
+            return
+        unseen.remove(sig)
+        handler = signal.getsignal(sig)
+        if handler is not _note_arrival and callable(handler):
+            signal.raise_signal(sig)
             return
         shutdown_signalled = True
         note_signal(sig)
@@ -1507,7 +1624,7 @@ async def run_supervised(
             # the spawn window can still orphan the workers there.
             continue
         installed_signals.append(sig)
-        own_dispositions[sig] = signal.getsignal(sig)
+        signal.signal(sig, _note_arrival)
 
     # start() sits INSIDE the try: Supervisor.start() has no mid-loop
     # rollback, so a partial-spawn failure (e.g. the 3rd of 5 workers fails

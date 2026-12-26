@@ -17,13 +17,7 @@ import json
 import warnings
 from collections.abc import MutableMapping
 from typing import Any
-<<<<<<< HEAD
 from urllib.parse import unquote, urljoin, urlsplit
-||||||| 4145127
-from urllib.parse import unquote
-=======
-from urllib.parse import unquote, urljoin
->>>>>>> 26ac8f8
 
 import httpx
 import pytest
@@ -32,7 +26,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.testclient import TestClient
 
 from modulith._worker import NONCE_HEADER, identity_proof
-from modulith.proxy import RoutingRule, _match_rule, create_proxy_app
+from modulith.proxy import RoutingRule, _match_rule, _relativize_location, create_proxy_app
 from modulith.supervisor import WorkerSpec, _rules_from_specs
 
 from conftest import _free_port, _health_answer, _held_backend, _serve, _wait_for
@@ -604,6 +598,18 @@ async def test_a_malformed_host_header_answers_400_on_every_route(path: str) -> 
     assert calls == []
 
 
+async def test_a_second_host_header_answers_400_and_reaches_no_backend() -> None:
+    calls: list[httpx.Request] = []
+    transport = httpx.ASGITransport(app=_recording_proxy(calls))
+    async with httpx.AsyncClient(transport=transport, base_url="http://proxy") as client:
+        response = await client.get(
+            "/orders/ping", headers=[("host", "shop.example"), ("host", "evil.example")]
+        )
+    assert response.status_code == 400
+    assert response.json() == {"detail": "invalid Host header"}
+    assert calls == []
+
+
 @pytest.mark.parametrize(
     "host",
     [
@@ -767,7 +773,6 @@ def test_proxy_leaves_an_external_redirect_alone(proxy_app) -> None:
     assert resp.headers["location"] == "https://auth.example.com/login"
 
 
-<<<<<<< HEAD
 @pytest.mark.parametrize("path", ["//evil.example/phish", "/\\evil.example/phish"])
 def test_proxy_keeps_a_relativized_redirect_on_the_clients_own_host(path: str) -> None:
     """Stripping the worker's authority off ``http://127.0.0.1:9001//evil.example``
@@ -796,8 +801,6 @@ def test_proxy_keeps_a_relativized_redirect_on_the_clients_own_host(path: str) -
     assert location == "/." + path
 
 
-||||||| 4145127
-=======
 @pytest.mark.parametrize(
     ("location", "received"),
     [
@@ -810,8 +813,12 @@ def test_proxy_keeps_a_relativized_redirect_on_the_clients_own_host(path: str) -
         ("https://shop.example.com:8443/x", "https://shop.example.com:8443/x"),
         ("https://shop.example.com.evil.example/", "https://shop.example.com.evil.example/"),
         # Alone, each of these paths would send a browser to evil.example.
-        ("https://shop.example.com//evil.example/", "https://shop.example.com//evil.example/"),
-        ("https://shop.example.com/\\evil.example/", "https://shop.example.com/\\evil.example/"),
+        ("https://shop.example.com//evil.example/", "/.//evil.example/"),
+        ("https://shop.example.com/\\evil.example/", "/./\\evil.example/"),
+        # The worker's own address goes, whatever scheme the worker was told.
+        ("https://orders-worker/orders/items/", "/orders/items/"),
+        ("https://orders-worker?page=2", "/?page=2"),
+        ("https://orders-worker.evil.example/", "https://orders-worker.evil.example/"),
     ],
 )
 async def test_a_redirect_keeps_its_target_whether_or_not_it_is_made_relative(
@@ -830,6 +837,14 @@ async def test_a_redirect_keeps_its_target_whether_or_not_it_is_made_relative(
     ) as front:
         response = await front.get("/orders/items")
     assert response.headers["location"] == received
+
+
+def test_a_tab_a_browser_drops_does_not_hide_another_host_in_a_relative_redirect() -> None:
+    headers = [("location", "http://shop.example\t//x"), ("Location", "http://shop.example/\t/x")]
+
+    relative = _relativize_location(headers, "http://shop.example", "http://w:1")
+
+    assert relative == [headers[0], ("Location", "/./\t/x")]
 
 
 @pytest.mark.parametrize(
@@ -996,7 +1011,6 @@ async def test_the_proxy_adds_no_request_header_the_client_did_not_send() -> Non
     assert (seen[1]["accept-encoding"], seen[1]["user-agent"]) == ("br", "till/1")
 
 
->>>>>>> 26ac8f8
 class _FailingClient:
     """httpx-shaped client whose send() raises a chosen TransportError."""
 

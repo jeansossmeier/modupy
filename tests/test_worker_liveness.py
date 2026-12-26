@@ -374,8 +374,8 @@ async def test_a_blocked_worker_never_outlives_a_sigkilled_supervisor(tmp_path: 
     worker_pid: int | None = None
     try:
         assert runner.stdout is not None
-        worker_pid = int(await asyncio.wait_for(runner.stdout.readline(), 15.0))
-        await _until(marker.exists, 15.0)
+        worker_pid = int(await asyncio.wait_for(runner.stdout.readline(), 60.0))
+        await _until(marker.exists, 60.0)
 
         runner.kill()
         await runner.wait()

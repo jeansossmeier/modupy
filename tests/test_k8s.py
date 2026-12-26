@@ -18,16 +18,8 @@ import yaml
 from typer.testing import CliRunner
 
 from modulith.cli import app
-<<<<<<< HEAD
 from modulith.config import Configuration, ConfigurationError, load_configuration
-from modulith.k8s import k8s_name, render_manifests
-||||||| 4145127
-from modulith.config import Configuration, ConfigurationError
-from modulith.k8s import k8s_name, render_manifests
-=======
-from modulith.config import Configuration, ConfigurationError
 from modulith.k8s import k8s_name, render_manifests, settings_left_to_the_image
->>>>>>> 26ac8f8
 from modulith.supervisor import WorkerSpec
 
 runner = CliRunner()
@@ -490,7 +482,6 @@ def test_render_manifests_forwards_the_retry_backoff(broker: str) -> None:
     assert env_by_name["MODULITH_BROKER_RETRY_BACKOFF_CAP_SECONDS"] == "30"
 
 
-<<<<<<< HEAD
 def test_render_manifests_forwards_the_database_brokers_connection_check_switch() -> None:
     cfg = _cfg(broker_options={"pool_pre_ping": False})
     text = render_manifests(cfg, [WorkerSpec("orders", "fakeapp", 9001)], image="shop:dev")
@@ -502,8 +493,6 @@ def test_render_manifests_forwards_the_database_brokers_connection_check_switch(
     assert env_by_name["MODULITH_BROKER_POOL_PRE_PING"] == "False"
 
 
-||||||| 4145127
-=======
 @pytest.mark.parametrize("broker", ["database", "redis-streams"])
 def test_render_manifests_forwards_dispatch_concurrency(broker: str) -> None:
     cfg = _cfg(broker=broker, broker_options={"dispatch_concurrency": 3})
@@ -515,7 +504,6 @@ def test_render_manifests_forwards_dispatch_concurrency(broker: str) -> None:
     assert env_by_name["MODULITH_BROKER_DISPATCH_CONCURRENCY"] == "3"
 
 
->>>>>>> 26ac8f8
 def test_render_manifests_drops_unknown_and_credential_like_broker_options() -> None:
     cfg = _cfg(
         broker_options={
@@ -724,7 +712,6 @@ def test_k8s_manifest_cli_stdout_output_starts_with_comment_and_has_ingress(
     assert "kind: Ingress" in result.output
 
 
-<<<<<<< HEAD
 def test_k8s_manifest_cli_needs_no_broker_url_in_production(make_fake_app, monkeypatch, tmp_path):
     """The pods read it from a Secret, so the machine that writes the manifest
     need not know it. Starting the application still does."""
@@ -778,8 +765,6 @@ def test_k8s_manifest_cli_renders_a_database_broker_url_with_a_raw_bracket_in_it
     assert "SEC" not in result.output
 
 
-||||||| 4145127
-=======
 def test_k8s_manifest_cli_carries_an_outbox_configured_in_the_environment(
     make_fake_app, monkeypatch, tmp_path
 ):
@@ -836,7 +821,6 @@ def test_k8s_manifest_cli_reports_a_mistake_without_a_traceback(
     assert message in result.stderr
 
 
->>>>>>> 26ac8f8
 def test_generated_header_names_the_outbox_url_as_a_required_env_secret_key() -> None:
     text = render_manifests(_cfg(outbox="postgres"), _two_module_specs(), image="shop:dev")
 
