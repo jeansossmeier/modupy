@@ -21,13 +21,8 @@ over a module's globals) cannot see them — real annotations keep these tests
 focused on sync behavior rather than annotation resolution.
 """
 
-<<<<<<< HEAD
-import asyncio
-||||||| 4145127
-=======
 import argparse
 import asyncio
->>>>>>> 26ac8f8
 import contextvars
 import json
 import os
@@ -371,7 +366,7 @@ def test_publish_sync_works_in_a_forked_child(loop_lock_held: bool) -> None:
 
 
 def test_publish_sync_survives_a_listener_raising_system_exit() -> None:
-    """A listener's SystemExit reaches its publish_sync() caller; the loop keeps serving.
+    """A listener's SystemExit is that listener's failure; the loop keeps serving.
 
     asyncio re-raises SystemExit out of run_forever(), which ended the daemon
     loop's thread. The cached loop was still handed out, so that call and every
@@ -392,7 +387,7 @@ def test_publish_sync_survives_a_listener_raising_system_exit() -> None:
         if evt.n == 1:
             sys.exit("bad job config")
 
-    with pytest.raises(SystemExit, match="bad job config"):
+    with pytest.raises(RuntimeError, match="bad job config"):
         publish_sync(Job(n=1), timeout=5)
     publish_sync(Job(n=2), timeout=5)
 
@@ -570,7 +565,6 @@ async def test_sync_listener_runs_on_publish() -> None:
     await publish(E(n=3))
 
     assert calls == [3]
-<<<<<<< HEAD
 
 
 async def test_plain_def_listener_returning_a_coroutine_has_it_awaited() -> None:
@@ -628,8 +622,6 @@ async def test_sync_listener_stopiteration_fails_publish_instead_of_hanging() ->
     with pytest.raises(RuntimeError, match="pick_gift raised StopIteration") as excinfo:
         await asyncio.wait_for(publish(OrderPlaced(skus=("A-1",))), timeout=5)
     assert isinstance(excinfo.value.__cause__, StopIteration)
-||||||| 4145127
-=======
 
 
 @pytest.mark.asyncio
@@ -839,4 +831,3 @@ def test_background_work_started_under_a_nested_publish_finishes() -> None:
     publish_sync(Placed("o-1"), timeout=20)
 
     assert finished.wait(10), "the task died with the loop of the nested publish"
->>>>>>> 26ac8f8

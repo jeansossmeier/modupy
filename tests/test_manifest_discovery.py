@@ -104,7 +104,7 @@ class TestManifestDiscovery:
                 """,
             },
         )
-        from modulith import publish
+        from modulith import bootstrap
         from modulith.decorators import configure
 
         configure(package="fakeapp")
@@ -114,7 +114,7 @@ class TestManifestDiscovery:
         # a hand-rolled loop to dodge the get_event_loop() order-dependent
         # flake (an earlier test's asyncio.run() leaves the thread's loop slot
         # set to None).
-        await publish(object())
+        bootstrap()
 
         # Manifest IS in registry.
         assert "fakeapp.orders" in manifest_module.all_manifests()

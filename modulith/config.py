@@ -14,20 +14,24 @@ which defaults are active.
 
 from __future__ import annotations
 
-import errno
 import difflib
+import errno
 import keyword
 import logging
 import math
 import os
 import re
+import stat
+import struct
+import sys
 import tomllib
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Set
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, NamedTuple
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from ._claims import VALID_CLAIM_STRATEGIES
 from .brokers import _split_broker_target
@@ -103,6 +107,10 @@ _CHOICES = {
     "subscription_source": ("manifest", "config", "listener"),
     "actuator_mode": ("auto", "token", "open", "disabled"),
 }
+
+# Set by ``modulith k8s-manifest``: the pods read the broker URL from a Secret,
+# so production mode may lack one on the machine that writes the manifest.
+_broker_url_in_secret: ContextVar[bool] = ContextVar("modulith_broker_url_in_secret", default=False)
 
 # Filenames used inside the package-namespaced per-user state directory.
 # They remain centralized so configuration warnings and adapters agree.
@@ -237,9 +245,30 @@ def _announce_broker_default(decision: str, message: str, *args: object) -> None
 def _warn_once(finding: str, message: str, *args: object) -> None:
     # The supervisor already said it for its workers, which also get every broker
     # option as a MODULITH_BROKER_* variable the user never set.
-    if finding not in _announced and _env_str("MODULITH_SUPERVISOR_PID") is None:
+    if finding not in _announced and not _is_supervised_worker():
         _announced.add(finding)
         logger.warning(message, *args)
+
+
+def _default_state_directory_text(package: str | None) -> str:
+    """The default state directory's path, or words when it cannot be known yet:
+    it depends on the package, which this call may not name, and on a home
+    directory, which only a process that starts the broker needs."""
+    from .adapters._state_path import default_state_directory
+
+    try:
+        if package:
+            return str(default_state_directory(package))
+    except RuntimeError:  # Path.home() found none
+        pass
+    return "the default state directory"
+
+
+def _is_supervised_worker() -> bool:
+    """Whether ``modulith run`` started this process as one of its workers. The
+    marker alone can leak into a process a worker starts."""
+    supervisor = os.environ.get("MODULITH_SUPERVISOR_PID", "")
+    return supervisor.isdigit() and int(supervisor) == os.getppid()
 
 
 def load_configuration(**overrides: Any) -> Configuration:
@@ -267,6 +296,12 @@ def load_configuration(**overrides: Any) -> Configuration:
         explicit["broker"] = "database" if configured_url is not None else "shm"
         if configured_url is not None:
             redacted = _redact_broker_url(configured_url)
+            if configured_url.split("://", 1)[0].lower() in ("redis", "rediss"):
+                raise ConfigurationError(
+                    f"broker URL {redacted} is a Redis URL, but no broker is named and "
+                    "a broker URL infers the 'database' adapter, which cannot use it. "
+                    "Set [tool.modulith] broker = 'redis-streams' (env MODULITH_BROKER)."
+                )
             _announce_broker_default(
                 f"database:{redacted}",
                 "topology='processes' with a broker URL but no broker "
@@ -274,13 +309,20 @@ def load_configuration(**overrides: Any) -> Configuration:
                 redacted,
             )
         else:
+            state_dir = (
+                _env_str("MODULITH_BROKER_STATE_DIR")
+                or (explicit.get("broker_options") or {}).get("state_dir")
+                or _default_state_directory_text(explicit.get("package"))
+            )
             _announce_broker_default(
                 "shm",
                 "topology='processes' with no broker configured \u2014 defaulting to "
-                "the durable SHM broker with embedded SQLite (file '%s' in a "
-                "private per-user state directory). Set "
-                "[tool.modulith].broker explicitly to silence this warning.",
+                "the durable SHM broker with embedded SQLite (file '%s' in %s, unless "
+                "sqlite_path names another), which reaches this machine only. Set "
+                "[tool.modulith].broker explicitly to silence this warning: 'shm' to "
+                "keep it, 'database' or 'redis-streams' to reach other machines.",
                 DEFAULT_SHM_BROKER_DB_FILENAME,
+                state_dir,
             )
     config = Configuration(**explicit, explicit_keys=explicit_keys)
     for note in unused_settings(config).ignored:
@@ -312,7 +354,8 @@ def _redact_broker_url(url: object) -> str:
         # These properties perform urllib's bracket and port validation.
         _ = parsed.hostname, parsed.port
         netloc = parsed.netloc
-        if netloc.count("@") > 1:
+        # A raw "/", "?" or "#" in a password ends the netloc before its "@".
+        if url.count("@") > 1 or ("@" in url and "@" not in netloc):
             return "<redacted broker URL>"
         if "@" in netloc:
             _userinfo, host = netloc.rsplit("@", 1)
@@ -320,11 +363,348 @@ def _redact_broker_url(url: object) -> str:
                 return "<redacted broker URL>"
             netloc = f"***@{host}"
 
-        query = [(key, "***") for key, _value in parse_qsl(parsed.query, keep_blank_values=True)]
-        fragment = "***" if parsed.fragment else ""
-        return urlunsplit((parsed.scheme, netloc, parsed.path, urlencode(query), fragment))
+        # Not urlunsplit: it drops an empty authority, turning sqlite:///a.db into sqlite:/a.db.
+        # The query is masked whole: a raw "&" in a secret value would show its tail as a key.
+        return (
+            f"{parsed.scheme}://{netloc}{parsed.path}"
+            + ("?***" if parsed.query else "")
+            + ("#***" if parsed.fragment else "")
+        )
     except (TypeError, ValueError, UnicodeError):
         return "<redacted broker URL>"
+
+
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+_WORD_END = re.compile(r"[\s'\"]")
+_PORT_END = re.compile(r"[\s'\"/?#]")
+_QUERY_START = re.compile(r"[?#]")
+
+
+def _redact_urls(text: str) -> str:
+    """Redact every URL in an error message (see ``_redact_broker_url``).
+
+    A raw password may hold anything: a space, a quote, a "/", an "@", a
+    line break, even "scheme://"; a user name anything but a "/", an "@"
+    included. So once a ":" follows a URL's user name on its line, its
+    userinfo may end at any later "@" in the text. It reads as credentials
+    only when the text holds one such "@" and the text after the ":"
+    cannot be a port followed by words ("cache:6379. Ask
+    ops@example.com"); otherwise the URL is masked whole through the last
+    "@" and the host after it, never shown under the wrong host. A path may
+    hold a space, and a query or fragment a space, a quote, an "&" or a
+    line break, so the text after the first "?" or "#" past the host is
+    masked to its end.
+    """
+    parts: list[str] = []
+    end = 0
+    while match := _SCHEME.search(text, end):
+        parts.append(text[end : match.start()])
+        rendered, end, host = _redact_url_at(text, match)
+        parts.append(rendered)
+        query = _QUERY_START.search(text, host)
+        later = _SCHEME.search(text, end)
+        # A "?" or "#" past the next URL's scheme is that URL's own.
+        if query is None or query.end() == len(text) or (later and later.start() < query.start()):
+            continue
+        if query.start() >= end:
+            parts.append(f"{text[end : query.end()]}***")
+        return "".join(parts)
+    return "".join(parts) + text[end:]
+
+
+def _word_end(text: str, start: int = 0) -> int:
+    """Where the word at ``start`` ends: at a space, a quote or the end."""
+    found = _WORD_END.search(text, start)
+    return found.start() if found else len(text)
+
+
+def _may_be_a_port(text: str) -> bool:
+    """Whether ``text``, from a URL's first ":" to its only "@", may be a
+    port followed by a path or by words: digits, if any, then neither a
+    letter nor the "@", and a space, a quote, "/", "?" or "#" after them.
+    Or a port that is not a number, which SQLAlchemy reads as a password
+    too, then a query or fragment: no space or quote before a "/", "?" or
+    "#", and a "?" or "#" from there."""
+    after = text.lstrip("0123456789")
+    if after and not after[0].isalpha() and _PORT_END.search(after) is not None:
+        return True
+    end = _PORT_END.search(text)
+    return end is not None and end[0] in "/?#" and any(c in text[end.start() :] for c in "?#")
+
+
+def _redact_url_at(text: str, match: re.Match[str]) -> tuple[str, int, int]:
+    """Render the URL whose ``scheme://`` is ``match``, where it ends, and
+    where its query may start: past its host, or past its scheme when it is
+    masked whole."""
+    start = match.end()
+    line = text[start:].partition("\n")[0]
+    colon = line.find(":")
+    word = line[: _word_end(line)]
+    head = word[:colon] if 0 <= colon < len(word) else word
+    # A password ends at an "@" after the ":", on its line or a later one. A
+    # user name may hold anything but a "/", where SQLAlchemy and urllib end it.
+    rest = text[start:] if colon >= 0 and "/" not in line[:colon] else line
+    at = rest.find("@", colon + 1) if colon >= 0 else -1
+    if at < 0 or "/" in head:
+        end = start + len(word)
+        if not (_SCHEME.search(word) and "@" in text[end:]):
+            return _redact_broker_url(text[match.start() : end]), end, start
+        # The URL inside the word may have a password, on this line or a later one.
+        rest = text[start:]
+    # "?", "#" or "[" may also start a query, a fragment or an IPv6 host.
+    elif (
+        colon < len(word)
+        and rest.count("@") == 1
+        and not any(c in head for c in "?#[")
+        and not _may_be_a_port(rest[colon + 1 : at])
+    ):
+        host = rest[at + 1 : _word_end(rest, at + 1)]
+        return (
+            _redact_broker_url(f"{match.group()}***@{host}"),
+            start + at + 1 + len(host),
+            start + at + 1,
+        )
+    # Its query may start before an "@" or a ":" in one of its values, or in
+    # what SQLAlchemy reads as its user name, where urllib ends it at a "?".
+    return "<redacted broker URL>", start + _word_end(rest, rest.rfind("@") + 1), start
+
+
+_URLLIB_NETLOC_END = re.compile(r"[/?#]")
+_PORT_AND_PATH = re.compile(r"\d*[/?]")
+
+
+def _driver_misreads_userinfo(url: str, *, redis: bool) -> bool:
+    """Whether the driver of ``url`` would read part of its user name or
+    password as the host, port or path, or the reverse, from the driver's own
+    reading of it. Its errors print what it took for the host.
+
+    redis-py (urllib) ends the userinfo at the first "/", "?" or "#", so an
+    "@" after it means the password went on. SQLAlchemy ends a user name at a
+    ":" or "/" and a password at its first "@": an "@" after that means the
+    password went on, unless SQLAlchemy reads neither a host nor a password,
+    as in a SQLite file's path or a socket URL: no reading puts a secret in a
+    host it does not read. Without a password, SQLAlchemy reads the host's
+    port, path or query up to a later "@" as one, and the host and its query
+    or fragment as the user name: a password of digits up to a "/" or "?",
+    a "?" in the password with an "=" after it, in the password, the host or
+    the database name, or a "?", "#" or "[" in the user name may be that
+    text. Any other "?" in a password passes: the query it could start holds
+    no "key=value" before the URL's own query, so no option's value is read
+    as the host.
+    """
+    if redis:
+        try:
+            parts = urlsplit(url)
+        except ValueError:  # an unbalanced "[": redis-py refuses it without quoting it
+            return False
+        return "@" in parts.path + parts.query + parts.fragment
+    try:
+        raw = _sqlalchemy_url_as_written(url)
+    except ValueError:  # refused for its port instead
+        return False
+    if raw is None:
+        return False
+    user, password = raw.username or "", raw.password or ""
+    userinfo_ats = user.count("@") + 1 if raw.username is not None else 0
+    if url.count("@") > userinfo_ats and (raw.host or raw.password is not None):
+        return True
+    # The options a "?" could start run on past the "@", through what SQLAlchemy
+    # reads as the host and database name: an "=" there is a key=value's.
+    options = password.partition("?")[2] + (raw.host or "") + (raw.database or "")
+    return (
+        ("?" in password and "=" in unquote(options))
+        or _PORT_AND_PATH.match(password) is not None
+        or any(c in user for c in "?#[")
+    )
+
+
+def _sqlalchemy_url_as_written(url: str) -> Any:
+    """How SQLAlchemy splits ``url``, with its user name and password as
+    written: "%25" keeps every "%" through the decoding. None when SQLAlchemy
+    is not installed or cannot parse it; a ValueError when the text it reads
+    as the port is not a number."""
+    try:
+        from sqlalchemy.engine import make_url
+        from sqlalchemy.exc import ArgumentError
+    except ImportError:
+        return None
+    try:
+        return make_url(url.replace("%", "%25"))
+    except ArgumentError:
+        return None
+
+
+def _port_is_a_number(url: str, *, redis: bool) -> bool:
+    """Whether the text ``url``'s driver reads as the port, if any, is a number.
+    A password written without "@host" after it is read as the port."""
+    if redis:
+        rest = url.partition("://")[2]
+        host = _URLLIB_NETLOC_END.split(rest, 1)[0].rpartition("@")[2]
+        _, bracket, bracketed = host.partition("[")
+        port = (bracketed.partition("]")[2] if bracket else host).partition(":")[2]
+        return not port or (port.isdigit() and port.isascii())
+    try:
+        _sqlalchemy_url_as_written(url)
+    except ValueError:
+        return False
+    return True
+
+
+def _refuse_misread_url(setting: str, url: object, *, redis: bool = False) -> None:
+    """Raise when ``url``'s driver would misread it, never quoting the URL."""
+    if not (isinstance(url, str) and "://" in url):
+        return
+    if _driver_misreads_userinfo(url, redis=redis):
+        raise ConfigurationError(
+            f"{setting} cannot be read as written: its driver would take part of the user "
+            "name or password for the host, port or path, or the reverse, and show it in its "
+            "errors, or the URL cannot be told apart from one its driver would misread so. "
+            'Percent-encode "@", "/", "?" and "#" in the user name and password '
+            '(%40, %2F, %3F, %23), a "[" in the user name as %5B, and an "@" after the host '
+            "as %40."
+        )
+    if not _port_is_a_number(url, redis=redis):
+        name = url.partition("://")[0]  # word characters alone, or SQLAlchemy had not read it
+        port = 3306 if name.startswith(("mysql", "mariadb")) else 5432
+        example = f"{name}://user:password@host:{port}/database"
+        if redis:
+            example = "redis://user:password@host:6379/0"
+        raise ConfigurationError(
+            f"{setting} cannot be read as written: its port is not a number, and its driver "
+            f'would show that text in its errors. Write it as {example}, with an "@" in the '
+            "password as %40."
+        )
+
+
+# (opened, also existing) SQLite files already announced in this process: one
+# boot builds several engines from the same URL.
+_announced_sqlite_files: set[tuple[str, str]] = set()
+
+
+def _sqlalchemy_url(url: Any) -> Any:
+    """``make_url``, reading a URL string as SQLAlchemy 2.1 does on 2.0 too: with
+    its database name percent-decoded, so "%40" there is an "@". A port that is
+    not a number raises a ValueError that leaves its text out, as SQLAlchemy's
+    does not: a password written without "@host" after it is read as the port.
+    A SQLite URL whose decoded path names a file that does not exist, while
+    the path as written names one, raises a ConfigurationError: SQLite would
+    create it empty; so does one whose decoded path holds a null byte. When
+    both files exist, it logs a WARNING once per process. In
+    URI mode both are the file SQLite opens, which decodes the path once more."""
+    from sqlalchemy.engine import make_url
+
+    if not isinstance(url, str):
+        return make_url(url)
+    try:
+        parsed = make_url(url)
+    except ValueError:
+        parsed = None
+    if parsed is None:
+        # Raised outside the handler, so SQLAlchemy's error is not its __context__.
+        raise ValueError("the URL's port is not a number")
+    written = parsed.database
+    if written and not _sqlalchemy_decodes_database():
+        parsed = parsed.set(database=unquote(written))
+    elif written and "%" in url:
+        written = _sqlalchemy_url_as_written(url).database
+    if written and parsed.database != written and parsed.get_backend_name() == "sqlite":
+        if "\0" in (parsed.database or ""):
+            # Every SQLite driver refuses a file name holding one.
+            raise ConfigurationError(
+                f'the SQLite path {written} holds "%00", which decodes to a null byte: '
+                '"%" in a SQLite URL starts a percent-encoded character, as SQLAlchemy 2.1 '
+                'reads it; write a literal "%" as "%25"'
+            )
+        new, old = _sqlite_file(parsed), _sqlite_file(parsed.set(database=written))
+        if new and old and new != old and os.path.exists(old[0]):
+            fix = (
+                ', and SQLite decodes a URI\'s path once more; write each "%" in the path as'
+                if new[1]
+                else '; write a literal "%" as'
+            )
+            reason = (
+                '"%" in a SQLite URL starts a percent-encoded character, as SQLAlchemy 2.1 '
+                f'reads it{fix} "%25" to open that file'
+            )
+            if not os.path.exists(new[0]):
+                raise ConfigurationError(
+                    f"the SQLite file {new[0]} does not exist, but {old[0]} does: {reason}"
+                )
+            if (new[0], old[0]) not in _announced_sqlite_files:
+                _announced_sqlite_files.add((new[0], old[0]))
+                logger.warning(
+                    "the SQLite URL opens %s, and %s exists too: %s instead", new[0], old[0], reason
+                )
+    return parsed
+
+
+def _sqlite_file(parsed: Any) -> tuple[str, bool] | None:
+    """The file SQLite opens for the SQLite URL ``parsed``, and whether SQLite
+    decoded its name: SQLAlchemy hands a URI's path over after "file:", and
+    SQLite decodes it up to a raw "?" or "#". None for a URI in memory or a URL
+    SQLAlchemy refuses."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    # Only "uri" bears on the name. Without it SQLAlchemy 2.1 warns of any other
+    # argument, as the engine already does once; hiding that here with
+    # warnings.catch_warnings() would make the engine's warning repeat.
+    probe = parsed.set(query={k: v for k, v in parsed.query.items() if k == "uri"})
+    try:
+        (name,), options = probe.get_dialect()().create_connect_args(probe)
+    except (ImportError, ValueError, SQLAlchemyError):
+        return None
+    if not (options.get("uri") and name.startswith("file:")):
+        return name, False
+    if parsed.query.get("mode") == "memory":
+        return None
+    path = name[len("file:") :]
+    if path.startswith("//"):  # an authority, which SQLite allows only empty or "localhost"
+        path = "/" + path[2:].partition("/")[2]
+    path = _QUERY_START.split(path, maxsplit=1)[0]
+    return unquote(path, errors="surrogateescape").partition("\0")[0], True
+
+
+def _sqlalchemy_decodes_database() -> bool:
+    """Whether SQLAlchemy percent-decodes a URL's database name, as 2.1 does and 2.0 does not."""
+    from sqlalchemy.engine import make_url
+
+    return make_url("sqlite:///%25").database == "%"
+
+
+def _rendered_url(url: Any) -> str:
+    """``url`` as SQLAlchemy 2.1 renders it with its password hidden, on 2.0
+    too: its database name percent-encoded, so an "@" there is not read as
+    the end of a password. A URL SQLAlchemy cannot parse comes back as given."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    try:
+        parsed = _sqlalchemy_url(url)
+    except (ValueError, SQLAlchemyError):
+        return str(url)
+    if parsed.database and not _sqlalchemy_decodes_database():
+        parsed = parsed.set(database=quote(parsed.database, safe=" +/"))
+    return str(parsed.render_as_string(hide_password=True))
+
+
+def _validate_connection_urls(data: dict[str, Any], broker: object) -> None:
+    """Refuse the outbox URL and a built-in broker's URL when their driver
+    would misread them, every source the adapter reads included."""
+    _refuse_misread_url("outbox_url (env MODULITH_OUTBOX_URL)", data.get("outbox_url"))
+    if broker not in ("database", "redis-streams"):
+        return
+    options = data.get("broker_options") or {}
+    redis = broker == "redis-streams"
+    sources: list[tuple[str, object]] = [
+        ("MODULITH_BROKER_URL", os.environ.get("MODULITH_BROKER_URL")),
+        ("broker_options.url", options.get("url")),
+    ]
+    if redis:
+        sources.append(("REDIS_URL", os.environ.get("REDIS_URL")))
+    else:
+        sources.append(("MODULITH_BROKER_DSN", os.environ.get("MODULITH_BROKER_DSN")))
+        sources.append(("broker_options.dsn", options.get("dsn")))
+    for setting, url in sources:
+        _refuse_misread_url(setting, url, redis=redis)
 
 
 def _configured_broker_url(broker_options: object) -> str | None:
@@ -646,15 +1026,16 @@ def _pyproject_table() -> dict[str, Any]:
     if path is None:
         return {}
     try:
-        with path.open("rb") as f:
-            data = tomllib.load(f)
+        data = tomllib.loads(_read_pyproject_bytes(path).decode())
     except tomllib.TOMLDecodeError as exc:
-        raise ConfigurationError(
-            f"failed to parse {path}: {exc}. Note that TOML forbids one key "
-            'being both a scalar and a table — e.g. `outbox = "postgres"` '
-            "cannot coexist with a `[tool.modulith.outbox]` subtable "
-            "(outbox tuning belongs in [tool.modulith.outbox_options])."
-        ) from exc
+        message = f"failed to parse {path}: {exc}"
+        if "Cannot overwrite a value" in str(exc):
+            message += (
+                ". TOML allows a key once, and not as both a scalar and a table: "
+                '`outbox = "postgres"` cannot coexist with a `[tool.modulith.outbox]` '
+                "subtable (outbox tuning belongs in [tool.modulith.outbox_options])."
+            )
+        raise ConfigurationError(message) from exc
     except OSError as exc:
         raise ConfigurationError(
             f"could not read {path}: {exc}. Refusing to continue with default "
@@ -744,12 +1125,239 @@ def _directories_to_search() -> list[Path]:
 
 
 def _find_pyproject(directories: Iterable[Path] | None = None) -> Path | None:
-    """The first pyproject.toml in *directories* (default: up from cwd)."""
+    """The first pyproject.toml in *directories* (default: up from cwd).
+
+    The file decides which package gets imported, so a match above the cwd
+    must be at least as protected as the cwd itself (see
+    ``_reject_untrusted_pyproject``). The cwd's own file is trusted: running a
+    command in a directory is the choice to trust it.
+    """
+    candidate = next(_pyproject_candidates(directories), None)
+    if candidate is not None and candidate.parent not in _trusted_directories():
+        _reject_untrusted_pyproject(candidate, candidate.stat())
+    return candidate
+
+
+def _pyproject_candidates(directories: Iterable[Path] | None = None) -> Iterator[Path]:
+    """Each pyproject.toml in *directories* (default: up from cwd), in order; read
+    one with ``_read_pyproject_bytes``, which refuses an untrusted one."""
     for directory in directories or _directories_to_search():
         candidate = directory / "pyproject.toml"
         if candidate.is_file():
-            return candidate
+            yield candidate
+
+
+def _trusted_directories() -> tuple[Path, ...]:
+    """The directories the user chose to run code in: the cwd, and the project
+    whose tests they named."""
+    return (Path.cwd(), *(_test_project or ()))
+
+
+def _read_pyproject_bytes(path: Path) -> bytes:
+    """Read a pyproject.toml found walking up from the cwd.
+
+    One above the cwd is checked as the file actually opened, so it cannot be
+    swapped between the check and the read. Raises OSError.
+    """
+    with path.open("rb") as file:
+        if path.parent not in _trusted_directories():
+            _reject_untrusted_pyproject(path, os.fstat(file.fileno()))
+        return file.read()
+
+
+def _symlinks_followed(path: Path) -> list[Path]:
+    """Each symlink resolving ``path`` goes through, in order, each named by
+    its real location. Raises OSError for a symlink loop."""
+    links: list[Path] = []
+    resolved = Path(path.anchor)
+    pending = list(path.parts[1:])
+    while pending:
+        part = pending.pop(0)
+        if part == "..":
+            resolved = resolved.parent
+            continue
+        candidate = resolved / part
+        if not candidate.is_symlink():
+            resolved = candidate
+            continue
+        links.append(candidate)
+        if len(links) > 40:  # Linux's own limit
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+        target = Path(os.readlink(candidate))
+        if target.is_absolute():
+            resolved = Path(target.anchor)
+        pending[:0] = target.parts[1:] if target.is_absolute() else target.parts
+    return links
+
+
+def _others_write(path: Path, info: os.stat_result, uids: Set[int], gids: Set[int]) -> str | None:
+    """How a user outside ``uids`` and ``gids`` may write to ``path``, or None:
+    through the mode bits or a Linux POSIX ACL entry. A sticky directory lets
+    them replace only their own entries."""
+    from .adapters._state_path import _ACL_GROUP, _ACL_MASK, _ACL_USER, _ACL_WRITE
+
+    mode = info.st_mode
+    if stat.S_ISDIR(mode) and mode & stat.S_ISVTX:
+        return None
+    if mode & stat.S_IWOTH:
+        return "is writable by every user"
+    if mode & stat.S_IWGRP and info.st_gid not in gids:
+        return f"is writable by the users of group {info.st_gid}"
+    if sys.platform != "linux":
+        return None
+    # _acl_lets_others_write's parse, which judges for the current user's ids.
+    try:
+        acl = os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+    except OSError:
+        return None
+    entries = [struct.unpack_from("<HHI", acl, offset) for offset in range(4, len(acl) - 7, 8)]
+    mask = next((perm for tag, perm, _ in entries if tag == _ACL_MASK), _ACL_WRITE)
+    if any(
+        perm & mask & _ACL_WRITE
+        and ((tag == _ACL_USER and who not in uids) or (tag == _ACL_GROUP and who not in gids))
+        for tag, perm, who in entries
+    ):
+        return "has an ACL entry giving other users write access"
     return None
+
+
+def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
+    """Refuse a pyproject.toml above the cwd that is less protected than the cwd.
+
+    ``opened`` describes the file itself (a symlink's target). Whoever owns the
+    cwd, or can write to it by its mode bits, already controls the code being
+    run, so the same user owning or writing the file above adds nothing: a
+    container's root in a subdirectory of a project bind-mounted from another
+    user, a CI clone or a mounted drive whose every directory is 0777. The
+    sticky bit takes that control away from everyone but the owner, so other
+    users' files stay refused above a cwd such as /tmp.
+
+    Beside the current user and root, then, only the cwd's owner may own the
+    file, a symlink on the way to it, or the directory holding any of those.
+    No other user may write to the file or those directories, through the mode
+    bits or a POSIX ACL entry, except through a group the user runs in (the
+    umask 002 layout) or one the cwd is writable by. A directory with the
+    sticky bit, like /tmp, passes. Whether a file's owner is a member of the
+    cwd's group is not looked up.
+    """
+    if os.name != "posix":
+        return
+    cwd = Path.cwd().lstat()
+    shared = not cwd.st_mode & stat.S_ISVTX
+    if shared and cwd.st_mode & stat.S_IWOTH:
+        return
+    euid, egid = os.geteuid(), os.getegid()
+    cwd_gids = {cwd.st_gid} if shared and cwd.st_mode & stat.S_IWGRP else set[int]()
+    trusted, trusted_gids = {euid, 0, cwd.st_uid}, {egid} | cwd_gids
+
+    links = [(link, link.lstat()) for link in _symlinks_followed(path)]
+    target = Path(os.path.realpath(path)) if links else path
+    subject = f"its target {target}" if links else "it"
+    holders = [
+        (item, item.lstat())
+        for item in dict.fromkeys((path.parent, *(link.parent for link, _ in links), target.parent))
+    ]
+    foreign = [
+        (item, info)
+        for item, info in [*links, (target, opened), *holders]
+        if info.st_uid not in trusted
+    ]
+    foreign_link = next((link for link, _ in foreign if link in dict(links)), None)
+    grant = _others_write(target, opened, trusted, trusted_gids)
+    owner: int | None = None
+    if foreign_link is not None:
+        owner = dict(links)[foreign_link].st_uid
+        which = (
+            "it is a symlink"
+            if foreign_link == path
+            else f"the symlink {foreign_link} it resolves through is"
+        )
+        problem = f"{which} owned by uid {owner}"
+    elif opened.st_uid not in trusted:
+        owner = opened.st_uid
+        problem = f"{subject} is owned by uid {owner}"
+    elif grant is not None:
+        problem = f"{subject} {grant}"
+    else:
+        for holder, info in holders:
+            which = "its directory" if holder == path.parent else "the directory"
+            if info.st_uid not in trusted:
+                owner = info.st_uid
+                problem = f"{which} {holder} is owned by uid {owner}"
+                break
+            grant = _others_write(holder, info, trusted, trusted_gids)
+            if grant is not None:
+                detail = (
+                    f"mode {stat.S_IMODE(info.st_mode):04o}, uid {info.st_uid}, gid {info.st_gid}"
+                )
+                if "ACL" in grant:
+                    detail += f", and it {grant}"
+                problem = f"{which} {holder} lets other users replace it ({detail})"
+                break
+        else:
+            return
+    if owner is not None:
+        allowed = (
+            [f"the current user (uid {euid})", "root"] if euid else ["the current user (root)"]
+        )
+        if cwd.st_uid not in {euid, 0}:
+            allowed.append(f"the current directory's owner (uid {cwd.st_uid})")
+        problem += f", not {' or '.join(allowed)}"
+
+    # The advice names every change the checks above need, as they run for the
+    # user it says to run modulith as, so following it does not meet a second
+    # refusal for the next symlink, file or directory.
+    def named(items: list[tuple[Path, os.stat_result]]) -> str:
+        return " and ".join(
+            f"the symlink {item}" if stat.S_ISLNK(info.st_mode) else str(item)
+            for item, info in items
+        )
+
+    def chmod(uid: int, gid: int) -> tuple[str, ...]:
+        return tuple(
+            str(item)
+            for item, info in [(target, opened), *holders]
+            if _others_write(item, info, {uid, 0, cwd.st_uid}, {gid} | cwd_gids)
+        )
+
+    def after_chmod(items: tuple[str, ...], action: str) -> str:
+        return f"chmod go-w {' '.join(items)}, then {action}" if items else action
+
+    if not foreign:
+        items = chmod(euid, egid)
+        whose = "their owners write to them" if len(items) > 1 else "its owner write to it"
+        remedy = f"let only {whose}: chmod go-w {' '.join(items)}"
+    elif euid:
+        action = f"make the current user or root own {named(foreign)}"
+        remedy = after_chmod(chmod(euid, egid), action)
+    else:
+        options: list[tuple[tuple[str, ...], str]] = []
+        # Root is not told to take over the directories of another user's
+        # project, but to run modulith as their owner.
+        owners = [info.st_uid for _, info in foreign if stat.S_ISDIR(info.st_mode)]
+        uids = {info.st_uid for _, info in foreign}
+        runner = owners[0] if owners else uids.pop() if len(uids) == 1 else None
+        if runner is not None:
+            gid = next(info.st_gid for _, info in foreign if info.st_uid == runner)
+            user = f"(in a container, --user {runner}:{gid})"
+            others = [(item, info) for item, info in foreign if info.st_uid != runner]
+            action = f"run modulith as its owner {user}"
+            if others:
+                action = f"make uid {runner} own {named(others)}, then run modulith as uid {runner} {user}"
+            options.append((chmod(runner, gid), action))
+        if not owners:
+            options.append((chmod(euid, egid), f"make root own {named(foreign)}"))
+        if len({items for items, _ in options}) == 1:
+            remedy = after_chmod(options[0][0], " or ".join(action for _, action in options))
+        else:
+            remedy = " or ".join(after_chmod(items, action) for items, action in options)
+    # No "run modulith from there": the working directory's own file is
+    # trusted, so that would import this same file.
+    raise ConfigurationError(
+        f"refusing {path}: it is above the current directory and {problem}, so "
+        "another user could have placed it to choose the package modulith imports. "
+        f"If you did not create it, delete it; otherwise {remedy}."
+    )
 
 
 # Accepted spellings for boolean env vars (case-insensitive, stripped).
@@ -876,7 +1484,14 @@ _POSITIVE_SECONDS_KEYS = (
 )
 _POSITIVE_INTEGER_KEYS = ("claim_batch_size", "dead_letter_after_attempts", "pool_size")
 _OUTBOX_OPTION_KEYS = frozenset(
-    {"claim_strategy", "completion_mode", "max_overflow", "renamed_listeners", "sqlite_wal"}
+    {
+        "claim_strategy",
+        "completion_mode",
+        "max_overflow",
+        "pool_pre_ping",
+        "renamed_listeners",
+        "sqlite_wal",
+    }
     | set(_POSITIVE_SECONDS_KEYS)
     | set(_POSITIVE_INTEGER_KEYS)
 )
@@ -899,10 +1514,10 @@ def _validate_outbox_options(options: dict[str, Any]) -> None:
     ``Runtime.bind_configured_outbox`` forwards to ``outbox.configure()``
     (claim, retry, dead-letter, completion and renaming settings), plus the ones it
     applies to the engine it builds, when present: ``pool_size``,
-    ``max_overflow`` and, for SQLite, the ``sqlite_wal`` flag.
-    ``sqlite_wal`` is not checked against ``outbox_url``: any other database
-    ignores it, so one pyproject can serve a SQLite development setup and a
-    Postgres deployment. Any other key is rejected with a "did you mean" hint:
+    ``max_overflow``, the ``sqlite_wal`` flag for SQLite and ``pool_pre_ping`` for
+    PostgreSQL and MySQL. Neither flag is checked against ``outbox_url``: the other
+    databases ignore each, so one pyproject can serve a SQLite development setup
+    and a Postgres deployment. Any other key is rejected with a "did you mean" hint:
     a misspelled or obsolete tuning key would otherwise be dropped silently.
     """
     unknown = {str(key) for key in options} - _OUTBOX_OPTION_KEYS
@@ -954,10 +1569,11 @@ def _validate_outbox_options(options: dict[str, Any]) -> None:
             )
     if "renamed_listeners" in options:
         validate_renamed_listeners(options["renamed_listeners"])
-    if "sqlite_wal" in options and type(options["sqlite_wal"]) is not bool:
-        raise ConfigurationError(
-            f"outbox_options.sqlite_wal must be true or false, got {options['sqlite_wal']!r}"
-        )
+    for key in ("sqlite_wal", "pool_pre_ping"):
+        if key in options and type(options[key]) is not bool:
+            raise ConfigurationError(
+                f"outbox_options.{key} must be true or false, got {options[key]!r}"
+            )
 
 
 _REDIS_STREAM_LEN_OPTIONS = frozenset({"max_stream_len", "dlq_max_stream_len"})
@@ -1059,6 +1675,10 @@ def _validate_database_broker_options(options: dict[str, Any]) -> None:
             raise ConfigurationError(
                 f"broker_options.busy_timeout_ms must be a positive integer, got {value!r}"
             )
+    if "pool_pre_ping" in options and type(options["pool_pre_ping"]) is not bool:
+        raise ConfigurationError(
+            f"broker_options.pool_pre_ping must be true or false, got {options['pool_pre_ping']!r}"
+        )
     if "schema" in options:
         _validate_sql_schema(options["schema"], option_name="broker_options.schema")
     for name in (
@@ -1128,6 +1748,7 @@ _BROKER_OPTION_KEYS = {
             "orphan_replay_policy",
             "orphan_retention_seconds",
             "poll_interval_ms",
+            "pool_pre_ping",
             "pool_size",
             "prune_interval_seconds",
             "reclaim_stale_seconds",
@@ -1159,6 +1780,14 @@ _BROKER_OPTION_KEYS = {
 }
 # The redis-streams options with no MODULITH_BROKER_* variable.
 _REDIS_PYPROJECT_ONLY = frozenset({"max_delivery_attempts", "poll_block_ms", "reclaim_min_idle_ms"})
+
+# Keys a release removed, and what replaced them.
+_REMOVED_BROKER_OPTIONS = {
+    "consumer_group": (
+        "consumer_group was removed in 0.11.0: each module's workers join their own "
+        "group, modulith-<module>, and stream_prefix separates deployments sharing one Redis"
+    ),
+}
 
 # The variables modupy reads or sets besides one per setting and one per broker option.
 _OTHER_VARIABLES = frozenset(
@@ -1243,7 +1872,12 @@ def unused_settings(cfg: Configuration) -> UnusedSettings:
 
     written = table.get("broker_options", table.get("broker"))
     place = pyproject if written == cfg.broker_options else "configure()"
+    # A deployment that switches the broker with MODULITH_BROKER leaves the options of the
+    # broker the file names in place.
+    named = table.get("broker") if _env_str("MODULITH_BROKER") else None
     for key in sorted(map(str, cfg.broker_options)):
+        if isinstance(named, str) and not _unread_broker_option(named.strip(), key):
+            continue
         if reason := _unread_broker_option(cfg.broker, key):
             notes.append(f"broker_options.{key} in {place} is ignored: {reason}")
 
@@ -1258,7 +1892,9 @@ def unused_settings(cfg: Configuration) -> UnusedSettings:
             key = variable.removeprefix("MODULITH_BROKER_").lower()
             reason = _unread_broker_option(cfg.broker, key, variable=True)
             if not reason and key in _BROKER_OPTION_KEYS.get(cfg.broker, ()):
-                continue
+                if variable == variable.upper():
+                    continue
+                reason = f"modupy reads no such variable. Did you mean {variable.upper()!r}?"
         else:
             hint = _did_you_mean(variable, known, cutoff=_VARIABLE_CUTOFF)
             reason = hint and f"modupy reads no such variable.{hint}"
@@ -1296,16 +1932,24 @@ def _unread_broker_option(broker: str, key: str, *, variable: bool = False) -> s
                 "in pyproject.toml only."
             )
         return ""
+    if key in _REMOVED_BROKER_OPTIONS:
+        return f"{_REMOVED_BROKER_OPTIONS[key]}."
     owners = [repr(name) for name, keys in _BROKER_OPTION_KEYS.items() if key in keys]
     if owners:
         return f"it is an option of the {' and '.join(owners)} broker, and broker is {broker!r}."
+    # The nearest name may be another broker's option, a different setting.
+    others = frozenset().union(*_BROKER_OPTION_KEYS.values()) - known
     if variable:
-        names = [f"MODULITH_BROKER_{name.upper()}" for name in known]
-        hint = _did_you_mean(f"MODULITH_BROKER_{key.upper()}", names, cutoff=_VARIABLE_CUTOFF)
+        names, other_names = (
+            [f"MODULITH_BROKER_{name.upper()}" for name in keys] for keys in (known, others)
+        )
+        hint = _did_you_mean(
+            f"MODULITH_BROKER_{key.upper()}", names, other_names, cutoff=_VARIABLE_CUTOFF
+        )
         return hint and f"the {broker!r} broker has no such option.{hint}"
     hint = (
         _home_of(key)
-        or _did_you_mean(key, known)
+        or _did_you_mean(key, known, others)
         or f" Its options are {', '.join(sorted(known))}."
     )
     return f"the {broker!r} broker has no such option.{hint}"
@@ -1320,11 +1964,15 @@ def broker_name_advice(name: str) -> str:
     return f"modupy ships 'shm', 'database' and 'redis-streams'.{hint}"
 
 
-def _did_you_mean(name: str, known: Iterable[str], *, cutoff: float = 0.6) -> str:
-    """ " Did you mean 'x'?" for the nearest known spelling of ``name``, or ""."""
+def _did_you_mean(
+    name: str, known: Iterable[str], others: Iterable[str] = (), *, cutoff: float = 0.6
+) -> str:
+    """ " Did you mean 'x'?" for the nearest known spelling of ``name``, or "", also when
+    one of ``others`` is nearer."""
     lowered = {candidate.lower(): candidate for candidate in sorted(known)}
-    close = difflib.get_close_matches(name.lower(), lowered, n=1, cutoff=cutoff)
-    return f" Did you mean {lowered[close[0]]!r}?" if close else ""
+    names = [*lowered, *(other.lower() for other in others)]
+    close = difflib.get_close_matches(name.lower(), names, n=1, cutoff=cutoff)
+    return f" Did you mean {lowered[close[0]]!r}?" if close and close[0] in lowered else ""
 
 
 def _home_of(key: str, subject: str = "It") -> str:
@@ -1446,6 +2094,7 @@ def _validate(data: dict[str, Any], origins: Mapping[str, str]) -> None:
     }.get(selected_broker or "")
     if check_broker_options is not None:
         check_options("broker_options", check_broker_options)
+    _validate_connection_urls(data, selected_broker)
     payload_cap_maximum = _SHM_MAX_PAYLOAD_BYTES if selected_broker == "shm" else MAX_PAYLOAD_BYTES
     _validate_max_payload_bytes(
         os.environ.get(_MAX_PAYLOAD_BYTES_ENV),
@@ -1533,7 +2182,8 @@ def _validate(data: dict[str, Any], origins: Mapping[str, str]) -> None:
     # Production + explicit database broker still needs a URL — otherwise
     # registration invents a per-host SQLite file and cross-host delivery splits.
     if (
-        data.get("production")
+        not _broker_url_in_secret.get()
+        and data.get("production")
         and effective_topology == "processes"
         and data.get("broker") == "database"
         and _configured_broker_url(data.get("broker_options")) is None
@@ -1571,28 +2221,3 @@ def _validate(data: dict[str, Any], origins: Mapping[str, str]) -> None:
             "[tool.modulith].outbox = 'postgres' (or another durable store), "
             "or explicitly opt in by setting outbox = 'memory'."
         )
-
-
-def _symlinks_followed(path: Path) -> list[Path]:
-    """Each symlink resolving ``path`` goes through, in order, each named by
-    its real location. Raises OSError for a symlink loop."""
-    links: list[Path] = []
-    resolved = Path(path.anchor)
-    pending = list(path.parts[1:])
-    while pending:
-        part = pending.pop(0)
-        if part == "..":
-            resolved = resolved.parent
-            continue
-        candidate = resolved / part
-        if not candidate.is_symlink():
-            resolved = candidate
-            continue
-        links.append(candidate)
-        if len(links) > 40:  # Linux's own limit
-            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
-        target = Path(os.readlink(candidate))
-        if target.is_absolute():
-            resolved = Path(target.anchor)
-        pending[:0] = target.parts[1:] if target.is_absolute() else target.parts
-    return links

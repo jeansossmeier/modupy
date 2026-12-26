@@ -399,7 +399,6 @@ async def test_publish_logs_every_failing_listener_and_reraises_the_first(caplog
     failures = [r.getMessage() for r in caplog.records if "failed for BusEvent" in r.getMessage()]
     assert any("fails_first" in message for message in failures)
     assert any("fails_second" in message for message in failures)
-<<<<<<< HEAD
 
 
 async def test_publish_logs_a_listener_failure_whose_text_cannot_be_produced(caplog) -> None:
@@ -423,8 +422,6 @@ async def test_publish_logs_a_listener_failure_whose_text_cannot_be_produced(cap
     failures = [r.getMessage() for r in caplog.records if "failed for BusEvent" in r.getMessage()]
     assert len(failures) == 1
     assert failures[0].endswith(": UnprintableError()")
-||||||| 4145127
-=======
 
 
 @pytest.mark.parametrize("through", ["bus", "runtime"])
@@ -461,4 +458,3 @@ async def test_the_log_of_a_failed_listener_says_what_failed_and_where(
     ]
     for record, function in zip(failures, ("looks_up", "asserts"), strict=True):
         assert f"in {function}" in logging.Formatter().format(record)
->>>>>>> 26ac8f8

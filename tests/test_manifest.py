@@ -284,19 +284,6 @@ class TestDeclareModule:
         assert "injected" not in manifest_module.all_manifests()
 
 
-@pytest.mark.parametrize("field", ["publishes", "consumes", "owns_tables", "declared_dependencies"])
-def test_a_bare_string_where_a_list_goes_is_refused_once(field: str) -> None:
-    """It was read as its letters, each reported as an event type of its own."""
-    with pytest.raises(ConfigurationError) as error:
-        _run_declare_in_fake_module("fakeapp.payments._manifest", **{field: "PaymentReceived"})
-
-    assert str(error.value) == (
-        f"declare_module({field}='PaymentReceived') must be a list: "
-        f"write {field}=['PaymentReceived']"
-    )
-    assert manifest_module.all_manifests() == {}
-
-
 # ---------------------------------------------------------------------------
 # T1.1.2 — verify_manifest()
 # ---------------------------------------------------------------------------

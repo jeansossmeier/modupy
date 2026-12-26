@@ -21,11 +21,11 @@ import sys
 import threading
 from collections.abc import Callable, Collection, Iterable
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import UTC, datetime
 from functools import partial
 from types import ModuleType
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import uuid4
 
 import modulith
@@ -35,6 +35,8 @@ from .config import (
     Configuration,
     ConfigurationError,
     _merge_sources,
+    _sqlalchemy_url,
+    _unknown_keys_message,
     _validate,
     broker_name_advice,
     load_configuration,
@@ -42,13 +44,16 @@ from .config import (
 from .discovery import detect_application_package, find_module_spec
 from .event_bus import (
     InMemoryEventBus,
+    _listener_name,
     _require_async_handler,
     invoke_listener,
     log_listener_failure,
 )
 from .manager import create_plugin_manager
-from .serializers import JsonEventSerializer, _event_type_name
 from .types import EventPublication, EventPublishReceipt, ModuleInfo, Violation
+
+if TYPE_CHECKING:
+    from .serializers import JsonEventSerializer
 
 logger = logging.getLogger("modulith")
 
@@ -99,13 +104,14 @@ def _create_outbox_engine(
     setting: str | None = None,
     create: Callable[..., Any] | None = None,
 ) -> Any:
-    """``create_async_engine(url)``, every misconfiguration as one that names
+    """An async engine on ``url``, every misconfiguration as one that names
     the setting and the fix.
 
-    Without ``pooled``, each connection is closed after use, except the one that
-    holds an in-memory SQLite database. ``setting`` is where ``url`` was given
-    when not in the configuration, and ``create`` another function to build the
-    engine with.
+    ``pool`` holds the engine's ``outbox_options``: ``pool_size``, ``max_overflow``
+    and ``pool_pre_ping``, which SQLite ignores. Without ``pooled``, each
+    connection is closed after use, except the one that holds an in-memory
+    SQLite database. ``setting`` is where ``url`` was given when not in the
+    configuration, and ``create`` another function to build the engine with.
 
     The driver's own error is dropped, and only the URL's scheme is repeated:
     some of those errors quote the part of the URL that holds the password.
@@ -130,11 +136,22 @@ def _create_outbox_engine(
         raise ConfigurationError(
             f"the outbox needs SQLAlchemy with asyncio support, which is not installed. Run: {install}"
         ) from None
+    sizes = {key: value for key, value in pool.items() if key != "pool_pre_ping"}
     try:
-        engine = (create or create_async_engine)(url, **pool)
-        if not pooled and isinstance(engine.pool, QueuePool):
-            engine = create_async_engine(url, poolclass=NullPool)
-        return engine
+        parsed = _sqlalchemy_url(url)
+        if create is not None:
+            return create(parsed, **sizes)
+        if parsed.get_backend_name() == "sqlite":
+            engine = create_async_engine(parsed, **sizes)
+            if not pooled and isinstance(engine.pool, QueuePool):
+                engine = create_async_engine(parsed, poolclass=NullPool)
+            return engine
+        from .adapters.db_broker import _create_server_engine
+
+        if not pooled:
+            sizes = {"poolclass": NullPool}
+        # The advisory-lock pool copies this engine's pool class and check.
+        return _create_server_engine(parsed, pool.get("pool_pre_ping", True), **sizes)
     except ModuleNotFoundError as exc:
         raise ConfigurationError(
             f"{setting} uses {scheme}://, whose driver {exc.name!r} is not installed. {fix}"
@@ -155,10 +172,10 @@ def _create_outbox_engine(
             "special characters in the password (@ is %40)"
         ) from None
     except TypeError:
-        if not pool:
+        if not (pooled and sizes):
             raise
         raise ConfigurationError(
-            f"outbox_options {', '.join(pool)} do not apply to the {scheme}:// database "
+            f"outbox_options {', '.join(sizes)} do not apply to the {scheme}:// database "
             f"{setting} names: its connections are not pooled. Remove them"
         ) from None
 
@@ -502,6 +519,10 @@ class Runtime:
                     "Call it at application startup, before any @listener "
                     "registration or publish() call."
                 )
+            known = {field.name for field in fields(Configuration)} - {"explicit_keys"}
+            known.add("disable_plugins")
+            if unknown := overrides.keys() - known:
+                raise ConfigurationError(_unknown_keys_message("config keys", unknown, known))
             # Runtime-level (non-Configuration) override: plugin names to skip
             # at bootstrap. Validated here — a bare string would silently
             # iterate as characters, disabling nothing.
@@ -589,6 +610,8 @@ class Runtime:
         """Register on ``event_bus``, and let the outbox read the event's saved rows back."""
         event_bus.register(event_type, handler)
         if self._outbox_serializer is not None and self.local_listeners([handler]):
+            from .serializers import _event_type_name
+
             allowed = self._outbox_serializer._allowed_event_types
             assert allowed is not None  # bind_configured_outbox passed a list
             allowed.add(_event_type_name(event_type))
@@ -745,9 +768,9 @@ class Runtime:
         ``configure()`` that raises leaves no store or engine behind. The
         serializer admits only the event types of this process's local
         listeners on ``bus`` (default: the installed bus), the only rows it
-        may deserialize. The claim, retry, dead-letter, completion and
-        renaming settings of ``outbox_options`` are applied
-        by the same ``configure()`` call that
+        may deserialize; a listener registered later adds its own. The claim,
+        retry, dead-letter, completion and renaming settings of
+        ``outbox_options`` are applied by the same ``configure()`` call that
         binds the store, so no after-commit dispatch runs without them. That
         call also starts the retry loop when an event loop is running
         (``modulith.bootstrap()`` from a lifespan); otherwise the loop starts on
@@ -758,6 +781,9 @@ class Runtime:
         SQLite development setup and a Postgres deployment; unset, the
         database's journal mode is never touched.
         ``outbox_options.pool_size`` and ``max_overflow`` size that engine's pool.
+        On PostgreSQL and MySQL the engine tests a pooled connection each time it
+        takes one and replaces one the server has closed;
+        ``outbox_options.pool_pre_ping = false`` turns that off.
         ``outbox.shutdown()`` disposes the store and its engine: process-topology
         workers reach it through ``Runtime.shutdown``, a single-process app
         calls it directly.
@@ -787,7 +813,7 @@ class Runtime:
         }
         pool: dict[str, Any] = {
             key: cfg.outbox_options[key]
-            for key in ("pool_size", "max_overflow")
+            for key in ("pool_size", "max_overflow", "pool_pre_ping")
             if key in cfg.outbox_options
         }
         if outbox._store is not None:
@@ -887,9 +913,11 @@ class Runtime:
             try:
                 records = list(await outbox.persist(event))
                 route = self._broker_route_target(event, has_local_handler=bool(handlers))
-                if route is not None:
-                    target, optional = route
-                    payload = self._wire_payload(event, optional=optional)
+                # The outbox retries a failed listener from its own row, so the
+                # copy sent only to retry one is never needed here.
+                if route is not None and not route[2]:
+                    target, optional, _ = route
+                    payload = self._wire_payload(event, self._encoded(event), optional=optional)
                     if payload is not None:
                         records.append(await outbox._persist_broker_payload(event, target, payload))
             except BaseException as exc:
@@ -1029,7 +1057,12 @@ class Runtime:
         return outbox._store is not None and outbox._bound_session() is not None
 
     async def _route_to_broker_guarded(
-        self, event: Any, *, has_local_handler: bool, failed_listeners: Collection[str] = ()
+        self,
+        event: Any,
+        *,
+        has_local_handler: bool,
+        failed_listeners: Collection[str] = (),
+        route: tuple[str, bytes | list[BaseException], bool] | None = None,
     ) -> None:
         """``_maybe_route_to_broker`` + publish-span cleanup on failure.
 
@@ -1039,7 +1072,10 @@ class Runtime:
         """
         try:
             await self._maybe_route_to_broker(
-                event, has_local_handler=has_local_handler, failed_listeners=failed_listeners
+                event,
+                has_local_handler=has_local_handler,
+                failed_listeners=failed_listeners,
+                route=route,
             )
         except BaseException as exc:
             self._fire_publish_error(event, exc)
@@ -1088,10 +1124,13 @@ class Runtime:
         this helper, on the in-memory path: a hardcoded ``b""`` would silently
         defeat those use cases. In-memory dispatch must not *require*
         serializability (only the durable outbox does), so failures degrade
-        back to ``b""``
-        with a debug log instead of failing the publish. Serialization uses
-        the default JSON serializer; these publications are observational
-        only — they are never persisted or redelivered.
+        back to ``b""`` with a debug log instead of failing the publish: any
+        error encoding raises, a ``BaseException`` or ``CancelledError`` user
+        code raises included (encoding never awaits, so a cancel of the
+        publishing task lands at its next await), except ``KeyboardInterrupt``
+        and ``SystemExit``, which propagate. Serialization uses the default
+        JSON serializer; these publications are observational only — they are
+        never persisted or redelivered.
 
         Skipped — back to ``b""`` — when no hookimpl outside modulith is
         registered for any publication-carrying hook: a full recursive
@@ -1105,11 +1144,13 @@ class Runtime:
 
         try:
             return JsonEventSerializer()._encode(event)
-        except Exception:
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException:
             logger.debug(
                 "could not serialize %s for hook publications; hooks receive "
                 "an empty payload for this event",
-                type(event).__name__,
+                f"{type(event).__module__}.{type(event).__qualname__}",
                 exc_info=True,
             )
             return b""
@@ -1120,7 +1161,9 @@ class Runtime:
         Behaviorally equivalent to ``InMemoryEventBus.publish`` (listeners
         run concurrently; every failure is logged; the first exception is
         re-raised after all complete) but additionally fires the
-        per-listener observability hooks and the post-publish hook.
+        per-listener observability hooks and the post-publish hook, and
+        raises a listener's own ``CancelledError`` as a ``RuntimeError``
+        from it, because nothing cancelled this publish.
 
         The one divergence: a fan-out broker route failing after the listeners
         ran propagates instead of the first listener error — the fail-loud
@@ -1135,7 +1178,11 @@ class Runtime:
         event_type = f"{type(event).__module__}.{type(event).__qualname__}"
         # Serialize once per publish; every hook-facing publication below
         # shares the same bytes (real data for dead-letter/audit hooks).
-        payload = self._serialized_payload(event)
+        try:
+            payload = self._serialized_payload(event)
+        except BaseException as exc:
+            self._fire_publish_error(event, exc)
+            raise
         publish_pub = EventPublication(
             id=uuid4(), payload=payload, event_type=event_type, published_at=datetime.now(UTC)
         )
@@ -1150,36 +1197,63 @@ class Runtime:
             pm.hook.modulith_after_event_published(event=event, publication=publish_pub)
             return
 
+        # Resolve the route and its wire payload before any listener runs, as
+        # the transactional path does: a route the wire refuses, or a payload
+        # over max_payload_bytes, then fails the publish before a listener's
+        # side effect, which a retry would repeat, and every copy sent is the
+        # event as published, whatever a listener changes in it.
         try:
-            failures = await self._run_listeners(
-                event, handlers, payload=payload, event_type=event_type
-            )
+            route = self._direct_route(event, has_local_handler=True)
         except BaseException as exc:
-            # Cancellation is the only way out of _run_listeners — listener
-            # failures come back as a return value — and it lands BETWEEN the
-            # paired publish hooks: modulith_after_event_published below never
-            # fires, so the observability publish span opened in the before
-            # hook would leak (never ended, stale ContextVar).
-            # Same pairing as the durable branch in publish() and as
-            # _route_to_broker_guarded.
             self._fire_publish_error(event, exc)
             raise
 
-        # Fan-out: an externalized event also crosses to the broker even though
-        # it has local listeners here — remote workers consume it too. Routing
-        # is independent of local delivery, so a local listener failure (raised
-        # below) must not suppress it. No-op unless the event resolves to a
-        # remote target (see _maybe_route_to_broker).
-        await self._route_to_broker_guarded(
-            event,
-            has_local_handler=True,
-            failed_listeners={self._publisher_name(h) for h, _ in failures},
-        )
+        try:
+            try:
+                failures = await self._run_listeners(
+                    event, handlers, payload=payload, event_type=event_type
+                )
+            except BaseException as exc:
+                # Cancellation is the only way out of _run_listeners — listener
+                # failures come back as a return value — and it lands BETWEEN the
+                # paired publish hooks: modulith_after_event_published below never
+                # fires, so the observability publish span opened in the before
+                # hook would leak (never ended, stale ContextVar).
+                # Same pairing as the durable branch in publish() and as
+                # _route_to_broker_guarded.
+                self._fire_publish_error(event, exc)
+                raise
+
+            # Fan-out: an externalized event also crosses to the broker even though
+            # it has local listeners here — remote workers consume it too. Routing
+            # is independent of local delivery, so a local listener failure (raised
+            # below) must not suppress it. No-op unless the event resolves to a
+            # remote target (see _maybe_route_to_broker).
+            if route is not None:
+                await self._route_to_broker_guarded(
+                    event,
+                    has_local_handler=True,
+                    failed_listeners={self._publisher_name(h) for h, _ in failures},
+                    route=route,
+                )
+        finally:
+            # The encode error an unsent on-failure route still holds (see _encoded).
+            if route is not None and not isinstance(route[1], bytes):
+                route[1].clear()
 
         pm.hook.modulith_after_event_published(event=event, publication=publish_pub)
 
         if failures:
-            raise failures[0][1]
+            handler, error = failures[0]
+            if isinstance(error, asyncio.CancelledError):
+                # The listener's own: a cancel of this task raises out of
+                # _run_listeners. Re-raised, it would pass ``except Exception``
+                # and a TaskGroup would drop it.
+                raise RuntimeError(
+                    f"listener {_listener_name(handler)} raised CancelledError: something it "
+                    "awaited was cancelled"
+                ) from error
+            raise error
 
     async def dispatch_local(
         self,
@@ -1343,10 +1417,10 @@ class Runtime:
         return None
 
     def _broker_route_target(
-        self, event: Any, *, has_local_handler: bool, listener_failed: bool = False
-    ) -> tuple[str, bool] | None:
-        """The validated, whitespace-normalized broker target for this publish
-        and whether the route is optional, or None (in-process).
+        self, event: Any, *, has_local_handler: bool
+    ) -> tuple[str, bool, bool] | None:
+        """The broker target for this publish, whether the route is optional,
+        and whether it is sent only when a listener fails, or None (in-process).
 
         Only resolves in non-``single`` topology. An event routes to the
         broker when EITHER:
@@ -1363,28 +1437,30 @@ class Runtime:
         event with none leaves it. A worker sends an event with a local
         listener too, unless it knows that nothing outside it consumes that
         event (``host_module``'s ``remote_event_types``): not sending would
-        lose the event without a trace. A worker hosting several modules also
-        sends one when ``listener_failed`` says a co-hosted listener raised
-        at a non-transactional publish, whose module's consumer then retries
-        it from the copy (see ``publisher_modules``). The route of an event
-        with a local listener is optional: without a JSON form it stays
-        in-process (see ``_wire_payload``). The destination is the
-        fully-qualified event name (module + qualname), matching the
-        ``event_type`` header so a future consumer keys producer and consumer
-        identically.
+        lose the event without a trace. Such an event gets an on-failure route
+        in a worker hosting several modules: sent only when a co-hosted
+        listener raises at a non-transactional publish, whose module's consumer
+        then retries it from the copy (see ``publisher_modules``).
+
+        A route sent only because ``remote_event_types`` is unknown, and an
+        on-failure route, are optional: an event with no JSON form stays
+        in-process (see ``_wire_payload``). One a module in another process
+        consumes is not, so such an event fails the publish instead of missing
+        that module. The destination is the fully-qualified event name (module
+        + qualname), matching the ``event_type`` header so a future consumer
+        keys producer and consumer identically.
 
         Returns None when topology is ``single`` or when the event carries no
-        cross-process signal. When the event DOES resolve to a broker target
-        whose scheme or destination is empty (a hook returning ``"scheme:"``),
-        or whose scheme has no registered broker, raises
-        ConfigurationError — uniformly for the default scheme and for
-        explicit ``@externalized(target=...)`` overrides.
+        cross-process signal. Every other target is validated and
+        whitespace-normalized by ``_checked_target``, an on-failure route's
+        only once a listener fails, as is its payload (``_encoded``), so a
+        publish none fails cannot fail for it unless encoding it raised
+        ``KeyboardInterrupt`` or ``SystemExit``.
         """
         cfg = self._config
         if cfg is None or cfg.topology == "single":
             return None
-        registry = self._broker_registry
-        if registry is None:  # pre-bootstrap safety; publish() bootstraps first
+        if self._broker_registry is None:  # pre-bootstrap safety; publish() bootstraps first
             return None
 
         target = self._resolve_broker_target(event)
@@ -1392,18 +1468,24 @@ class Runtime:
         if target is None:
             # No externalization signal: the default scheme, unless every
             # listener is known to run here.
-            fqn = f"{type(event).__module__}.{type(event).__qualname__}"
-            remote = self._remote_event_types
-            crosses = self._hosted_module is not None and (
-                remote is None
-                or fqn in remote
-                or (listener_failed and bool(self._cohosted_modules))
-            )
-            if has_local_handler and not crosses:
+            if has_local_handler and self._hosted_module is None:
                 return None
-            optional = has_local_handler
+            fqn = f"{type(event).__module__}.{type(event).__qualname__}"
             target = f"{cfg.broker}:{fqn}"
+            remote = self._remote_event_types
+            optional = has_local_handler and (remote is None or fqn not in remote)
+            if optional and remote is not None:
+                return (target, True, True) if self._cohosted_modules else None
+        return self._checked_target(event, target), optional, False
 
+    def _checked_target(self, event: Any, target: str) -> str:
+        """``target`` whitespace-normalized, or ConfigurationError when its
+        scheme or destination is empty (a hook returning ``"scheme:"``) or its
+        scheme has no registered broker — uniformly for the default scheme and
+        for explicit ``@externalized(target=...)`` overrides."""
+        cfg = self._config
+        registry = self._broker_registry
+        assert cfg is not None and registry is not None  # _broker_route_target checked
         event_type = f"{type(event).__module__}.{type(event).__qualname__}"
         scheme, destination = _split_broker_target(target)
         if not scheme or not destination:
@@ -1421,55 +1503,126 @@ class Runtime:
                 f"topology={cfg.topology!r} this event crosses processes, so "
                 f"dropping it silently would lose it for every remote "
                 f"consumer. Install or register the broker adapter, or fix "
-                f"the configured scheme."
+                f"the configured scheme. {broker_name_advice(scheme)}"
             )
-        return f"{scheme}:{destination}", optional
+        return f"{scheme}:{destination}"
 
-    def _wire_payload(self, event: Any, *, optional: bool) -> bytes | None:
-        """``event`` in the broker's JSON wire format, or None when an optional
-        route cannot carry it; the event then reaches only this worker's listeners.
-        """
+    @staticmethod
+    def _encoded(event: Any) -> bytes | list[BaseException]:
+        """``event`` in the broker's JSON wire format, or a list holding whatever
+        error encoding it raised, which an on-failure route raises only once a
+        listener fails. ``KeyboardInterrupt`` and ``SystemExit`` propagate at once.
+
+        Encoding never awaits, so a ``CancelledError`` raised here is user code's,
+        never a cancel of the publishing task, which lands at its next await. The
+        error's traceback reaches the frames of this publish, so they hold only
+        the list, which whoever settles the route empties: a frame holding the
+        error itself would keep the event alive until a gc cycle."""
         from .serializers import JsonEventSerializer
 
         try:
             return JsonEventSerializer().serialize(event)
-        except (TypeError, ValueError) as exc:
-            if not optional:
-                raise
-            event_type = f"{type(event).__module__}.{type(event).__qualname__}"
-            if event_type not in self._warned_unroutable:
-                self._warned_unroutable.add(event_type)
-                logger.warning(
-                    "%s cannot be sent to the broker (%s), so only its listeners in "
-                    "this worker receive it. A worker sends an event it listens to "
-                    "itself when a module or service in another process may listen to "
-                    "it too; if one does, give the event a JSON form.",
-                    event_type,
-                    exc,
-                )
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:
+            return [exc]
+
+    def _wire_payload(
+        self, event: Any, encoded: bytes | list[BaseException], *, optional: bool
+    ) -> bytes | None:
+        """The ``_encoded`` payload to send, raising its error, or None when an
+        optional route cannot carry it (the wire refuses it with ``TypeError`` or
+        ``ValueError``); the event then reaches only this worker's listeners.
+        """
+        if isinstance(encoded, bytes):
+            return encoded
+        if not optional or not isinstance(encoded[0], (TypeError, ValueError)):
+            raise encoded.pop()
+        error = encoded.pop()
+        event_type = f"{type(event).__module__}.{type(event).__qualname__}"
+        if event_type not in self._warned_unroutable:
+            self._warned_unroutable.add(event_type)
+            logger.warning(
+                "%s cannot be sent to the broker (%s), so only its listeners in "
+                "this worker receive it. A worker sends an event it listens to "
+                "itself when a module or service in another process may listen to "
+                "it too, and to retry a listener here that failed; if one does, "
+                "give the event a JSON form.",
+                event_type,
+                error,
+            )
+        return None
+
+    def _direct_payload(
+        self, event: Any, encoded: bytes | list[BaseException], *, optional: bool
+    ) -> bytes | None:
+        """``_wire_payload`` for a direct send, refusing a payload over the
+        configured ``max_payload_bytes`` as the outbox does before saving a row,
+        since every consumer refuses one."""
+        from .serializers import JsonEventSerializer, _resolve_max_payload_bytes
+
+        payload = self._wire_payload(event, encoded, optional=optional)
+        if payload is not None:
+            options = self._config.broker_options if self._config is not None else None
+            cap = _resolve_max_payload_bytes(options)
+            JsonEventSerializer(max_payload_bytes=cap).check_payload_size(payload, "publish")
+        return payload
+
+    def _direct_route(
+        self, event: Any, *, has_local_handler: bool
+    ) -> tuple[str, bytes | list[BaseException], bool] | None:
+        """The broker target of a direct publish, its wire payload, and whether
+        it is sent only when a listener fails, or None when the event stays
+        in-process (``_broker_route_target``).
+
+        The event is encoded once, here, and every copy sent is those bytes. A
+        route sent regardless is settled here (``_direct_payload``); an
+        on-failure route keeps its target unchecked and its payload, or
+        whatever error encoding it raised, for ``_maybe_route_to_broker`` to
+        settle once a listener fails."""
+        route = self._broker_route_target(event, has_local_handler=has_local_handler)
+        if route is None:
             return None
+        target, optional, on_failure = route
+        encoded = self._encoded(event)
+        if on_failure:
+            return target, encoded, True
+        payload = self._direct_payload(event, encoded, optional=optional)
+        return None if payload is None else (target, payload, False)
 
     async def _maybe_route_to_broker(
-        self, event: Any, *, has_local_handler: bool, failed_listeners: Collection[str] = ()
+        self,
+        event: Any,
+        *,
+        has_local_handler: bool,
+        failed_listeners: Collection[str] = (),
+        route: tuple[str, bytes | list[BaseException], bool] | None = None,
     ) -> None:
         """Send an event to the broker when it crosses processes (direct path).
 
         Routing rules and failure modes live in ``_broker_route_target``.
         Used ONLY by the non-durable dispatch path — inside a transaction the
         runtime persists the route via ``outbox.persist_broker_route`` instead
-        and the send happens after commit (see ``publish``).
-        ``failed_listeners`` names the ones that just raised (see
-        ``publisher_modules``).
+        and the send happens after commit (see ``publish``). ``failed_listeners``
+        names the ones that just raised (see
+        ``publisher_modules``); an on-failure route is sent only when there
+        are some. ``route`` is what ``_direct_route`` resolved before the
+        listeners ran; without one it is resolved here.
         """
-        route = self._broker_route_target(
-            event, has_local_handler=has_local_handler, listener_failed=bool(failed_listeners)
-        )
         if route is None:
-            return
-        target, optional = route
-        payload = self._wire_payload(event, optional=optional)
-        if payload is None:
-            return
+            route = self._direct_route(event, has_local_handler=has_local_handler)
+            if route is None:
+                return
+        target, payload, on_failure = route
+        if on_failure:
+            if not failed_listeners:
+                return
+            target = self._checked_target(event, target)
+            sent = self._direct_payload(event, payload, optional=True)
+            if sent is None:
+                return
+            payload = sent
+        assert isinstance(payload, bytes)  # _direct_route settled a route sent regardless
         registry = self._broker_registry
         assert registry is not None  # _broker_route_target resolved a target
 
@@ -1923,18 +2076,15 @@ class Runtime:
             logger.info("no modules discovered under %r", cfg.package)
         logger.info("outbox=%s, broker=%s, topology=%s", cfg.outbox, cfg.broker, cfg.topology)
         registry = self._broker_registry
-        if (
-            cfg.topology != "single"
-            and registry is not None
-            and cfg.broker not in registry.schemes()
-        ):
+        if registry is not None and self.missing_broker_adapter() is not None:
             # A cross-process topology whose configured scheme has no adapter
             # is almost certainly a typo or a missing plugin. Publishing a
             # cross-process event in this state raises ConfigurationError
             # (see _maybe_route_to_broker); warn at startup too so the
             # mismatch is visible before the first publish. Not fatal here:
             # embedders and tests legitimately register brokers after
-            # bootstrap via runtime.broker_registry.
+            # bootstrap via runtime.broker_registry. ``modulith run`` and
+            # ``dev`` do refuse it, before they start a worker (_inspect.py).
             logger.warning(
                 "topology=%r but no broker adapter is registered for the "
                 "configured scheme %r (registered: %s) — cross-process "
@@ -1958,7 +2108,22 @@ class Runtime:
                 "and wire the session and lifespan as modupy's README section "
                 '"Never lose an event" shows'
             )
-        logger.info("ready")
+        logger.info("bootstrapped")
+
+    def missing_broker_adapter(self) -> str | None:
+        """Why the configured cross-process broker cannot work, or None when it can."""
+        cfg, registry = self._config, self._broker_registry
+        if (
+            cfg is None
+            or registry is None
+            or cfg.topology == "single"
+            or cfg.broker in registry.schemes()
+        ):
+            return None
+        return (
+            f"no broker adapter is registered for broker={cfg.broker!r} "
+            f"(registered: {registry.schemes() or 'none'}). {broker_name_advice(cfg.broker)}"
+        )
 
     # ----- Shutdown ---------------------------------------------------------
 

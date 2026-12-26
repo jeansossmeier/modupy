@@ -417,7 +417,7 @@ def test_a_worker_leaves_the_warning_to_its_supervisor(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setenv("MODULITH_TOPOLGY", "processes")
-    monkeypatch.setenv("MODULITH_SUPERVISOR_PID", "1")
+    monkeypatch.setenv("MODULITH_SUPERVISOR_PID", str(os.getppid()))
 
     with caplog.at_level(logging.WARNING, logger="modulith.config"):
         assert load_configuration(topology="processes").broker == "shm"

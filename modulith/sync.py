@@ -24,8 +24,10 @@ import functools
 import inspect
 import logging
 import os
+import sys
 import threading
 from collections.abc import Callable, Coroutine
+from types import FrameType
 from typing import Any
 
 from .event_bus import _listener_name
@@ -89,12 +91,27 @@ def _run_until_stopped(loop: asyncio.AbstractEventLoop) -> None:
             return loop.run_forever()
 
 
+def _stop_at_exit(loop: asyncio.AbstractEventLoop) -> None:
+    """Stop ``loop`` and forget it, so a later publish_sync() starts a fresh one.
+
+    atexit runs handlers last-registered-first, so this runs before any
+    handler the application registered ahead of the first publish_sync().
+    """
+    global _loop
+    with _loop_lock:
+        if _loop is loop:
+            _loop = None
+    loop.call_soon_threadsafe(loop.stop)
+
+
 def _get_or_create_loop() -> asyncio.AbstractEventLoop:
     """Return a long-lived event loop running on a daemon thread.
 
     First call: starts a thread, creates a loop, runs it forever.
     Subsequent calls: returns the same loop, except in a process forked after
-    the first call, whose own first call starts a new loop and thread.
+    the first call, whose own first call starts a new loop and thread, and
+    after interpreter shutdown stopped the loop (a publish_sync() from an
+    atexit handler).
     Thread-safe via _loop_lock.
     """
     global _loop
@@ -114,7 +131,7 @@ def _get_or_create_loop() -> asyncio.AbstractEventLoop:
         _loop = loop
         # Soft-stop on interpreter shutdown: gives in-flight tasks a chance
         # to finish before the daemon thread is killed, reducing stderr noise.
-        atexit.register(loop.call_soon_threadsafe, loop.stop)
+        atexit.register(_stop_at_exit, loop)
         return _loop
 
 
@@ -134,6 +151,28 @@ def _get_or_create_loop() -> asyncio.AbstractEventLoop:
 _in_dispatch: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_modulith_in_dispatch", default=False
 )
+
+
+# The application module that called publish_sync(), set in the context its
+# dispatch copies. The dispatch runs on another thread, whose stack holds none
+# of the caller's frames, so observability's calling-module detection reads
+# this (and clears it). A name, not the frame: a task a listener starts keeps
+# a copy of the context, and with it the frame's locals, for as long as it runs.
+_publish_sync_caller: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_modulith_publish_sync_caller", default=None
+)
+
+
+def _first_app_module(frame: FrameType | None, app_package: str) -> str | None:
+    """The innermost module from ``frame`` outwards that is in ``app_package``
+    and is not modulith itself."""
+    while frame is not None:
+        name = str(frame.f_globals.get("__name__", ""))
+        in_app = name == app_package or name.startswith(app_package + ".")
+        if in_app and name != "modulith" and not name.startswith("modulith."):
+            return name
+        frame = frame.f_back
+    return None
 
 
 def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
@@ -162,7 +201,8 @@ def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
          own, so publish_sync() also works in the child.
 
     The timeout protects against listener deadlocks. None disables it.
-    Default of 30s matches typical HTTP timeouts; tune via configuration.
+    Default of 30s matches typical HTTP timeouts; pass ``timeout`` per call
+    to change it (no configuration key sets it).
     On timeout, the submitted dispatch is cancelled (best-effort: the
     cancellation lands at the coroutine's next await point, so a sync
     listener already blocking inside an executor thread still runs to
@@ -187,6 +227,11 @@ def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
     immediately instead of deadlocking against the bootstrap lock until the
     timeout expires. What ``publish()`` refuses with a TypeError, such as a class
     in place of an event instance, raises it here too.
+
+    From an ``atexit`` handler, only async listeners run. Python shuts its
+    thread pools down before atexit handlers run, so a plain-def listener,
+    which runs in one, fails at once with RuntimeError ("cannot schedule new
+    futures after interpreter shutdown").
 
     Example::
 
@@ -227,15 +272,21 @@ def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
 
     coro = _runtime.publish(event)
 
-    if _in_dispatch.get():
-        _run_nested_dispatch(coro, event, timeout)
-        return
-
-    token = _in_dispatch.set(True)  # the dispatch runs in a copy of this context
+    app_package = _runtime.config.package if _runtime.config is not None else None
+    caller = _first_app_module(sys._getframe(1), app_package) if app_package else None
+    # The dispatch runs in a copy of this context.
+    caller_token = _publish_sync_caller.set(caller)
     try:
-        future = asyncio.run_coroutine_threadsafe(coro, _get_or_create_loop())
+        if _in_dispatch.get():
+            _run_nested_dispatch(coro, event, timeout)
+            return
+        dispatch_token = _in_dispatch.set(True)
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, _get_or_create_loop())
+        finally:
+            _in_dispatch.reset(dispatch_token)
     finally:
-        _in_dispatch.reset(token)
+        _publish_sync_caller.reset(caller_token)
 
     try:
         future.result(timeout=timeout)
@@ -395,7 +446,7 @@ def _run_nested_dispatch(
 # detected as sync.
 
 
-def _run_in_listener_context(func: Callable[..., None], event: Any) -> None:
+def _run_in_listener_context(func: Callable[..., Any], event: Any) -> Any:
     """Executor-thread shim: run the sync handler with the nesting flag set.
 
     Runs inside the copied context (see wrap_sync_listener), so the flag is
@@ -404,7 +455,7 @@ def _run_in_listener_context(func: Callable[..., None], event: Any) -> None:
     """
     token = _in_dispatch.set(True)
     try:
-        result: object = func(event)  # type: ignore[func-returns-value]
+        result = func(event)
     except StopIteration as exc:
         # Python 3.11 cannot store it in the executor's future, so the await on
         # that future would never end.
@@ -414,23 +465,24 @@ def _run_in_listener_context(func: Callable[..., None], event: Any) -> None:
         ) from exc
     finally:
         _in_dispatch.reset(token)
-    if inspect.iscoroutine(result) or inspect.isgenerator(result) or inspect.isasyncgen(result):
-        if not inspect.isasyncgen(result):
-            result.close()  # keeps Python's own "never awaited" warning out of the log
+    if inspect.isgenerator(result) or inspect.isasyncgen(result):
         raise TypeError(
             f"listener {_listener_name(func)} returned a "
-            f"{type(result).__name__} that nothing runs, so its work would be lost. Make it "
-            "'async def' and await the call."
+            f"{type(result).__name__} that nothing runs, so its work would be lost. Loop "
+            "over it inside the listener."
         )
+    return result
 
 
-def wrap_sync_listener(func: Callable[..., None]) -> Callable[..., Any]:
+def wrap_sync_listener(func: Callable[..., Any]) -> Callable[..., Any]:
     """Wrap a sync listener so it runs in the event loop's executor.
 
     The bus expects async handlers. We adapt sync ones by submitting them
     to loop.run_in_executor(None, ...), which runs them in the default
     thread-pool executor. The returned wrapper has the same name and
-    annotations so listener registration sees the right event type.
+    annotations so listener registration sees the right event type. An
+    awaitable the handler returns (a plain def wrapping an async handler
+    without functools.wraps) is awaited on the loop, not dropped.
 
     contextvars.copy_context() propagates caller context (values bound in
     ContextVars) into the executor thread. Two sharp edges around the
@@ -454,7 +506,9 @@ def wrap_sync_listener(func: Callable[..., None]) -> Callable[..., Any]:
     async def wrapper(event: Any) -> None:
         loop = asyncio.get_running_loop()
         ctx = contextvars.copy_context()
-        await loop.run_in_executor(None, ctx.run, _run_in_listener_context, func, event)
+        result = await loop.run_in_executor(None, ctx.run, _run_in_listener_context, func, event)
+        if inspect.isawaitable(result):
+            await result
 
     # Introspection marker: lets tools and tests identify wrapped sync handlers.
     wrapper.__modulith_sync_wrapped__ = func  # type: ignore[attr-defined]

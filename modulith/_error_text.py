@@ -7,15 +7,24 @@ from typing import Any
 MAX_STORED_ERROR_CHARS = 500
 
 
+def exception_text(exc: BaseException) -> str:
+    """``str(exc)`` (its class name when empty), else its ``repr``, else its
+    class name: an exception whose ``__str__`` raises must still be reported."""
+    try:
+        return str(exc) or type(exc).__name__
+    except Exception:
+        pass
+    try:
+        return repr(exc)
+    except Exception:
+        return type(exc).__name__
+
+
 def error_text(exc: BaseException) -> str:
     """``KeyError: 'sku'``. The type is what identifies an exception with an empty
     or terse message."""
-    name = type(exc).__name__
-    try:
-        message = str(exc)
-    except Exception:
-        return f"{name}: <str() of the exception failed>"
-    return f"{name}: {message}" if message else name
+    name, text = type(exc).__name__, exception_text(exc)
+    return name if text == name else f"{name}: {text}"
 
 
 def storable_text(text: str) -> str:
@@ -52,27 +61,7 @@ def store_failure(scheme: str, broker: object, exc: BaseException) -> str | None
 
 
 def masked_url(url: Any) -> str:
-    """A database URL without its password or any secret in its query."""
-    from urllib.parse import parse_qsl, urlparse
+    """A database URL, or URL object, without its user name, password and query."""
+    from .config import _redact_broker_url, _rendered_url
 
-    from sqlalchemy.engine import make_url
-
-    masked_base = make_url(url).render_as_string(hide_password=True)
-
-    # A database URL has no fragment; a "#" belongs to the database name, and
-    # treating it as one would hide the query, secrets included, from masking.
-    parsed = urlparse(masked_base, allow_fragments=False)
-    if not parsed.query:
-        return masked_base
-
-    secret_words = ("password", "passwd", "pwd", "secret", "token", "apikey", "api_key")
-    params = parse_qsl(parsed.query, keep_blank_values=True)
-
-    masked_params = [
-        (k, "***" if any(word in k.lower() for word in secret_words) else v) for k, v in params
-    ]
-
-    new_query = "&".join(f"{k}={v}" for k, v in masked_params)
-    # Swap the query in place: urlunparse drops the empty authority, turning
-    # sqlite:///relative.db into sqlite:/relative.db.
-    return masked_base.replace(f"?{parsed.query}", f"?{new_query}", 1)
+    return _redact_broker_url(_rendered_url(url))

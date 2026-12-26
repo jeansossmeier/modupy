@@ -217,7 +217,10 @@ def test_builtin_discovery_skips_a_tests_package_without_importing_it(
 
     from modulith.builtin.discovery import _import_failures, modulith_discover_modules
 
-    pkg = make_fake_app({"good": "value = 1\n", name: "raise RuntimeError('imported test code')\n"})
+    pkg = make_fake_app(
+        {"good": "value = 1\n", name: "raise RuntimeError('imported test code')\n"},
+        extra_files={f"{name}/test_good.py": ""},
+    )
 
     modules = modulith_discover_modules(pkg)
 
@@ -240,27 +243,28 @@ def test_builtin_discovery_skips_a_tests_package_without_importing_it(
         pytest.param({"api.py": "import fastapi\n\nrouter = fastapi.APIRouter()\n"}, id="router"),
     ],
 )
-def test_builtin_discovery_warns_of_a_skipped_tests_package_that_looks_like_a_module(
-    make_fake_app, caplog: pytest.LogCaptureFixture, files: dict[str, str]
+def test_builtin_discovery_keeps_a_tests_package_that_holds_what_a_module_has(
+    make_fake_app, files: dict[str, str]
 ) -> None:
-    """An application that has a real module named ``tests`` loses its listeners
-    and routes to the skip, with nothing else to show it."""
+    """An application that has a real module named ``tests`` would lose its
+    listeners and routes to the skip."""
     from modulith.builtin.discovery import modulith_discover_modules
 
     pkg = make_fake_app(
-        {"orders": "", "tests": "raise RuntimeError('imported')\n"},
-        extra_files={f"tests/{name}": source for name, source in files.items()},
+        {"orders": "", "tests": ""},
+        extra_files={
+            "tests/test_runs.py": "",
+            **{f"tests/{name}": source for name, source in files.items()},
+        },
     )
 
     modules = modulith_discover_modules(pkg)
 
-    assert [m.name for m in modules] == ["orders"]
-    [record] = [r for r in caplog.records if r.levelname == "WARNING"]
-    assert record.getMessage().startswith("fakeapp.tests is skipped as test code, but it holds")
+    assert [m.name for m in modules] == ["orders", "tests"]
 
 
-def test_builtin_discovery_says_nothing_of_a_tests_package_that_holds_tests(
-    make_fake_app, caplog: pytest.LogCaptureFixture
+def test_builtin_discovery_skips_a_tests_package_whose_pytest_files_hold_a_listener(
+    make_fake_app,
 ) -> None:
     from modulith.builtin.discovery import modulith_discover_modules
 
@@ -291,9 +295,7 @@ def test_builtin_discovery_says_nothing_of_a_tests_package_that_holds_tests(
         },
     )
 
-    modulith_discover_modules(pkg)
-
-    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+    assert [m.name for m in modulith_discover_modules(pkg)] == ["orders"]
 
 
 def test_builtin_discovery_refuses_a_project_folder_named_like_its_package(

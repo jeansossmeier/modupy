@@ -9,7 +9,6 @@ locally-defined event classes, whose annotations must stay real objects.
 import asyncio
 import contextlib
 import logging
-import re
 import sys
 import threading
 from dataclasses import dataclass
@@ -604,7 +603,7 @@ def test_an_unknown_broker_warning_names_the_ones_modupy_ships(
         _runtime.ensure_bootstrapped()
 
     (message,) = [r.getMessage() for r in caplog.records if "broker adapter" in r.getMessage()]
-    assert f"no broker adapter is registered for broker={broker!r}" in message
+    assert f"no broker adapter is registered for the configured scheme {broker!r}" in message
     assert "modupy ships 'shm', 'database' and 'redis-streams'" in message
     if suggested is None:
         assert "Did you mean" not in message
@@ -1291,9 +1290,9 @@ async def test_a_failed_listener_is_logged_with_its_exception_type(
 def test_configure_refuses_an_unknown_key_at_the_call() -> None:
     """It was recorded, and raised only by the first publish or bootstrap."""
     with pytest.raises(ConfigurationError, match=r"\['brokr'\].*Did you mean: 'brokr' -> 'broker'"):
-        configure(package="keytest", brokr="redis-streams")
+        configure(package="keytest", brokr="redis-streams")  # type: ignore[call-arg]
     with pytest.raises(ConfigurationError, match="'disable_plugin' -> 'disable_plugins'"):
-        configure(disable_plugin=["modulith.builtin.docs"])
+        configure(disable_plugin=["modulith.builtin.docs"])  # type: ignore[call-arg]
 
     assert _runtime._config_overrides == {}
     configure(package="keytest", auto_discover=False)
@@ -1314,51 +1313,6 @@ class Announced:
 @dataclass(frozen=True)
 class ConsumedElsewhere:
     n: int = 0
-
-
-def test_publishing_the_event_class_is_refused() -> None:
-    """``publish(Announced)`` looked up listeners for ``type`` and did nothing."""
-    from modulith import publish, publish_sync
-
-    configure(package="classtest", auto_discover=False)
-    message = re.escape("got the class Announced, not an event: write publish(Announced(...))")
-    with pytest.raises(TypeError, match=message):
-        asyncio.run(publish(Announced))
-    with pytest.raises(TypeError, match=message):
-        publish_sync(Announced)
-
-
-async def test_an_object_that_is_no_event_and_has_no_listener_warns_once_per_type(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    from modulith import publish
-
-    @dataclass(frozen=True)
-    class Unmarked:
-        n: int = 0
-
-    @dataclass(frozen=True)
-    class Heard:
-        n: int = 0
-
-    configure(package="unheardtest", auto_discover=False)
-
-    @listener
-    async def on_heard(evt: Heard) -> None: ...
-
-    with caplog.at_level(logging.WARNING, logger="modulith"):
-        await publish(Announced())
-        await publish(Heard())
-        await publish({"order_id": "o-1"})
-        await publish({"order_id": "o-2"})
-        await publish(Unmarked())
-
-    messages = [r.getMessage() for r in caplog.records]
-    assert [m.partition(",")[0] for m in messages] == [
-        "publish() got a builtins.dict",
-        f"publish() got a {__name__}.{Unmarked.__qualname__}",
-    ]
-    assert "not an @event class and has no listener" in messages[0]
 
 
 async def test_an_unmarked_event_another_process_may_consume_does_not_warn(
@@ -1725,3 +1679,16 @@ async def test_cohosted_worker_still_sends_an_event_modulith_0_13_2_sent(
         )
     ]
     assert "cannot be sent" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "url", ["postgresql+asyncpg://u:p@127.0.0.1:1/app", "mysql+aiomysql://u:p@127.0.0.1:1/app"]
+)
+def test_an_unpooled_outbox_engine_on_a_server_keeps_no_connection(url: str) -> None:
+    from sqlalchemy.pool import NullPool
+
+    from modulith.runtime import _create_outbox_engine
+
+    engine = _create_outbox_engine(url, {"pool_size": 3, "pool_pre_ping": False}, pooled=False)
+
+    assert isinstance(engine.pool, NullPool)

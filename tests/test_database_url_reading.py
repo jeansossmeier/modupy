@@ -33,7 +33,7 @@ def test_a_database_broker_built_in_code_refuses_a_url_its_driver_would_misread(
         DatabaseBroker(url=url)
 
     message = str(excinfo.value)
-    assert message.startswith("DatabaseBroker url "), message
+    assert message.startswith("the database broker url "), message
     assert reason in message
     assert "SEC" not in message
 

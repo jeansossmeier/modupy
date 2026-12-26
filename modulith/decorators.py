@@ -312,14 +312,23 @@ def _check_handler_class(handler: type) -> None:
         )
 
 
+def _called(handler: Callable[..., Any]) -> Callable[..., Any]:
+    """``handler``, or an object's own ``__call__``."""
+    # A proxy object can pass for the function it wraps in every isinstance
+    # check, so only the exact types say what the call itself accepts.
+    if type(handler) in (types.FunctionType, types.MethodType, functools.partial, type):
+        return handler
+    return cast("Callable[..., Any]", getattr(handler, "__call__", handler))  # noqa: B004
+
+
 def _check_handler_call(handler: Callable[..., Any]) -> None:
     """Raise TypeError when calling ``handler`` with the event cannot run its body."""
     name = getattr(handler, "__qualname__", repr(handler))
-    # A proxy object can pass for the function it wraps in every isinstance
-    # check, so only the exact types say what the call itself accepts.
-    if type(handler) not in (types.FunctionType, types.MethodType, functools.partial, type):
-        handler = getattr(handler, "__call__", handler)  # noqa: B004
-    if inspect.isgeneratorfunction(handler) or inspect.isasyncgenfunction(handler):
+    handler = _called(handler)
+    body = handler
+    while isinstance(body, functools.partial):
+        body = _called(body.func)
+    if inspect.isgeneratorfunction(body) or inspect.isasyncgenfunction(body):
         raise TypeError(
             f"@listener {name!r} uses 'yield', so calling it runs none of its body and the "
             f"event would be lost. Remove the yield; to emit another event, call "
@@ -468,6 +477,11 @@ def listener(
     def register(handler: F) -> F:
         if isinstance(handler, type):
             _check_handler_class(handler)
+        elif not callable(handler):
+            raise TypeError(
+                f"@listener got {handler!r}, not a function. Write '@listener' alone and "
+                "annotate the parameter: 'async def handler(event: OrderCreated)'."
+            )
         # functools.wraps chains can hide an async target behind a sync wrapper.
         # The reverse holds too: an async wrapper over a sync function returns a
         # coroutine that the sync path would discard unawaited.
@@ -667,7 +681,8 @@ def configure(**overrides: Unpack[_ConfigOverrides]) -> None:
 
     Call this once at application startup, before any @listener
     decoration or publish() call. After bootstrap, configuration is
-    locked and configure() raises ConfigurationError.
+    locked and configure() raises ConfigurationError. It raises the same
+    for a key it does not know.
 
     Most projects don't need this — pyproject.toml and env vars cover
     the typical cases. Use configure() for runtime-computed values
@@ -688,12 +703,14 @@ def configure(**overrides: Unpack[_ConfigOverrides]) -> None:
     ``claim_lease_seconds``, ``claim_batch_size``,
     ``dead_letter_after_attempts``, ``retry_interval_seconds``,
     ``retry_stale_seconds``, ``max_retry_backoff_seconds`` and
-    ``completion_mode``) and ``sqlite_wal`` are validated, and the runtime
-    applies them only when it binds the outbox store from ``outbox_url``.
-    Any other key in ``outbox_options`` is rejected with a
-    ``ConfigurationError`` that suggests the closest valid key. An
+    ``completion_mode``), ``renamed_listeners`` and the engine's ``pool_size``,
+    ``max_overflow``, ``pool_pre_ping`` and ``sqlite_wal`` are validated, and
+    the runtime applies them only when it binds the outbox store from
+    ``outbox_url``. Any other key in ``outbox_options`` is rejected with a
+    ``ConfigurationError`` that lists the valid keys and suggests the closest
+    one. An
     application that binds its own store passes the outbox settings to
     ``modulith.builtin.outbox.configure()`` as keyword arguments, and sets
-    the journal mode on its own engine.
+    the journal mode, the pool and its connection test on its own engine.
     """
     _runtime.configure(**overrides)

@@ -3,7 +3,8 @@
 Every direct subpackage that doesn't start with an underscore becomes a
 module. Single-file modules (.py files at the top level) are not modules
 in the modulith sense — modules are packages with their own internal
-structure.
+structure. A ``tests`` or ``test`` package that holds a pytest suite is test
+code, not a module, and is never imported.
 
 This implementation is registered as a built-in plugin. Users who want
 custom discovery (namespace packages, multi-root projects, manifest
@@ -13,14 +14,17 @@ hook implementation.
 
 from __future__ import annotations
 
+import ast
 import importlib
 import importlib.util
 import logging
 import pkgutil
+from pathlib import Path
 from types import ModuleType, TracebackType
 
 from modulith import ConfigurationError, ModuleInfo, hookimpl
 from modulith.config import _find_pyproject
+from modulith.discovery import _project_package_dir
 
 logger = logging.getLogger("modulith.discovery")
 
@@ -38,10 +42,19 @@ logger = logging.getLogger("modulith.discovery")
 _import_failures: dict[str, str] = {}
 
 
-def _reason(exc: BaseException) -> str:
+def _reason(exc: BaseException, app_package: str) -> str:
+    """``Type: message (file:line)``, the line being the application's innermost one."""
+    if isinstance(exc, SyntaxError) and exc.filename:
+        return f"{type(exc).__name__}: {exc.msg} ({exc.filename}:{exc.lineno})"
+    where = ""
+    trace = exc.__traceback__
+    while trace is not None:
+        if f"{trace.tb_frame.f_globals.get('__name__', '')}.".startswith(f"{app_package}."):
+            where = f" ({trace.tb_frame.f_code.co_filename}:{trace.tb_lineno})"
+        trace = trace.tb_next
     if isinstance(exc, SystemExit):
-        return f"{exc!r}: it calls sys.exit() when it is imported"
-    return f"{type(exc).__name__}: {exc}"
+        return f"{exc!r}: it calls sys.exit() when it is imported{where}"
+    return f"{type(exc).__name__}: {exc}".removesuffix(": ") + where
 
 
 def _from_the_application(
@@ -64,14 +77,16 @@ def import_application_package(app_package: str) -> ModuleType:
     after a bare ``sys.exit()``.
     """
     try:
-        return importlib.import_module(app_package)
+        root = importlib.import_module(app_package)
     except (Exception, SystemExit) as exc:
         named = all(part.isidentifier() for part in app_package.split("."))
         if not named or (
             isinstance(exc, ModuleNotFoundError) and f"{app_package}.".startswith(f"{exc.name}.")
         ):
             # The package is not there, so the traceback would show no line of it.
-            reason = _reason(exc) if named else "that is not the name of a Python package"
+            reason = (
+                _reason(exc, app_package) if named else "that is not the name of a Python package"
+            )
             raise ConfigurationError(
                 f"the application package {app_package!r} failed to import ({reason}). Set "
                 "[tool.modulith].package or MODULITH_PACKAGE to the name your code is imported "
@@ -85,15 +100,64 @@ def import_application_package(app_package: str) -> ModuleType:
         logger.error(
             "could not import application package %r: %s",
             app_package,
-            _reason(exc),
+            _reason(exc, app_package),
             exc_info=_from_the_application(exc),
         )
         raise ConfigurationError(
             f"the application package {app_package!r} failed to import "
-            f"({_reason(exc)}). Nothing can be discovered or "
+            f"({_reason(exc, app_package)}). Nothing can be discovered or "
             "verified until it imports — fix the error above (full traceback "
             "logged) or correct [tool.modulith].package / MODULITH_PACKAGE."
         ) from exc
+    # A folder without __init__.py imports too, as a namespace package, so from
+    # the folder above a project named like its package, the project itself
+    # would be taken for the package, and the package for its one module.
+    if getattr(root, "__file__", None) is None:
+        for folder in map(Path, getattr(root, "__path__", ())):
+            name = app_package.rpartition(".")[2]
+            if (folder / "pyproject.toml").is_file() and _project_package_dir(folder, name):
+                raise ConfigurationError(
+                    f"{app_package!r} here is the project folder {folder}, not the package "
+                    f"inside it. Run this from {folder}."
+                )
+    return root
+
+
+def _is_test_code(directory: Path) -> bool:
+    """Whether the subpackage at ``directory`` is the application's test suite.
+
+    One called ``tests`` that also holds what a module has, a manifest or outside
+    pytest's own files a ``@listener`` or an ``APIRouter``, stays a module: skipped,
+    its listeners would never run.
+    """
+    if directory.name not in ("tests", "test"):
+        return False
+    from modulith.builtin._source import _TEST_FILE, _parse_source, holds_tests, source_files
+
+    if not holds_tests(directory):
+        return False
+    for path in source_files(directory, tests=True).files:
+        if path.name == "_manifest.py":
+            return False
+        if _TEST_FILE.fullmatch(path.name):
+            continue
+        try:
+            body = _parse_source(path).body
+        except (OSError, SyntaxError):
+            continue
+        for node in body:
+            used = (
+                node.decorator_list
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+                else [node.value]
+                if isinstance(node, ast.Assign | ast.AnnAssign) and isinstance(node.value, ast.Call)
+                else []
+            )
+            for call in used:
+                name = ast.unparse(call.func if isinstance(call, ast.Call) else call)
+                if name.rpartition(".")[2] in ("listener", "APIRouter"):
+                    return False
+    return True
 
 
 def _packages_here() -> str:
@@ -114,7 +178,8 @@ def _packages_here() -> str:
 def modulith_discover_modules(app_package: str) -> list[ModuleInfo]:
     """Discover modules as direct subpackages of `app_package`.
 
-    Subpackages starting with underscore are private and skipped.
+    Subpackages starting with underscore are private and skipped, as is
+    a ``tests`` or ``test`` package that holds a pytest suite.
     Each surviving subpackage is imported eagerly so any @listener
     decorators it contains register against the event bus.
 
@@ -154,6 +219,9 @@ def modulith_discover_modules(app_package: str) -> list[ModuleInfo]:
         # Skip single-file submodules — modules are packages.
         if not is_pkg:
             continue
+        # Test code is no module either, and importing it could run fixtures.
+        if any(_is_test_code(Path(entry, name)) for entry in root.__path__):
+            continue
 
         package_name = f"{app_package}.{name}"
         # Recorded unconditionally: a module whose import fails below must
@@ -172,11 +240,11 @@ def modulith_discover_modules(app_package: str) -> list[ModuleInfo]:
             logger.error(
                 "module %r failed to import: %s",
                 package_name,
-                _reason(exc),
+                _reason(exc, app_package),
                 exc_info=_from_the_application(exc),
             )
             _import_failures[package_name] = (
-                f"module {package_name!r} failed to import: {_reason(exc)}"
+                f"module {package_name!r} failed to import: {_reason(exc, app_package)}"
             )
 
         # Auto-import _manifest.py if present. Only probe when the parent
@@ -204,7 +272,7 @@ def modulith_discover_modules(app_package: str) -> list[ModuleInfo]:
                     # so the module would be silently exempt from manifest
                     # verification — record it for bootstrap instead.
                     _import_failures[package_name] = (
-                        f"manifest {manifest_name!r} failed to import: {_reason(exc)}"
+                        f"manifest {manifest_name!r} failed to import: {_reason(exc, app_package)}"
                     )
 
     return modules
