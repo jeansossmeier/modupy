@@ -1431,9 +1431,13 @@ def compare_with_baseline(
             reported[index] = violation
 
     if list_format:
+        left = {(v.rule, _normalize_location(v.location)) for v in reported.values()}
         spare = Counter[tuple[str, str]]()
         for key, entries in recorded.items():
-            for entry in entries if not taken.get(key) else ():
+            places = taken.get(key, set())
+            unused = [entry for entry in entries if entry.location not in places]
+            unused.sort(key=lambda entry: (entry.rule, entry.location) not in left)
+            for entry in unused[: max(0, len(entries) - len(places))]:
                 spare[entry.rule, entry.location] += baseline[entry]
         stood_in = set()
         for index, violation in sorted(reported.items()):
