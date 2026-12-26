@@ -621,14 +621,12 @@ class _Schema:
     @cached_property
     def takes(self) -> frozenset[str] | None:
         """The stored fields the class can be built from; None for any."""
-        # Evaluating deferred annotations would fail on a name that does not resolve.
-        forward: Any = (
-            {"annotation_format": annotationlib.Format.FORWARDREF}
-            if sys.version_info >= (3, 14)
-            else {}
-        )
+        options: dict[str, Any] = {}
+        if sys.version_info >= (3, 14):
+            # Evaluating deferred annotations would fail on a name that does not resolve.
+            options["annotation_format"] = annotationlib.Format.FORWARDREF
         try:
-            parameters = inspect.signature(self.cls.__init__, **forward).parameters
+            parameters = inspect.signature(self.cls.__init__, **options).parameters
         except (TypeError, ValueError):
             return None
         if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
