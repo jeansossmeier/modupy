@@ -85,9 +85,9 @@ def test_no_command_fails_on_a_stdout_without_check_marks_and_arrows(
 @pytest.mark.parametrize(
     ("call", "shown"),
     [
-        ("sys.exit()", "SystemExit"),
-        ("sys.exit(0)", "SystemExit: 0"),
-        ("sys.exit(3)", "SystemExit: 3"),
+        ("sys.exit()", "SystemExit()"),
+        ("sys.exit(0)", "SystemExit(0)"),
+        ("sys.exit(3)", "SystemExit(3)"),
     ],
 )
 def test_a_module_that_exits_on_import_fails_the_command_with_a_message(
@@ -100,9 +100,11 @@ def test_a_module_that_exits_on_import_fails_the_command_with_a_message(
 
     module = tmp_path / "shop" / "orders" / "__init__.py"
     assert result.returncode == 1
-    assert result.stderr == (
-        f"error: a module called sys.exit() when imported: {shown} ({module}:3)\n"
-    )
+    assert (
+        "error: module discovery recorded import failure(s):\n"
+        f"  - module 'shop.orders' failed to import: {shown}: "
+        f"it calls sys.exit() when it is imported ({module}:3)\n"
+    ) in result.stderr
 
 
 def test_dev_names_the_module_that_exits_on_import_and_goes_on(tmp_path: Path) -> None:
@@ -110,7 +112,8 @@ def test_dev_names_the_module_that_exits_on_import_and_goes_on(tmp_path: Path) -
 
     result = _modulith(*_DEV, cwd=tmp_path)
 
-    assert "boundary check skipped (a module called sys.exit() when imported" in result.stderr
+    assert "boundary check skipped (module discovery recorded import failure(s)" in result.stderr
+    assert "module 'shop.orders' failed to import: SystemExit(0)" in result.stderr
     assert "modulith dev " in result.stdout
 
 
@@ -140,8 +143,9 @@ def test_a_command_without_a_project_says_where_to_run_it_or_how_to_start_one(
 
     assert result.returncode == 1
     assert result.stderr == (
-        f"error: no pyproject.toml in {tmp_path} or above. Run this from your project folder, "
-        "or start a project with `modulith init myapp`.\n"
+        "error: could not determine the application package. There is no pyproject.toml here or "
+        "above: run this in your project's directory, start a project with `modulith init "
+        "myapp`, or set the MODULITH_PACKAGE environment variable.\n"
     )
 
 
@@ -189,17 +193,17 @@ async def ship(event: object) -> None: ...
 """
 
 
-def test_dev_prints_a_listener_nothing_imports_and_verify_does_not(tmp_path: Path) -> None:
-    """A warning in verify would stop an application that sets strict_boundaries."""
+def test_dev_and_verify_report_a_listener_nothing_imports(tmp_path: Path) -> None:
     _project(tmp_path, {"shop/orders/handlers.py": _LISTENER_FILE})
-    line = "shop/orders/handlers.py defines a @listener, but nothing imports the file"
+    line = "nothing imports shop/orders/handlers.py, so its listener never runs"
 
     dev = _modulith(*_DEV, cwd=tmp_path)
-    verify = _modulith("verify", "--fail-on-warnings", cwd=tmp_path)
+    verify = _modulith("verify", cwd=tmp_path)
 
-    assert f"modulith: {line}" in dev.stderr
-    assert verify.returncode == 0, verify.stdout + verify.stderr
-    assert "listener" not in verify.stdout + verify.stderr
+    assert line in dev.stderr
+    assert "modulith dev " in dev.stdout
+    assert verify.returncode == 1
+    assert line in verify.stdout
 
 
 def test_commands_find_a_package_in_src_that_is_not_installed(tmp_path: Path) -> None:

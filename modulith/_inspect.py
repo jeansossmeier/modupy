@@ -15,7 +15,8 @@ The child does everything that needs the modules imported:
 * the dev-time boundary warnings;
 * the report of which modules serve HTTP;
 * which modules consume each event type (``_event_consumers``), from which the
-  supervisor tells a worker hosting several modules what to send to the broker;
+  supervisor tells a worker hosting several modules what to send to the broker,
+  and, when any does, the check that an adapter serves the configured broker;
 * the warnings about what changes for the app the command names: what it sets up
   that no worker runs, the routes it leaves out that workers make public, the
   URLs that stop answering and the WebSocket routes the proxy does not forward.
@@ -37,9 +38,9 @@ that no worker runs.
 
 Importing the app runs code no worker runs, so it is bounded: an import still
 going after ``_APP_CHECK_SECONDS`` (``_BUILD_CHECK_SECONDS`` with ``--app``) ends
-the check, and the child exits
-without waiting for threads the import started. A check that cannot run, for
-that or any other reason, says so and what to look at by hand.
+the check. A check that cannot run, for that or any other reason, says so and what
+to look at by hand. Whether it succeeds or fails, even by ``sys.exit()`` in a
+module, the child exits without waiting for threads an import started.
 """
 
 from __future__ import annotations
@@ -457,7 +458,7 @@ def main(argv: list[str]) -> int:
         _echo_violation_warnings,
         _ensure_bootstrapped_or_exit,
     )
-    from .config import unknown_subscriptions
+    from .config import broker_name_advice, unknown_subscriptions
     from .runtime import _runtime
     from .supervisor import _log_http_surface, discover_module_names
 
@@ -481,9 +482,19 @@ def main(argv: list[str]) -> int:
     started = [name for name in names if name == isolate or not isolate]
     _log_http_surface(package, started)
     # Before the app import below, so listeners it registers count for none.
+    consumers = _event_consumers(rt, names) if complete else None
+    assert rt.broker_registry is not None  # bootstrapped
+    if consumers and cfg.broker not in rt.broker_registry.schemes():
+        # Every worker with a listener would refuse to start and be restarted.
+        typer.echo(
+            f"error: no broker adapter is registered for broker = {cfg.broker!r}, so no module "
+            f"with a listener can start. {broker_name_advice(cfg.broker)}",
+            err=True,
+        )
+        return 1
     report = {
         "modules": names,
-        "consumers": _event_consumers(rt, names) if complete else None,
+        "consumers": consumers,
         "configured": {**rt._config_overrides, "disable_plugins": rt._disabled_plugins},
     }
     Path(out).write_text(json.dumps(report, default=str), encoding="utf-8")
@@ -519,8 +530,18 @@ def _skip_slow_check(app_module: str, seconds: float) -> None:
 
 
 if __name__ == "__main__":
-    code = main(sys.argv[1:])
-    # Threads the app's import started would otherwise keep the command waiting.
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(code)
+    code = 1
+    try:
+        code = main(sys.argv[1:])
+    except SystemExit as exc:  # sys.exit() in a module's import code
+        if exc.code is None or isinstance(exc.code, int):
+            code = exc.code or 0
+        else:
+            print(exc.code, file=sys.stderr)
+    except BaseException as exc:
+        sys.excepthook(type(exc), exc, exc.__traceback__)
+    finally:
+        # Threads an import started would otherwise keep the command waiting.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)

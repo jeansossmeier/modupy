@@ -35,6 +35,7 @@ import logging
 import os
 import textwrap
 import threading
+import traceback
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
 from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
 from contextlib import contextmanager, suppress
@@ -206,10 +207,16 @@ def run_doctor(baseline_path: Path = _BASELINE_PATH, warnings: Iterable[str] = (
             try:
                 checks.append(check(_runtime))
             except Exception as exc:  # one broken check must not abort the rest
-                logger.exception("doctor check %r failed", name)
+                # The report says what was raised and where; a traceback of 140 lines
+                # would bury it.
+                logger.debug("doctor check %r failed", name, exc_info=True)
+                raised_at = traceback.extract_tb(exc.__traceback__)[-1]
                 checks.append(
                     HealthCheck(
-                        name=name, status="error", summary=f"check raised: {str(exc) or repr(exc)}"
+                        name=name,
+                        status="error",
+                        summary=f"check raised: {error_text(exc)} "
+                        f"({raised_at.filename}:{raised_at.lineno})",
                     )
                 )
     cfg = _runtime.config
@@ -506,6 +513,7 @@ def _check_broker_connection(rt: Runtime) -> HealthCheck:
         failure = store_failure(cfg.broker, broker, exc)
         if failure is None:
             raise
+        logger.debug("doctor check %r failed", name, exc_info=True)
         return HealthCheck(name, failed, f"{failure}{unused}", fix=fix)
     verb = "keeps its events in" if cfg.broker == "shm" else "answers at"
     return HealthCheck(name, "ok", f"{cfg.broker} {verb} {where}{unused}")
@@ -635,7 +643,10 @@ def _check_split_readiness(rt: Runtime) -> HealthCheck:
             # survives a process split — importing it is the prescribed pattern,
             # not coupling. Mirror the verifier's rule-4 exemption so the
             # readiness score doesn't penalize the recommended structure.
-            if owner is not None and owner.name != module.name and owner.name != contracts_module:
+            if owner is None or owner.name in (module.name, contracts_module):
+                continue
+            # A use of a module the file's import already counted adds no import.
+            if record.via is None or _owning_module(record.via, modules) != owner:
                 direct += 1
         direct_by_module[module.name] = direct
         direct_total += direct
@@ -846,6 +857,7 @@ def _outbox_backlog(rt: Runtime) -> HealthCheck:
             return HealthCheck("outbox health", "error", advice)
         if not is_store_error(exc):
             raise
+        logger.debug("doctor check %r failed", "outbox health", exc_info=True)
         reason = error_text(exc).splitlines()[0]
         return HealthCheck("outbox health", "error", f"cannot use {where}: {reason}", fix=fix)
     if cfg.topology != "processes" and _merge_sources({})[0].get("auto_discover") is False:
@@ -916,8 +928,9 @@ def _check_shm_notifier(rt: Runtime) -> HealthCheck:
 
     A hint file is never re-created once it exists, and attaching requires its
     header to match the configured ``shm_capacity`` exactly — so changing that
-    capacity on a deployment whose file already exists leaves the notifier dead
-    for every process that starts afterwards. Delivery is unaffected (SQLite
+    capacity on a deployment whose file already exists, or a disk too full to
+    allocate it, leaves the notifier dead for every process that starts
+    afterwards. Delivery is unaffected (SQLite
     stays authoritative), but every consumer falls back to its safety poll,
     which costs a poll interval of latency per message. The adapter logs one
     WARNING when it happens (modulith/adapters/shm_broker.py), invisible to
@@ -946,10 +959,12 @@ def _check_shm_notifier(rt: Runtime) -> HealthCheck:
         if ring.available:
             attached += 1
         else:
+            reason = getattr(ring, "unavailable_reason", None) or "unknown reason"
             detached.append(
                 f"[{scheme}] hint file {ring.name} not attached at capacity={ring.capacity} "
-                "— consumers are polling. Stop every worker and delete the file "
-                "to have it re-created at the configured capacity."
+                f"({reason}) — consumers are polling. If another shm_capacity "
+                "created it, stop every worker and delete the file to have it "
+                "re-created at the configured capacity."
             )
 
     if not detached:

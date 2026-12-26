@@ -27,6 +27,8 @@ from pathlib import Path
 from string import Template
 from typing import NamedTuple
 
+from .discovery import _project_package_dir
+
 # The package name the files below are written under, replaced by the user's.
 _PACKAGE = "myapp"
 
@@ -191,6 +193,7 @@ from modulith.testing import ModulithTestApp, Scenario
 def test_creating_an_order_fans_out_to_payments(
     scenario: Scenario, modulith_app: ModulithTestApp
 ) -> None:
+    # Import app code inside the test: each test gets a fresh copy of your modules.
     from myapp.contracts.events import OrderCreated, PaymentReceived
     from myapp.orders import create_order
 
@@ -302,6 +305,7 @@ from modulith.testing import ModulithTestApp
 
 
 def test_the_app_serves_its_openapi_document(modulith_app: ModulithTestApp) -> None:
+    # Import app code inside the test: each test gets a fresh copy of your modules.
     from myapp.main import app
 
     response = TestClient(app).get("/openapi.json")
@@ -373,6 +377,7 @@ from modulith.testing import ModulithTestApp
 
 
 def test_the_module_serves_its_routes(modulith_app: ModulithTestApp) -> None:
+    # Import app code inside the test: each test gets a fresh copy of your modules.
 $app
     response = TestClient(app).get("/$module")
 
@@ -723,22 +728,15 @@ def _replace(path: Path, content: bytes) -> None:
 
 
 def _package_dir(root: Path, package: str) -> Path:
-    """The directory of ``package`` in the project at ``root``: beside it, or in ``src/``."""
-    candidates = [base.joinpath(*package.split(".")) for base in (root, root / "src")]
-    for directory in candidates:
-        if (directory / "__init__.py").is_file():
-            return directory
-    for directory in candidates:
-        if directory.is_dir():
-            raise ValueError(
-                f"{directory.relative_to(root)} has no __init__.py, so it is not a package; "
-                "add an empty one and run this again"
-            )
-    raise ValueError(
-        f"there is no package {package!r} in {root}: create "
-        f"{candidates[0].relative_to(root) / '__init__.py'}, or name your package with "
-        "[tool.modulith] package in pyproject.toml"
-    )
+    """The directory of ``package`` in the project at ``root``, with an ``__init__.py`` or not."""
+    directory = _project_package_dir(root, package)
+    if directory is None:
+        raise ValueError(
+            f"there is no package {package!r} in {root}: create "
+            f"{Path(*package.split('.'), '__init__.py')}, or name your package with "
+            "[tool.modulith] package in pyproject.toml"
+        )
+    return directory
 
 
 class AddedModule(NamedTuple):
@@ -755,7 +753,8 @@ def write_module(
 ) -> AddedModule:
     """Write module ``module`` of ``package``, with its test, into the project at ``root``.
 
-    The package is ``root/package`` or ``root/src/package``. The module gets a
+    The package is the directory of that dotted name in ``root`` or
+    ``root/src``, with an ``__init__.py`` or not. The module gets a
     router, and its test goes in ``root/tests``. When the package's
     ``main.py`` can be written and builds ``app = FastAPI(...)`` at top level,
     the router is mounted there at ``/module``; otherwise the test serves the
@@ -768,6 +767,10 @@ def write_module(
     _check_identifier(module, "module", "billing")
     if module == contracts:
         raise ValueError(f"{module!r} is the contracts package; pick another module name")
+    if module in ("tests", "test"):
+        raise ValueError(
+            f"{module!r} is a name modupy takes for test code, not a module; pick another"
+        )
     if module in _TAKEN_URLS:
         raise ValueError(f"{module!r} cannot be a module: {_TAKEN_URLS[module]}; pick another name")
     package_dir = _package_dir(root, package)

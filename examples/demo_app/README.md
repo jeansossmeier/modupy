@@ -125,13 +125,13 @@ and it never flushes in between. Under the memory outbox `reserve_stock` runs
 inline while the order's transaction is still open; a flushed order row would
 hold SQLite's write lock and block the listener's own session.
 
-Each service function and listener binds a session, publishes, commits and
-unbinds before it returns. The route therefore answers only after the commit:
-a failed commit is a 500, never a false 200. And each listener checks for its
-row by primary key first, so a redelivered event changes nothing. Two calls
-that race can both pass that check; the loser's commit then fails on the
-primary key, and the code rolls back, finds the winner's row and stops, so two
-racing orders for one id are also answered 200 and 409.
+Each service function and listener publishes in a `transaction(sessionmaker)`
+block, which commits before the function returns. The route therefore answers
+only after the commit: a failed commit is a 500, never a false 200. And each
+listener checks for its row by primary key first, so a redelivered event
+changes nothing. Two calls that race can both pass that check; the loser's
+commit then fails on the primary key, and the code finds the winner's row and
+stops, so two racing orders for one id are also answered 200 and 409.
 
 ## Stage 2: a durable outbox on SQLite
 

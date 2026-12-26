@@ -1,5 +1,6 @@
 from modulith import publish
 from modulith.builtin.outbox import transaction
+from sqlalchemy.exc import IntegrityError
 
 from shop.contracts.events import OrderPlaced
 from shop.database import sessionmaker
@@ -11,11 +12,17 @@ class DuplicateOrderError(Exception):
 
 
 async def place_order(order_id: str, customer_id: str, total: float) -> None:
-    async with transaction(sessionmaker) as session:
-        if await session.get(Order, order_id) is not None:
-            raise DuplicateOrderError(order_id)
-        await publish(OrderPlaced(order_id=order_id, customer_id=customer_id, total=total))
-        session.add(Order(order_id=order_id, customer_id=customer_id, total=total))
+    try:
+        async with transaction(sessionmaker) as session:
+            if await session.get(Order, order_id) is not None:
+                raise DuplicateOrderError(order_id)
+            await publish(OrderPlaced(order_id=order_id, customer_id=customer_id, total=total))
+            session.add(Order(order_id=order_id, customer_id=customer_id, total=total))
+    except IntegrityError:
+        # A concurrent request inserted the same id after the check above.
+        if await get_order(order_id) is None:
+            raise
+        raise DuplicateOrderError(order_id) from None
 
 
 async def get_order(order_id: str) -> Order | None:

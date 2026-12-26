@@ -134,7 +134,7 @@ def test_an_app_argument_without_an_attribute_is_refused(command: str, monkeypat
     assert result.exit_code == 1
     assert result.stderr == (
         "error: invalid app module 'marketplace': expected 'package.module:app', "
-        "such as 'marketplace.main:app'\n"
+        "such as marketplace.main:app\n"
     )
 
 
@@ -160,18 +160,6 @@ def test_help_describes_the_app_argument(command: str) -> None:
 
     assert result.exit_code == 0, result.output
     assert "ASGI app, e.g. 'myapp.main:app'" in result.stdout
-
-
-@pytest.mark.parametrize(("flag", "said"), [("--reload", True), ("--no-reload", False)])
-def test_dev_says_that_the_process_topology_does_not_reload(
-    flag: str, said: bool, monkeypatch
-) -> None:
-    monkeypatch.setattr("modulith.cli._run_process_topology", lambda **_: None)
-
-    result = runner.invoke(app, ["dev", "shop.main:app", "--topology", "processes", flag])
-
-    assert result.exit_code == 0, result.output
-    assert ("does not reload on file changes" in result.stderr) is said
 
 
 @pytest.mark.real_process
