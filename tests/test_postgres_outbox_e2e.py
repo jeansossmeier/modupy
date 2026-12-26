@@ -443,19 +443,15 @@ async def _wait_until_blocked_on_a_lock(engine) -> None:
 
     Bounded, and never a bare sleep-and-hope: the fenced write must have
     actually reached the database and blocked before the peer takes over, or
-    the interleave under test would not happen at all.
+    the interleave under test would not happen at all. Each look is its own
+    transaction: Postgres shows one transaction the same pg_stat_activity
+    however often it reads it.
     """
-    async with engine.connect() as conn:
-        for _ in range(500):
-            waiting = (
-                await conn.execute(
-                    text("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'")
-                )
-            ).scalar_one()
-            if waiting:
-                return
+    blocked = text("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'")
+    async with asyncio.timeout(60), engine.connect() as conn:
+        await conn.execution_options(isolation_level="AUTOCOMMIT")
+        while not (await conn.execute(blocked)).scalar_one():
             await asyncio.sleep(0.01)
-    raise AssertionError("no backend ever blocked on the row lock")
 
 
 async def test_force_retry_redelivers_dead_lettered(pg_engine) -> None:

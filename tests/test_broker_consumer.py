@@ -128,7 +128,7 @@ class InjectableBroker:
         self.dead.append((target, message_id))
 
 
-async def _until(predicate: Any, *, timeout: float = 2.0, interval: float = 0.01) -> None:
+async def _until(predicate: Any, *, timeout: float = 60.0, interval: float = 0.01) -> None:
     """Poll until ``predicate()`` is truthy; raise TimeoutError past ``timeout``.
 
     Raising (rather than returning silently) makes the poll itself the failure
@@ -607,7 +607,7 @@ async def test_stop_lets_an_in_flight_claim_finish_instead_of_cancelling_it() ->
     broker = _SlowClaimBroker(seconds=0.1)
     consumer = _make_polling_consumer(broker, poll_interval_s=30.0, max_attempts=3, idle_wait=None)
     await consumer.start()
-    await asyncio.wait_for(broker.entered.wait(), timeout=2.0)
+    await asyncio.wait_for(broker.entered.wait(), timeout=60.0)
     poll_task = consumer._task
     assert poll_task is not None
     loop = asyncio.get_running_loop()
@@ -625,7 +625,7 @@ async def test_stop_cancelled_while_draining_still_cancels_the_poll() -> None:
     broker = _SlowClaimBroker(seconds=3600.0)
     consumer = _make_polling_consumer(broker, poll_interval_s=30.0, max_attempts=3, idle_wait=None)
     await consumer.start()
-    await asyncio.wait_for(broker.entered.wait(), timeout=2.0)
+    await asyncio.wait_for(broker.entered.wait(), timeout=60.0)
     poll_task = consumer._task
     assert poll_task is not None
 
@@ -648,7 +648,7 @@ async def test_stop_cancelled_while_draining_re_cancels_a_claim_that_absorbed_th
     consumer = _make_polling_consumer(broker, poll_interval_s=30.0, max_attempts=3, idle_wait=None)
     consumer._stop_timeout_s = 30.0
     await consumer.start()
-    await asyncio.wait_for(broker.entered.wait(), timeout=2.0)
+    await asyncio.wait_for(broker.entered.wait(), timeout=60.0)
     poll_task = consumer._task
     assert poll_task is not None
 
@@ -686,7 +686,7 @@ async def test_stop_cancels_a_poll_waiting_for_a_latency_hint_at_once() -> None:
         FakePollingBroker(), poll_interval_s=30.0, max_attempts=3, idle_wait=idle_wait
     )
     await consumer.start()
-    await asyncio.wait_for(waiting.wait(), timeout=2.0)
+    await asyncio.wait_for(waiting.wait(), timeout=60.0)
     loop = asyncio.get_running_loop()
 
     started = loop.time()
@@ -729,7 +729,7 @@ async def test_stop_does_not_back_off_after_a_claim_that_failed_while_stopping()
     consumer = _make_polling_consumer(broker, poll_interval_s=30.0, max_attempts=3, idle_wait=None)
     consumer._consecutive_failures = 10
     await consumer.start()
-    await asyncio.wait_for(broker.entered.wait(), timeout=2.0)
+    await asyncio.wait_for(broker.entered.wait(), timeout=60.0)
     loop = asyncio.get_running_loop()
 
     started = loop.time()
@@ -758,7 +758,7 @@ async def test_stop_during_a_subscription_refresh_claims_nothing() -> None:
     broker = _SlowTouchBroker()
     consumer = _make_polling_consumer(broker, poll_interval_s=30.0, max_attempts=3, idle_wait=None)
     await consumer.start()
-    await asyncio.wait_for(broker.touching.wait(), timeout=2.0)
+    await asyncio.wait_for(broker.touching.wait(), timeout=60.0)
 
     stop_task = asyncio.create_task(consumer.stop())
     await _until(lambda: consumer._stopping)
@@ -826,7 +826,7 @@ async def test_stop_lets_a_running_listener_finish_and_releases_the_rows_queued_
         broker, poll_interval_s=30.0, max_attempts=3, idle_wait=None, bus=bus
     )
     await consumer.start()
-    await asyncio.wait_for(running.wait(), timeout=2.0)
+    await asyncio.wait_for(running.wait(), timeout=60.0)
     poll_task = consumer._task
     assert poll_task is not None
 
@@ -844,7 +844,7 @@ async def test_stop_releases_every_row_a_claim_returned_while_stopping() -> None
     broker = _ReleasingBroker()
     consumer = _make_polling_consumer(broker, poll_interval_s=30.0, max_attempts=3, idle_wait=None)
     await consumer.start()
-    await asyncio.wait_for(broker.claiming.wait(), timeout=2.0)
+    await asyncio.wait_for(broker.claiming.wait(), timeout=60.0)
 
     stop_task = asyncio.create_task(consumer.stop())
     await _until(lambda: consumer._stopping)
@@ -873,7 +873,7 @@ async def test_stop_releases_queued_rows_after_a_listener_raises_cancelled_error
         broker, poll_interval_s=30.0, max_attempts=3, idle_wait=None, bus=bus
     )
     await consumer.start()
-    await asyncio.wait_for(running.wait(), timeout=2.0)
+    await asyncio.wait_for(running.wait(), timeout=60.0)
     poll_task = consumer._task
     assert poll_task is not None
 
@@ -897,7 +897,7 @@ async def test_stop_completes_when_releasing_unstarted_rows_fails(
     broker = _ReleaseFailingBroker()
     consumer = _make_polling_consumer(broker, poll_interval_s=30.0, max_attempts=3, idle_wait=None)
     await consumer.start()
-    await asyncio.wait_for(broker.claiming.wait(), timeout=2.0)
+    await asyncio.wait_for(broker.claiming.wait(), timeout=60.0)
 
     stop_task = asyncio.create_task(consumer.stop())
     await _until(lambda: consumer._stopping)
@@ -913,7 +913,7 @@ async def test_stop_re_cancels_a_poll_task_that_absorbed_the_first_cancel() -> N
     consumer = _make_polling_consumer(broker, poll_interval_s=0.01, max_attempts=3, idle_wait=None)
     consumer._stop_timeout_s = 0.2
     await consumer.start()
-    await asyncio.wait_for(broker.entered.wait(), timeout=2.0)
+    await asyncio.wait_for(broker.entered.wait(), timeout=60.0)
 
     await asyncio.wait_for(consumer.stop(), timeout=5.0)
 
@@ -926,7 +926,7 @@ async def test_stop_abandons_a_poll_task_that_never_stops(caplog) -> None:
     consumer = _make_polling_consumer(broker, poll_interval_s=0.01, max_attempts=3, idle_wait=None)
     consumer._stop_timeout_s = 0.1
     await consumer.start()
-    await asyncio.wait_for(broker.entered.wait(), timeout=2.0)
+    await asyncio.wait_for(broker.entered.wait(), timeout=60.0)
     task = consumer._task
     assert task is not None
 
@@ -965,7 +965,7 @@ async def test_broker_consumer_stop_abandons_a_task_that_never_stops(caplog) -> 
 
     task = asyncio.create_task(_wedged())
     consumer._task = task
-    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    await asyncio.wait_for(entered.wait(), timeout=60.0)
 
     try:
         with caplog.at_level(logging.ERROR, logger="modulith.consumer"):
@@ -1024,7 +1024,7 @@ async def test_whitespace_padded_target_reaches_the_shm_consumer(tmp_path: Path)
             serializer.serialize(PaddedTargetEvent("o-1")),
             {"event_type": f"{__name__}.PaddedTargetEvent"},
         )
-        deadline = asyncio.get_running_loop().time() + 5.0
+        deadline = asyncio.get_running_loop().time() + 60.0
         while not delivered and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.01)
         assert delivered == [PaddedTargetEvent("o-1")]

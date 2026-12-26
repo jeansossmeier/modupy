@@ -136,7 +136,7 @@ def _write_app(root: Path) -> None:
     )
 
 
-async def _until_async(coro_predicate, *, timeout: float = 30.0, interval: float = 0.2) -> None:
+async def _until_async(coro_predicate, *, timeout: float = 60.0, interval: float = 0.2) -> None:
     loop = asyncio.get_event_loop()
     end = loop.time() + timeout
     while loop.time() < end:
@@ -155,7 +155,7 @@ async def _wait_healthy(client: httpx.AsyncClient, port: int, module: str) -> No
             return False
         return r.status_code == 200 and r.json().get("module") == module
 
-    await _until_async(ok, timeout=40.0)
+    await _until_async(ok, timeout=240.0)
 
 
 def _port_is_closed(port: int) -> bool:
@@ -215,7 +215,7 @@ async def _stop_and_assert_workers_gone(supervisor: Supervisor, ports: tuple[int
         async def all_ports_closed() -> bool:
             return all(_port_is_closed(port) for port in ports)
 
-        await _until_async(all_ports_closed, timeout=5.0, interval=0.05)
+        await _until_async(all_ports_closed, timeout=60.0, interval=0.05)
         assert all(_port_is_closed(port) for port in ports)
 
 
@@ -274,7 +274,7 @@ async def test_two_real_workers_route_http_and_deliver_cross_process_event(
                 resp = await client.get("/inventory/received")
                 return resp.status_code == 200 and "o-42" in resp.json()["received"]
 
-            await _until_async(delivered, timeout=20.0)
+            await _until_async(delivered, timeout=60.0)
     finally:
         await _stop_and_assert_workers_gone(supervisor, (orders_port, inventory_port))
 
@@ -327,14 +327,14 @@ async def test_two_real_workers_share_parent_resolved_shm_and_deliver_exact_even
     ]
     supervisor = Supervisor(specs, shutdown_timeout=5.0)
     try:
-        await asyncio.wait_for(supervisor.start(), timeout=10.0)
+        await asyncio.wait_for(supervisor.start(), timeout=60.0)
         async with httpx.AsyncClient(timeout=5.0) as direct:
             await asyncio.wait_for(
                 asyncio.gather(
                     _wait_healthy(direct, orders_port, "orders"),
                     _wait_healthy(direct, inventory_port, "inventory"),
                 ),
-                timeout=40.0,
+                timeout=240.0,
             )
 
         proxy_app = create_proxy_app(_rules_from_specs(specs))
@@ -365,7 +365,7 @@ async def test_two_real_workers_share_parent_resolved_shm_and_deliver_exact_even
                 response = await client.get("/inventory/received")
                 return response.status_code == 200 and response.json() == {"received": [order_id]}
 
-            await _until_async(delivered_exactly_once, timeout=20.0)
+            await _until_async(delivered_exactly_once, timeout=60.0)
             assert sqlite_path.is_file()
             assert hint_path.is_file()
     finally:

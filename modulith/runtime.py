@@ -12,6 +12,7 @@ doesn't construct anything; the framework constructs itself when needed.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.machinery
 import logging
 import os
@@ -91,6 +92,24 @@ _ASYNC_DRIVERS = {
 }
 
 
+def _closed_when_dropped() -> dict[str, Any]:
+    """Arguments for ``sqlite3.connect``: a connection that nobody holds closes itself.
+
+    aiosqlite loses the connection it is opening when the opening is cancelled,
+    as it is when a test's event loop closes while the outbox works.
+    """
+    import sqlite3
+
+    class Connection(sqlite3.Connection):
+        def __del__(self) -> None:
+            # Raised for a connection that never opened.
+            with contextlib.suppress(sqlite3.ProgrammingError):
+                self.close()
+
+    # The last reference can go on another thread than aiosqlite's.
+    return {"factory": Connection, "check_same_thread": False}
+
+
 def _create_outbox_engine(
     url: str,
     pool: dict[str, Any],
@@ -133,7 +152,8 @@ def _create_outbox_engine(
     try:
         engine = (create or create_async_engine)(url, **pool)
         if not pooled and isinstance(engine.pool, QueuePool):
-            engine = create_async_engine(url, poolclass=NullPool)
+            connect_args = _closed_when_dropped() if engine.dialect.driver == "aiosqlite" else {}
+            engine = create_async_engine(url, poolclass=NullPool, connect_args=connect_args)
         return engine
     except ModuleNotFoundError as exc:
         raise ConfigurationError(

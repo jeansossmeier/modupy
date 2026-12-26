@@ -1509,6 +1509,19 @@ def _warn_store_full(target: str, publication: EventPublication, exc: Exception)
 _MAX_BACKOFF_EXPONENT = 1023
 
 
+def _backoff_seconds(attempts: int) -> float:
+    """How long a record waits after its ``attempts``-th failure."""
+    # Cap the exponent BEFORE exponentiating. ``2.0 ** 1024`` overflows the
+    # float range and raises OverflowError, and that raise escapes the whole
+    # sweep cycle rather than skipping one row — a permanent head-of-line
+    # block, since the offending row sorts first (oldest last attempt) on the
+    # very next cycle. Reachable whenever ``dead_letter_after_attempts`` is set
+    # high enough for a row to keep accumulating attempts past 1024. 1023 is
+    # the largest non-overflowing exponent and ``2.0 ** 1023`` already dwarfs
+    # any finite backoff cap, so the min() below is unchanged.
+    return min(2.0 ** min(attempts - 1, _MAX_BACKOFF_EXPONENT), _max_retry_backoff_seconds)
+
+
 def _retry_schedule(publication: EventPublication) -> tuple[datetime, float] | None:
     """The ``(anchor, backoff seconds)`` a retry waits on; None when due at once.
 
@@ -1531,16 +1544,7 @@ def _retry_schedule(publication: EventPublication) -> tuple[datetime, float] | N
         # the tz). Interpret naive as UTC instead of letting the naive/aware
         # subtraction below raise TypeError and kill the sweep.
         anchor = anchor.replace(tzinfo=UTC)
-    # Cap the exponent BEFORE exponentiating. ``2.0 ** 1024`` overflows the
-    # float range and raises OverflowError, and that raise escapes the whole
-    # sweep cycle rather than skipping one row — a permanent head-of-line
-    # block, since the offending row sorts first (oldest last attempt) on the
-    # very next cycle. Reachable whenever ``dead_letter_after_attempts`` is set
-    # high enough for a row to keep accumulating attempts past 1024. 1023 is
-    # the largest non-overflowing exponent and ``2.0 ** 1023`` already dwarfs
-    # any finite backoff cap, so the min() below is unchanged.
-    exponent = min(publication.attempt_count - 1, _MAX_BACKOFF_EXPONENT)
-    return anchor, min(2.0**exponent, _max_retry_backoff_seconds)
+    return anchor, _backoff_seconds(publication.attempt_count)
 
 
 def _backoff_elapsed(publication: EventPublication) -> bool:
@@ -1563,6 +1567,26 @@ def next_retry_at(publication: EventPublication) -> datetime | None:
         return None
     anchor, backoff = schedule
     return anchor + timedelta(seconds=backoff)
+
+
+# Subtracting much more from today would leave the range of datetime.
+_LONGEST_CUTOFF_SECONDS = timedelta(days=36_500).total_seconds()
+
+
+def _retry_cutoffs() -> dict[int, datetime]:
+    """The backoff as the ``retry_cutoffs`` a store filters its page by (see
+    ``PublicationStore.find_incomplete``). Rows at the dead-letter threshold are
+    due at once: the sweep dead-letters them."""
+    now = datetime.now(UTC)
+    longest = min(_max_retry_backoff_seconds, _LONGEST_CUTOFF_SECONDS)
+    cutoffs = {0: now}
+    for attempts in range(1, _dead_letter_after_attempts):
+        backoff = min(_backoff_seconds(attempts), longest)
+        cutoffs[attempts] = now - timedelta(seconds=backoff)
+        if backoff >= longest:
+            break
+    cutoffs[_dead_letter_after_attempts] = now
+    return cutoffs
 
 
 async def _sweep(older_than: timedelta) -> bool:
@@ -1640,13 +1664,16 @@ def _hosted_listener_ids(*, runtime_ready: bool) -> frozenset[str] | None:
 
 
 async def _find_pending(older_than: timedelta, *, runtime_ready: bool) -> list[EventPublication]:
-    """``find_incomplete`` for this process's rows. A page of a store that does
-    not take ``listeners`` may hold only a sibling worker's, which the sweep skips."""
+    """``find_incomplete`` for the rows this process can deliver now. A page of a
+    store that does not take these keywords may hold only a sibling worker's rows,
+    or rows still in their backoff, which the sweep skips."""
     assert _store is not None
     return await _store.find_incomplete(
         older_than,
         **_optional_kwargs(
-            _store.find_incomplete, listeners=_hosted_listener_ids(runtime_ready=runtime_ready)
+            _store.find_incomplete,
+            listeners=_hosted_listener_ids(runtime_ready=runtime_ready),
+            retry_cutoffs=_retry_cutoffs(),
         ),
     )
 
@@ -1741,6 +1768,7 @@ async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> bool:
             claim_batch,
             exclude_ids=delivering,
             listeners=_hosted_listener_ids(runtime_ready=runtime_ready),
+            retry_cutoffs=_retry_cutoffs(),
         ),
     )
     if claimed and not runtime_ready:
@@ -1763,8 +1791,10 @@ async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> bool:
             # Release early: holding a full lease on a not-yet-due row, or on
             # a row only a sibling worker can deliver, would block every other
             # sweeper from picking it up sooner.
-            # A store that declares ``listeners`` never hands a foreign row
-            # back; one that does not still can, and its claim slots go to them.
+            # A store that declares ``listeners`` and ``retry_cutoffs`` hands
+            # neither back, except a row it just charged for an interrupted
+            # delivery; one that does not still can, and its claim slots go to
+            # them.
             if pub.claim_token:
                 await _renew_swept_claim(pub, 0.0)
             continue

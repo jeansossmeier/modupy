@@ -918,6 +918,21 @@ def test_introspect_events_logs_warning_for_unparseable_file(
     assert "could not be parsed: invalid syntax" in caplog.text
 
 
+def test_docs_names_a_file_that_does_not_parse_once(
+    make_fake_app, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    make_fake_app(
+        {"orders": ""},
+        extra_files={"orders/broken.py": "import os\ndef broken(:\n    pass\n"},
+    )
+
+    with caplog.at_level(logging.WARNING, logger="modulith.docs"):
+        docs.modulith_render_documentation([_module("orders")], str(tmp_path / "out"))
+
+    assert caplog.text.count("broken.py") == 1
+    assert "could not be parsed: invalid syntax (line 2)" in caplog.text
+
+
 def test_public_api_logs_warning_for_unparseable_init(
     make_fake_app, caplog: pytest.LogCaptureFixture
 ) -> None:

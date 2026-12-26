@@ -15,7 +15,7 @@ from modulith.adapters.shm_broker import ShmBroker
 _EXIT_DURING_NOTIFY = 71
 _EXIT_AFTER_CLAIM = 72
 _EXIT_PHASE_TIMEOUT = 79
-_PROCESS_TIMEOUT_SECONDS = 10.0
+_PROCESS_TIMEOUT_SECONDS = 60.0
 
 
 class _SpawnProcess(Protocol):

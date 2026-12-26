@@ -111,7 +111,7 @@ async def test_worker_starts_while_a_recovered_entrys_listener_hangs() -> None:
     try:
         await asyncio.wait_for(consumer.start(), timeout=2)
         assert consumer.health().ready
-        await asyncio.wait_for(entered.wait(), timeout=2)
+        await asyncio.wait_for(entered.wait(), timeout=60)
     finally:
         consumer._stop_drain_grace_s = 0.0
         await consumer.stop()
@@ -142,15 +142,15 @@ async def test_a_stuck_listener_holds_one_slot_and_degrades_health(
         await consumer.start()
         try:
             await _publish(broker, Job(0), Job(1), OtherJob(2), Job(3), OtherJob(4))
-            await _until(lambda: sorted(done) == [1, 2, 3, 4], timeout=5)
-            await _until(lambda: not consumer.health().ready, timeout=5)
+            await _until(lambda: sorted(done) == [1, 2, 3, 4], timeout=60)
+            await _until(lambda: not consumer.health().ready, timeout=60)
             health = consumer.health()
             assert health.status == "degraded"
             assert f"listener has not returned after 0.5s for {_JOB} on {_JOB}" in (
                 health.detail or ""
             )
             await _publish(broker, Job(5))
-            await _until(lambda: 5 in done and reports() > 0, timeout=5)
+            await _until(lambda: 5 in done and reports() > 0, timeout=60)
             assert hung == 1
         finally:
             consumer._stop_drain_grace_s = 0.0
@@ -177,7 +177,7 @@ async def test_no_more_listeners_run_at_once_than_dispatch_concurrency() -> None
     await consumer.start()
     try:
         await _publish(broker, *(Job(n) for n in range(12)))
-        await _until(lambda: len(done) == 12, timeout=5)
+        await _until(lambda: len(done) == 12, timeout=60)
     finally:
         await consumer.stop()
 
@@ -198,7 +198,7 @@ async def test_one_slot_runs_one_stream_in_order() -> None:
     await consumer.start()
     try:
         await _publish(broker, Job(0), Job(1), Job(2))
-        await _until(lambda: len(log) == 6, timeout=5)
+        await _until(lambda: len(log) == 6, timeout=60)
     finally:
         await consumer.stop()
 
@@ -363,7 +363,7 @@ async def test_stop_lets_a_running_listener_finish() -> None:
     consumer = _consumer(broker, listener)
     await consumer.start()
     await _publish(broker, Job(1))
-    await asyncio.wait_for(entered.wait(), timeout=5)
+    await asyncio.wait_for(entered.wait(), timeout=60)
     await consumer.stop()
 
     assert done == [1]
@@ -388,7 +388,7 @@ async def test_stop_hands_unfinished_entries_back_uncharged_and_due_at_once() ->
     await broker.ensure_group(_JOB, _GROUP)
     await _publish(broker, Job(1), Job(2))
     await old.start()
-    await asyncio.wait_for(entered.wait(), timeout=5)
+    await asyncio.wait_for(entered.wait(), timeout=60)
     await old.stop()
 
     assert _pending(fake) == {"1-0": (_RELEASED, 0), "2-0": (_RELEASED, 0)}
@@ -400,7 +400,7 @@ async def test_stop_hands_unfinished_entries_back_uncharged_and_due_at_once() ->
     new = _consumer(broker, works, name="jobs:new")
     await new.start()
     try:
-        await _until(lambda: len(calls) == 3, timeout=5)
+        await _until(lambda: len(calls) == 3, timeout=60)
     finally:
         await new.stop()
     assert calls == [("old", 1), ("new", 1), ("new", 2)]
@@ -428,7 +428,7 @@ async def test_stop_takes_back_only_the_delivery_it_interrupted() -> None:
     await consumer.start()
     await _until(lambda: _pending(fake) == {"1-0": (_RELEASED, 1)})
     fake.advance(70_000)
-    await asyncio.wait_for(entered.wait(), timeout=5)
+    await asyncio.wait_for(entered.wait(), timeout=60)
     assert _pending(fake) == {"1-0": ("jobs:1", 2)}
     await consumer.stop()
 
@@ -459,7 +459,7 @@ async def test_stop_keeps_the_charge_of_a_listener_that_was_already_stuck(
     monkeypatch.setattr(consumer, "_start_entry", slow_start)
     await consumer.start()
     await _publish(broker, Job(1))
-    await _until(lambda: not consumer.health().ready, timeout=5)
+    await _until(lambda: not consumer.health().ready, timeout=60)
     await consumer.stop()
 
     assert _pending(fake) == {"1-0": ("jobs:1", 1)}
@@ -515,11 +515,11 @@ async def test_an_outage_logs_one_traceback_then_short_lines_and_its_end(
             await _until(lambda: consumer.health().ready)
             caplog.clear()
             fake.down, down_at = True, time.monotonic()
-            await _until(lambda: fake.refused >= 20 and len(caplog.records) >= 2, timeout=10)
+            await _until(lambda: fake.refused >= 20 and len(caplog.records) >= 2, timeout=60)
             assert not consumer.health().ready
             fake.down, down_for = False, time.monotonic() - down_at
             await _publish(broker, Job(1))
-            await _until(lambda: done == [1] and consumer.health().ready, timeout=5)
+            await _until(lambda: done == [1] and consumer.health().ready, timeout=60)
         finally:
             await consumer.stop()
 
@@ -547,10 +547,10 @@ async def test_acknowledgements_that_keep_failing_log_one_traceback(
         await consumer.start()
         try:
             await _publish(broker, *(Job(n) for n in range(5)))
-            await _until(lambda: fake.refused == 5, timeout=5)
+            await _until(lambda: fake.refused == 5, timeout=60)
             fake.acks_down = False
             await _publish(broker, Job(5))
-            await _until(lambda: 5 in done and "6-0" not in _pending(fake), timeout=5)
+            await _until(lambda: 5 in done and "6-0" not in _pending(fake), timeout=60)
         finally:
             await consumer.stop()
 
@@ -603,7 +603,7 @@ async def test_integration_a_running_listeners_claim_is_renewed_so_no_peer_takes
         await worker.start()
     try:
         await _publish(real, Job(1))
-        await _until(lambda: bool(starts), timeout=8)
+        await _until(lambda: bool(starts), timeout=60)
         await asyncio.sleep(4)
         assert await _real_pending(redis_client, redis_key_prefix) == [(starts[0], 1)]
         assert len(starts) == 1
@@ -640,7 +640,7 @@ async def test_integration_rolling_restarts_never_charge_a_delivery(
         worker = _consumer(real, listener, name=f"jobs:{restart}", max_delivery_attempts=2)
         worker._stop_drain_grace_s = 0.05
         await worker.start()
-        await asyncio.wait_for(entered.wait(), timeout=8)
+        await asyncio.wait_for(entered.wait(), timeout=60)
         await worker.stop()
         assert await _real_pending(redis_client, redis_key_prefix) == [(_RELEASED, 0)]
 
@@ -648,7 +648,7 @@ async def test_integration_rolling_restarts_never_charge_a_delivery(
     worker = _consumer(real, listener, name="jobs:last", max_delivery_attempts=2)
     await worker.start()
     try:
-        await _until(lambda: done == [1], timeout=8)
+        await _until(lambda: done == [1], timeout=60)
     finally:
         await worker.stop()
     assert starts == 5

@@ -109,6 +109,13 @@ class PublicationStore(Protocol):
         then passes the listeners it hosts, and only their rows, plus those
         whose listener id starts with ``__modulith.broker_route__:``, may
         fill the page. A sibling worker's backlog would hide them otherwise.
+
+        It should name a ``retry_cutoffs`` keyword too (a mapping of attempt
+        counts to datetimes), so that rows waiting for their backoff do not
+        hide the due ones. The entry with the highest count that a row's
+        ``attempt_count`` reaches applies to it: the row is due when its
+        ``last_attempt_at``, or its ``published_at`` without one, is at or
+        before that datetime.
         """
         ...
 

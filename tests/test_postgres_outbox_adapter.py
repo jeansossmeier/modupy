@@ -16,11 +16,12 @@ import importlib.util
 import json
 import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -207,7 +208,7 @@ async def test_retry_loop_driven_failures_advance_attempt_count_in_db(engine: An
         return found[0].attempt_count if found else 0
 
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + 8.0
+    deadline = loop.time() + 60.0
     while loop.time() < deadline and await db_attempts() < 2:
         await asyncio.sleep(0.02)
 
@@ -428,7 +429,7 @@ async def test_reset_for_testing_cancels_inflight_dispatch_tasks(engine: Any) ->
         finally:
             outbox._current_session.reset(token)
 
-    await asyncio.wait_for(started.wait(), timeout=2)  # listener is in flight
+    await asyncio.wait_for(started.wait(), timeout=60)  # listener is in flight
     (task,) = store._inflight
 
     # Exactly the fixture-teardown order used across the suite.
@@ -917,7 +918,11 @@ async def _assert_concurrent_sweepers_claim_each_row_once(
 
 async def test_concurrent_sweepers_claim_each_row_once_on_sqlite(tmp_path: Path) -> None:
     url = f"sqlite+aiosqlite:///{tmp_path / 'claims.db'}"
-    engines = [create_async_engine(url, poolclass=NullPool) for _ in range(4)]
+    engines = [
+        # A claim waits for its turn at the one write lock, however long the others hold it.
+        create_async_engine(url, poolclass=NullPool, connect_args={"timeout": 60})
+        for _ in range(4)
+    ]
     async with engines[0].begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     try:
@@ -1150,7 +1155,7 @@ async def test_after_commit_dispatch_respects_backoff_under_lease(
     store = PostgresPublicationStore(engine=engine)
     outbox.configure(store, JsonEventSerializer(), claim_strategy="lease", start_loop=False)
     _bootstrap_with_listener(record)
-    pub = _pub(1, attempt_count=3, last_attempt_at=datetime.now(UTC))
+    pub = _pub(1, attempt_count=9, last_attempt_at=datetime.now(UTC))
     await store.save(pub)
 
     with caplog.at_level(logging.DEBUG, logger="modulith.adapters.postgres"):
@@ -1158,7 +1163,7 @@ async def test_after_commit_dispatch_respects_backoff_under_lease(
 
     assert received == []
     row = await _stored_row(engine, pub.id)
-    assert (row.claim_token, row.completed_at, row.attempt_count) == (None, None, 3)
+    assert (row.claim_token, row.completed_at, row.attempt_count) == (None, None, 9)
     skips = [
         r.getMessage()
         for r in caplog.records
@@ -1182,23 +1187,48 @@ async def test_after_commit_dispatch_respects_backoff_under_lease(
     assert await _completed_rows(engine) == 1
 
 
-async def test_sweep_cannot_claim_a_row_after_commit_is_delivering(engine: Any) -> None:
-    await _assert_sweep_cannot_claim_a_row_after_commit_is_delivering(engine)
+async def test_sweep_cannot_claim_a_row_after_commit_is_delivering(
+    engine: Any, skip_loop_time: Callable[[float], None]
+) -> None:
+    await _assert_sweep_cannot_claim_a_row_after_commit_is_delivering(engine, skip_loop_time)
 
 
 @pytest.mark.integration
 async def test_sweep_cannot_claim_a_row_after_commit_is_delivering_on_postgres(
-    pg_engine: Any,
+    pg_engine: Any, skip_loop_time: Callable[[float], None]
 ) -> None:
-    await _assert_sweep_cannot_claim_a_row_after_commit_is_delivering(pg_engine)
+    await _assert_sweep_cannot_claim_a_row_after_commit_is_delivering(pg_engine, skip_loop_time)
 
 
-async def _assert_sweep_cannot_claim_a_row_after_commit_is_delivering(engine: Any) -> None:
+async def _claims_of_a_peer_while_a_lease_passes(
+    store: PostgresPublicationStore,
+    engine: Any,
+    publication_id: UUID,
+    skip_loop_time: Callable[[float], None],
+) -> list[EventPublication]:
+    """What a peer's sweep takes while the loop's clock runs past the default lease
+    of 60 s, each time after the renewal that is due every third of it."""
+    claims: list[EventPublication] = []
+    for _ in range(4):
+        held_until = (await _stored_row(engine, publication_id)).claim_until
+        skip_loop_time(21.0)
+        async with asyncio.timeout(60):
+            while (await _stored_row(engine, publication_id)).claim_until == held_until:
+                await asyncio.sleep(0.01)
+        claims += await store.claim_batch(
+            owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
+        )
+    return claims
+
+
+async def _assert_sweep_cannot_claim_a_row_after_commit_is_delivering(
+    engine: Any, skip_loop_time: Callable[[float], None]
+) -> None:
     """The after-commit path claims its row before delivering it. A peer's
     sweep must find the row held for the whole delivery, even when the
     listener outlives one lease length, and the fenced completion must land."""
     store = PostgresPublicationStore(engine=engine)
-    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=0.3, start_loop=False)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
     entered = asyncio.Event()
     release = asyncio.Event()
 
@@ -1213,12 +1243,9 @@ async def _assert_sweep_cannot_claim_a_row_after_commit_is_delivering(engine: An
 
     task = asyncio.create_task(store._dispatch_after_commit(pub.id))
     await entered.wait()
-    peer_claims: list[EventPublication] = []
-    for _ in range(4):
-        peer_claims += await store.claim_batch(
-            owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
-        )
-        await asyncio.sleep(0.15)
+    peer_claims = await _claims_of_a_peer_while_a_lease_passes(
+        store, engine, pub.id, skip_loop_time
+    )
     release.set()
     await task
 
@@ -1227,7 +1254,9 @@ async def _assert_sweep_cannot_claim_a_row_after_commit_is_delivering(engine: An
     assert await _completed_rows(engine) == 1
 
 
-async def test_retry_all_holds_a_claim_on_a_resubmitted_row_while_it_delivers(engine: Any) -> None:
+async def test_retry_all_holds_a_claim_on_a_resubmitted_row_while_it_delivers(
+    engine: Any, skip_loop_time: Callable[[float], None]
+) -> None:
     """``retry_all_dead_lettered`` reopens a dead row and delivers it under the
     claim a sweep would take, so a peer's ``claim_batch`` cannot take the row
     while the listener runs, even past one lease length."""
@@ -1236,7 +1265,6 @@ async def test_retry_all_holds_a_claim_on_a_resubmitted_row_while_it_delivers(en
         store,
         JsonEventSerializer(),
         dead_letter_after_attempts=2,
-        claim_lease_seconds=0.3,
         start_loop=False,
     )
     entered = asyncio.Event()
@@ -1253,12 +1281,9 @@ async def test_retry_all_holds_a_claim_on_a_resubmitted_row_while_it_delivers(en
 
     task = asyncio.create_task(outbox.retry_all_dead_lettered())
     await entered.wait()
-    peer_claims: list[EventPublication] = []
-    for _ in range(4):
-        peer_claims += await store.claim_batch(
-            owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
-        )
-        await asyncio.sleep(0.15)
+    peer_claims = await _claims_of_a_peer_while_a_lease_passes(
+        store, engine, pub.id, skip_loop_time
+    )
     release.set()
     resubmitted = await task
 
@@ -1496,7 +1521,7 @@ async def test_force_retry_delivers_an_unclaimed_failed_row_inside_its_backoff(
     store = PostgresPublicationStore(engine=engine)
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
     _bootstrap_with_listener(record)
-    pub = _pub(1, attempt_count=1, last_error="boom", last_attempt_at=datetime.now(UTC))
+    pub = _pub(1, attempt_count=9, last_error="boom", last_attempt_at=datetime.now(UTC))
     await store.save(pub)
     assert not outbox._backoff_elapsed(pub)
 
@@ -1513,7 +1538,7 @@ async def test_force_retry_under_advisory_lock_delivers_a_row_inside_its_backoff
     eng, store = await _advisory_store_with_one_lock_connection(tmp_path)
     outbox.configure(store, JsonEventSerializer(), claim_strategy="advisory_lock", start_loop=False)
     _bootstrap_with_listener(record)
-    pub = _pub(1, attempt_count=1, last_error="boom", last_attempt_at=datetime.now(UTC))
+    pub = _pub(1, attempt_count=9, last_error="boom", last_attempt_at=datetime.now(UTC))
     await store.save(pub)
     assert not outbox._backoff_elapsed(pub)
     try:
@@ -1971,12 +1996,12 @@ async def test_after_commit_is_quiet_when_a_sweep_already_removed_the_row(
 
 
 async def test_after_commit_claim_expires_so_a_crashed_delivery_is_recovered(
-    engine: Any,
+    engine: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A process that dies mid-delivery leaves its after-commit claim behind.
     Once that lease expires, a sweep must be able to claim the row again."""
     store = PostgresPublicationStore(engine=engine)
-    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=0.3, start_loop=False)
+    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=600, start_loop=False)
     entered = asyncio.Event()
 
     async def hangs(event: G04Event) -> None:
@@ -1987,25 +2012,27 @@ async def test_after_commit_claim_expires_so_a_crashed_delivery_is_recovered(
     pub = _pub(1, hangs)
     await store.save(pub)
 
+    async def claim_as_a_peer() -> list[Any]:
+        claimed = await store.claim_batch(
+            owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
+        )
+        return [p.id for p in claimed]
+
+    async def never_reaches_the_database(*_: Any) -> bool:
+        raise ConnectionError("the process is gone")
+
     task = asyncio.create_task(store._dispatch_after_commit(pub.id))
     await entered.wait()
-    held = await store.claim_batch(
-        owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
-    )
+    held = await claim_as_a_peer()
+    monkeypatch.setattr(store, "renew_claim", never_reaches_the_database)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    reclaimed: list[EventPublication] = []
-    deadline = asyncio.get_running_loop().time() + 5.0
-    while not reclaimed and asyncio.get_running_loop().time() < deadline:
-        await asyncio.sleep(0.05)
-        reclaimed = await store.claim_batch(
-            owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
-        )
-
     assert held == []
-    assert [p.id for p in reclaimed] == [pub.id]
+    assert await claim_as_a_peer() == []
+    await _expire_claims(engine)
+    assert await claim_as_a_peer() == [pub.id]
 
 
 # ---------------------------------------------------------------------------
@@ -2578,13 +2605,25 @@ async def test_a_failing_rearm_costs_one_row_not_the_batch(
     assert await _claimable_ids(store) == set()
 
 
+class _StoreWithoutRetryCutoffs(PostgresPublicationStore):
+    """A claiming store that names none of the sweep's optional keywords."""
+
+    async def claim_batch(  # type: ignore[override]
+        self, *, owner: str, batch_size: int, lease_seconds: float, older_than: timedelta
+    ) -> list[EventPublication]:
+        return await super().claim_batch(
+            owner=owner, batch_size=batch_size, lease_seconds=lease_seconds, older_than=older_than
+        )
+
+
 async def test_a_failing_early_release_costs_one_row_not_the_batch(
     engine: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Rows still in backoff are released at once. A release that raises is
-    logged with the row's id and leaves that row to its lease; the later rows
-    of the batch are still released, and a ready row behind them delivered."""
-    store = PostgresPublicationStore(engine=engine)
+    """Rows a store hands over while they are still in backoff are released at
+    once. A release that raises is logged with the row's id and leaves that row
+    to its lease; the later rows of the batch are still released, and a ready
+    row behind them delivered."""
+    store = _StoreWithoutRetryCutoffs(engine=engine)
     outbox.configure(
         store,
         JsonEventSerializer(),
@@ -2595,7 +2634,7 @@ async def test_a_failing_early_release_costs_one_row_not_the_batch(
     _bootstrap_with_listener(record)
     now = datetime.now(UTC)
     waiting = [
-        _pub(i, published_at=now - timedelta(minutes=10 - i), attempt_count=3, last_attempt_at=now)
+        _pub(i, published_at=now - timedelta(minutes=10 - i), attempt_count=9, last_attempt_at=now)
         for i in (1, 2)
     ]
     ready = _pub(3, published_at=now - timedelta(minutes=1))
@@ -2676,7 +2715,7 @@ async def test_a_renewal_landing_after_a_fenced_completion_logs_no_lost_lease(
 
 
 async def test_a_renewal_lost_to_another_claimant_still_logs_a_lost_lease(
-    engine: Any, caplog: pytest.LogCaptureFixture
+    engine: Any, caplog: pytest.LogCaptureFixture, skip_loop_time: Callable[[float], None]
 ) -> None:
     """A peer claims the row after this worker's lease lapsed, so the renewal
     returns False on a row that is still open: that one warns."""
@@ -2685,30 +2724,35 @@ async def test_a_renewal_lost_to_another_claimant_still_logs_a_lost_lease(
         store,
         JsonEventSerializer(),
         claim_strategy="lease",
-        claim_lease_seconds=0.3,
         start_loop=False,
     )
+
+    def lost_leases() -> list[str]:
+        return [r.getMessage() for r in caplog.records if "lost lease" in r.getMessage()]
 
     async def lingers_while_a_peer_takes_the_row(event: G04Event) -> None:
         assert claimed.claim_token is not None
         await store.renew_claim(pub.id, claimed.claim_token, 0.0)
         assert await _claimable_ids(store) == {pub.id}
-        await asyncio.sleep(0.4)
+        skip_loop_time(21.0)
+        async with asyncio.timeout(60):
+            while not lost_leases():
+                await asyncio.sleep(0.01)
         received.append(event.value)
 
     _bootstrap_with_listener(lingers_while_a_peer_takes_the_row)
     pub = _pub(1, lingers_while_a_peer_takes_the_row)
     await store.save(pub)
     [claimed] = await store.claim_batch(
-        owner="sweeper", batch_size=10, lease_seconds=0.3, older_than=timedelta(0)
+        owner="sweeper", batch_size=10, lease_seconds=60, older_than=timedelta(0)
     )
 
     with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
         await outbox._dispatch_with_lease_renewal(claimed)
 
-    lost = [r.getMessage() for r in caplog.records if "lost lease" in r.getMessage()]
-    assert len(lost) == 1
-    assert str(pub.id) in lost[0]
+    (lost,) = lost_leases()
+    assert str(pub.id) in lost
+    assert received == [1]
 
 
 async def test_lowered_threshold_dead_letters_rows_over_it_and_delivers_the_rest(

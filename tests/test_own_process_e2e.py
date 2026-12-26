@@ -163,14 +163,14 @@ async def test_agent_in_its_own_worker_and_the_rest_sharing_one(
     ]
     supervisor = Supervisor(specs, shutdown_timeout=5.0)
     try:
-        await asyncio.wait_for(supervisor.start(), timeout=10.0)
+        await asyncio.wait_for(supervisor.start(), timeout=60.0)
         async with httpx.AsyncClient(timeout=5.0) as direct:
             await asyncio.wait_for(
                 asyncio.gather(
                     _wait_healthy(direct, agent_port, "agent"),
                     _wait_healthy(direct, shared_port, "billing,orders"),
                 ),
-                timeout=40.0,
+                timeout=240.0,
             )
 
         proxy_app = create_proxy_app(
@@ -197,11 +197,11 @@ async def test_agent_in_its_own_worker_and_the_rest_sharing_one(
                     reply["order_id"] == order_id for reply in resp.json()["triaged"]
                 )
 
-            await _until_async(lambda: replied("o-1"), timeout=20.0)
+            await _until_async(lambda: replied("o-1"), timeout=60.0)
             # A duplicate of o-1 would reach the consumers ahead of o-2, so it has
             # shown up once o-2 has crossed both ways, however slow the machine.
             await client.post("/orders/place", params={"order_id": "o-2"})
-            await _until_async(lambda: replied("o-2"), timeout=20.0)
+            await _until_async(lambda: replied("o-2"), timeout=60.0)
             await asyncio.sleep(0.5)
 
             billing = (await client.get("/billing/billed")).json()

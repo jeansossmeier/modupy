@@ -21,7 +21,7 @@ from modulith.cli import app
 from modulith.doctor import HealthCheck, HealthReport, render_report, run_doctor
 from modulith.runtime import _runtime
 
-from conftest import replace_current_event_loop
+from conftest import _free_port, replace_current_event_loop
 
 runner = CliRunner()
 
@@ -68,12 +68,6 @@ def project(make_fake_app: Callable[..., str], tmp_path: Path) -> Callable[..., 
         )
 
     return _make
-
-
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
 
 
 @pytest.fixture

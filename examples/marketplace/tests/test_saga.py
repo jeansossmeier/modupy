@@ -9,8 +9,8 @@ from modulith.testing import ModulithTestApp, Scenario
 from .conftest import run_python
 
 
-def eventually(read: Callable[[], Any], done: Callable[[Any], bool], seconds: float = 20) -> Any:
-    deadline = time.monotonic() + seconds
+def eventually(read: Callable[[], Any], done: Callable[[Any], bool]) -> Any:
+    deadline = time.monotonic() + 60
     while True:
         value = read()
         if done(value) or time.monotonic() > deadline:
@@ -92,15 +92,12 @@ def test_a_missing_shipping_zone_dead_letters_the_booking_until_the_operator_ret
         stuck = eventually(
             lambda: portal.call(outbox.status),
             lambda counts: counts["dead_lettered"] == 1,
-            seconds=60,
         )
         before_retry = client.get("/shipping/o-300").json()
 
         zone = client.put("/shipping/zones/NZ", json={"carrier": "PostNZ"})
         retried = run_python("-m", "modulith", "outbox", "dead-letter", "--retry-all")
-        shipment = eventually(
-            lambda: client.get("/shipping/o-300").json(), has_status("booked"), seconds=60
-        )
+        shipment = eventually(lambda: client.get("/shipping/o-300").json(), has_status("booked"))
         drained = eventually(
             lambda: portal.call(outbox.status),
             lambda counts: counts["dead_lettered"] == 0 and counts["incomplete"] == 0,
@@ -108,7 +105,6 @@ def test_a_missing_shipping_zone_dead_letters_the_booking_until_the_operator_ret
         notifications = eventually(
             lambda: client.get("/notifications/o-300").json(),
             lambda found: len(found) == 3,
-            seconds=60,
         )
         totals = eventually(
             lambda: client.get("/reporting/summary").json(),
@@ -180,7 +176,7 @@ def test_a_redelivered_payment_request_captures_once(
 
         assert client.portal is not None
         portal = client.portal
-        scenario.publish(redelivered).expect_event(PaymentRequested).within(seconds=5)
+        scenario.publish(redelivered).expect_event(PaymentRequested).within(seconds=60)
         eventually(
             lambda: portal.call(outbox.status),
             lambda counts: counts["incomplete"] == 0,

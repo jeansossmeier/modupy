@@ -1165,6 +1165,9 @@ def _reason(exc: Exception) -> str:
         return f"could not be read: {exc.strerror or exc}"
     if isinstance(exc, RecursionError):
         return "could not be parsed: source is nested too deeply"
+    if isinstance(exc, SyntaxError) and exc.lineno:
+        # str(exc) names the file again.
+        return f"could not be parsed: {exc.msg} (line {exc.lineno})"
     return f"could not be parsed: {exc}"
 
 

@@ -98,6 +98,9 @@ class ClaimingStore(Protocol):
           whose listener is in it, plus broker-route rows (any worker may send
           those), are claimed; a sibling worker's rows are left uncharged for
           it. Omitted means every row is claimable.
+        * ``retry_cutoffs`` (a mapping of attempt counts to datetimes) — claim
+          only rows whose backoff is over, so that waiting rows do not fill
+          the batch. See ``PublicationStore.find_incomplete`` for its rule.
         """
         ...
 

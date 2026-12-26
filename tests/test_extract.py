@@ -7,6 +7,7 @@ import importlib.machinery
 import ntpath
 import os
 import py_compile
+import signal
 import site
 import subprocess
 import sys
@@ -109,19 +110,31 @@ def test_import_gate_returns_when_a_descendant_holds_the_pipes(
     make_fake_app, monkeypatch, tmp_path
 ):
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
-    monkeypatch.setattr(extract, "_IMPORT_CHECK_TIMEOUT", 5)
+    holder, let_go, ended = (tmp_path / name for name in ("holder.py", "let-go", "ended"))
+    holder.write_text(
+        "import pathlib, time\n"
+        f"let_go = pathlib.Path({str(let_go)!r})\n"
+        "end = time.monotonic() + 500\n"
+        "while not let_go.exists() and time.monotonic() < end:\n"
+        "    time.sleep(0.05)\n"
+        f"pathlib.Path({str(ended)!r}).touch()\n"
+    )
     make_fake_app(
         {
             "orders": _IN_GATE
             + "import subprocess\n"
             + "if IN_GATE:\n"
-            + "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(12)'])\n"
+            + f"    subprocess.Popen([sys.executable, {str(holder)!r}])\n"
         },
         extra_files={"contracts/__init__.py": ""},
     )
     out_dir = tmp_path / "orders-service"
 
-    result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
+    try:
+        result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
+        assert not ended.exists()
+    finally:
+        let_go.touch()
 
     assert result.exit_code == 0, result.output
     assert (out_dir / "fakeapp" / "orders" / "__init__.py").is_file()
@@ -165,7 +178,12 @@ def test_extract_interrupt_removes_the_staging_directory(make_fake_app, monkeypa
     )
     out_dir = tmp_path / "orders-service"
 
-    result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
+    # A shell starts a background job with SIGINT ignored.
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
+    finally:
+        signal.signal(signal.SIGINT, before)
 
     assert result.exit_code != 0, result.output
     assert not out_dir.exists()
