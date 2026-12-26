@@ -1651,8 +1651,10 @@ async def test_a_consumer_outlives_connections_that_died_without_closing(
             assert health.status == "degraded"
             assert "did not answer within 5s" in (health.detail or "")
             await until(lambda: "after" in seen)
-            # psycopg waits up to 5 s more for the server to confirm the cancel.
-            one_wait = 18 if driver == "psycopg" else 9
+            # The 5 s limit and up to 2 s to close the connection (psycopg: 5 s more
+            # for the server to confirm the cancel). A second dead connection
+            # would add a claim's doubled limit, 10 s.
+            one_wait = 18 if driver == "psycopg" else 14
             assert asyncio.get_running_loop().time() - stranded_at < one_wait
             await until(lambda: consumer.health().ready)
             assert "did not answer within 5s" in caplog.text
