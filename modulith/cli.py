@@ -284,7 +284,7 @@ def _settle_package_or_exit() -> str:
     """
     try:
         configured = _runtime.explicit_settings().get("package")
-        package: str | None = configured or _detect_from_pyproject_name()
+        package: str | None = _detect_from_pyproject_name() if configured is None else configured
     except ConfigurationError as exc:
         _fail(str(exc))
     if package is None:
