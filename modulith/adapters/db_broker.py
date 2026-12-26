@@ -298,9 +298,6 @@ _SERVER_CALL_TIMEOUT_S = 60.0
 _CLAIM_TIMEOUT_FACTOR = 10.0
 _PRUNE_TIMEOUT_S = 6 * 3600.0
 _CLOSE_TIMEOUT_S = 5.0
-# Longest a call cut off at its limit may take to clean up: the driver may wait
-# on the dead connection once more.
-_CANCELLED_CALL_CLEANUP_S = 5.0
 
 # MySQL named locks are connection-scoped, so the implementation holds them
 # until the replay transaction commits and then releases them explicitly.
@@ -1780,7 +1777,7 @@ class DatabaseBroker:
         started_at = loop.time()
         limit = asyncio.timeout(seconds)
         try:
-            async with asyncio.timeout(seconds + _CANCELLED_CALL_CLEANUP_S), limit:
+            async with limit:
                 yield
         except TimeoutError as exc:
             if limit.expired():

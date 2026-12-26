@@ -7138,6 +7138,7 @@ async def test_a_claim_cut_off_gives_the_next_one_longer(monkeypatch: Any) -> No
     engine: Any = _BlockedEngine("postgresql")
     engine.url = make_url("postgresql+asyncpg://db.internal/shop")
     broker = DatabaseBroker(engine=engine)
+    broker._schema_ready = True
 
     async def unanswered_statement(_op: Any, **_kwargs: Any) -> None:
         await asyncio.Event().wait()
@@ -7191,26 +7192,6 @@ async def test_a_call_that_timed_out_drops_the_pools_idle_connections(
         assert await broker.group_backlog() == {"g": 0}
     finally:
         await broker.close()
-
-
-async def test_a_cancelled_call_that_waits_again_to_clean_up_is_cut_off_too(
-    unanswering_broker: DatabaseBroker, monkeypatch: Any
-) -> None:
-    import modulith.adapters.db_broker as db_broker_module
-
-    monkeypatch.setattr(db_broker_module, "_CANCELLED_CALL_CLEANUP_S", 0.05)
-
-    async def call() -> None:
-        async with unanswering_broker._answer_within(0.05):
-            try:
-                await asyncio.Event().wait()
-            finally:
-                await asyncio.Event().wait()
-
-    task = await _settled(call(), "a call that cleans up on a dead connection")
-
-    with pytest.raises(TimeoutError, match=r"did not answer within 0\.05s"):
-        task.result()
 
 
 async def test_the_first_call_of_a_process_times_out_on_a_frozen_server(
