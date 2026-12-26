@@ -3543,14 +3543,15 @@ def outbox_dead_letter(
             event=event, listener=listener, echo=(lambda line: None) if as_json else typer.echo
         )
     )
+    attempted = sum(outcome != "not_attempted" for _, outcome in results)
     if as_json:
         _echo_json({"publications": [{**publication_record(p), "outcome": o} for p, o in results]})
     else:
-        typer.echo(f"resubmitted {len(results)} dead-lettered publication(s)")
+        typer.echo(f"resubmitted {attempted} dead-lettered publication(s)")
     failed = sum(outcome == "failed" for _, outcome in results)
     if failed:
         typer.echo(
-            f"error: {failed} of {len(results)} failed again. `modulith outbox failing` lists "
+            f"error: {failed} of {attempted} failed again. `modulith outbox failing` lists "
             "those the application goes on retrying, `modulith outbox dead-letter` those it "
             "gave up on",
             err=True,

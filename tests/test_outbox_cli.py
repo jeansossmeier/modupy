@@ -268,6 +268,7 @@ async def charge(event: OrderPlaced) -> None:
     lines = {line.split()[0]: line for line in result.stdout.splitlines()}
     assert lines[str(first)].endswith("  delivered")
     assert lines[str(second)].endswith("not attempted: another process has already retried it")
+    assert "resubmitted 1 dead-lettered publication(s)" in result.stdout.splitlines()
 
 
 @pytest.mark.parametrize(
