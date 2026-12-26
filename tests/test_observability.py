@@ -561,7 +561,6 @@ async def test_publish_span_carries_calling_module(make_fake_app, span_exporter)
     assert publish_span.attributes["event.module"] == "fakeapp.orders"
 
 
-<<<<<<< HEAD
 def test_publish_sync_span_carries_calling_module(make_fake_app, span_exporter) -> None:
     """publish_sync() names its calling module too, although it dispatches on
     another thread whose stack holds none of the caller's frames (the
@@ -664,35 +663,6 @@ def test_follow_up_published_outside_the_app_is_not_credited_to_the_publish_sync
     assert modules == {"SyncPlaced": "fakeapp.orders", "SyncAudited": "unknown"}
 
 
-||||||| 26ac8f8
-=======
-def test_the_publish_span_of_publish_sync_carries_its_caller(make_fake_app, span_exporter) -> None:
-    make_fake_app(
-        {
-            "orders": """
-                from dataclasses import dataclass
-                from modulith import event, publish_sync
-
-                @event
-                @dataclass(frozen=True)
-                class SyncPing:
-                    n: int
-
-                def go() -> None:
-                    publish_sync(SyncPing(n=1))
-            """
-        }
-    )
-    configure(package="fakeapp")
-    import fakeapp.orders as orders
-
-    orders.go()
-
-    (publish_span,) = _spans_by_name(span_exporter, "modulith.event.publish")
-    assert publish_span.attributes["event.module"] == "fakeapp.orders"
-
-
->>>>>>> 081e4a9
 async def test_publish_span_carries_calling_module_for_modulith_prefixed_app_package(
     make_fake_app, span_exporter
 ) -> None:

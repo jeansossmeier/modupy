@@ -84,7 +84,7 @@ dependencies = [
 postgres = [
     "sqlalchemy[asyncio]>=2.0,<3.0",
     "asyncpg>=0.29,<1.0",
-    "alembic>=1.13,<2.0",
+    "alembic>=1.18,<2.0",
     # 3.3.9: older releases turn a cancel that reaches the pool's connection
     # check into ProgrammingError ("can't change 'autocommit'").
     "psycopg[binary]>=3.3.9,<4.0",
@@ -120,7 +120,7 @@ database = [
     # tracks the next unverified major like every other extra here.
     "cryptography>=41.0,<52.0",
     "aiosqlite>=0.19,<1.0",
-    "alembic>=1.13,<2.0",
+    "alembic>=1.18,<2.0",
     # PyMySQL 1.2.1 removed converters.escape_bytes_prefixed, which aiomysql
     # 0.3.2 (the latest release) imports and calls for every bytes parameter;
     # 1.2.3 restores the name as a string, so every MySQL write raises
@@ -185,10 +185,12 @@ test-suite = [
     # tests/test_testing_plugin.py checks the isolated marker's reported outcome
     # under pytest-rerunfailures, whose per-attempt state changed in 14.0.
     "pytest-rerunfailures>=14.0,<17.0",
+    # tests/test_testing_isolated.py runs the marker in an xdist worker.
+    "pytest-xdist>=3.5,<4.0",
     "build>=1.2,<2.0",
     "hatchling>=1.27",
     "sqlalchemy[asyncio]>=2.0,<3.0",
-    "alembic>=1.13,<2.0",
+    "alembic>=1.18,<2.0",
     "aiosqlite>=0.19,<1.0",
     # tests/test_ci_config.py parses .github/workflows/ci.yml structurally
     # (yaml.safe_load) to execute the integration lane's guard logic against

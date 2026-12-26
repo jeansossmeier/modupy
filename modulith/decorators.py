@@ -313,12 +313,27 @@ def _check_handler_class(handler: type) -> None:
 
 
 def _called(handler: Callable[..., Any]) -> Callable[..., Any]:
-    """``handler``, or an object's own ``__call__``."""
+    """What calling ``handler`` runs: an object's own ``__call__``, and a function
+    without a ``__signature__`` that shows other parameters than it takes."""
     # A proxy object can pass for the function it wraps in every isinstance
     # check, so only the exact types say what the call itself accepts.
-    if type(handler) in (types.FunctionType, types.MethodType, functools.partial, type):
+    if type(handler) is functools.partial:
+        return functools.partial(_called(handler.func), *handler.args, **handler.keywords)
+    if type(handler) is types.MethodType:
+        return types.MethodType(_called(handler.__func__), handler.__self__)
+    if type(handler) is types.FunctionType:
+        if not hasattr(handler, "__signature__"):
+            return handler
+        code, defaults, closure = handler.__code__, handler.__defaults__, handler.__closure__
+        called = types.FunctionType(code, {}, None, defaults, closure)
+        called.__kwdefaults__ = handler.__kwdefaults__
+        return called
+    if type(handler) is type:
         return handler
-    return cast("Callable[..., Any]", getattr(handler, "__call__", handler))  # noqa: B004
+    call = cast("Callable[..., Any]", getattr(handler, "__call__", handler))  # noqa: B004
+    if type(call) in (types.FunctionType, types.MethodType, functools.partial):
+        return _called(call)
+    return call
 
 
 def _check_handler_call(handler: Callable[..., Any]) -> None:
@@ -327,7 +342,7 @@ def _check_handler_call(handler: Callable[..., Any]) -> None:
     handler = _called(handler)
     body = handler
     while isinstance(body, functools.partial):
-        body = _called(body.func)
+        body = body.func
     if inspect.isgeneratorfunction(body) or inspect.isasyncgenfunction(body):
         raise TypeError(
             f"@listener {name!r} uses 'yield', so calling it runs none of its body and the "

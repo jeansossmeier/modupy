@@ -25,6 +25,7 @@ import pytest
 
 from modulith import ConfigurationError, configure, event, hookimpl, listener
 from modulith._consumer import consumer_targets
+from modulith.adapters.db_broker import NoSubscribersError
 from modulith.builtin import outbox
 from modulith.runtime import _PUBLISHER_MODULE_HEADER, _runtime
 from modulith.serializers import JsonEventSerializer
@@ -328,6 +329,31 @@ async def test_an_event_consumed_elsewhere_the_wire_refuses_fails_its_cohosted_p
     assert "fakeapp.orders.Refunded.status" in str(excinfo.value)
     assert fake.published == []
     assert "cannot be sent" not in caplog.text
+
+
+@pytest.mark.parametrize("remote", [None, _CONSUMED_ELSEWHERE], ids=["unknown", "elsewhere"])
+async def test_only_a_known_consumer_elsewhere_makes_an_event_nobody_subscribes_to_an_error(
+    make_fake_app, monkeypatch, remote: tuple[str, ...] | None
+) -> None:
+    """The database broker refuses a target without subscribers. A module elsewhere
+    that consumes the event and has not subscribed yet would miss it."""
+    make_fake_app({"orders": _REFUND_ORDERS, "billing": _IDLE_BILLING})
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module(*_COHOSTED, remote_event_types=remote)
+    fake = _register_fake_broker("testbroker")
+    import fakeapp.billing  # noqa: F401
+    import fakeapp.orders as orders
+
+    async def refuse(target: str, *args: object) -> None:
+        raise NoSubscribersError(target)
+
+    monkeypatch.setattr(fake, "publish", refuse)
+
+    with contextlib.nullcontext() if remote is None else pytest.raises(NoSubscribersError):
+        await orders.refund(orders.Status.PAID)
+
+    assert orders.seen == [orders.Status.PAID]
 
 
 async def test_a_transactional_event_consumed_elsewhere_the_wire_refuses_fails_its_publish(

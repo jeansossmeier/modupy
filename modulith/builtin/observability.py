@@ -58,6 +58,7 @@ import contextlib
 import logging
 import time
 from contextvars import ContextVar, Token
+from types import FrameType
 from typing import Any
 
 from modulith import EventPublication, __version__, hookimpl
@@ -325,9 +326,7 @@ def _detect_calling_module(event: Any) -> str:
     """Best-effort: which application module called ``publish()`` with ``event``.
 
     Walks the call stack for the first frame whose module is under the
-    configured application package and isn't modulith itself, then the
-    stack of the thread that called ``publish_sync()``, whose dispatch runs
-    on another thread. Returns
+    configured application package and isn't modulith itself. Returns
     ``"unknown"`` if detection fails — observability must never block or
     perturb business logic over best-effort metadata.
     """
@@ -336,12 +335,6 @@ def _detect_calling_module(event: Any) -> str:
         return caller[1]
     try:
         from ..runtime import _runtime
-        from ..sync import _first_app_module, _publish_sync_caller
-
-        # Read once per publish, then cleared: the listener tasks this publish
-        # starts copy the context, and their own follow-ups are not this caller's.
-        sync_caller = _publish_sync_caller.get()
-        _publish_sync_caller.set(None)
 
         cfg = _runtime.config
         app_package = cfg.package if cfg is not None else None
@@ -350,7 +343,13 @@ def _detect_calling_module(event: Any) -> str:
 
         import sys
 
-        return _first_app_module(sys._getframe(1), app_package) or sync_caller or "unknown"
+        frame: FrameType | None = sys._getframe(1)
+        while frame is not None:
+            name = str(frame.f_globals.get("__name__", ""))
+            in_app = name == app_package or name.startswith(app_package + ".")
+            if in_app and name != "modulith" and not name.startswith("modulith."):
+                return name
+            frame = frame.f_back
     except Exception:  # pragma: no cover - detection is best-effort only
         logger.debug("calling-module detection failed", exc_info=True)
     return "unknown"

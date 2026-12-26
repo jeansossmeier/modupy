@@ -12,6 +12,7 @@ doesn't construct anything; the framework constructs itself when needed.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.machinery
 import logging
 import os
@@ -34,6 +35,7 @@ from .brokers import BrokerRegistry, ConsumerRegistry, _split_broker_target
 from .config import (
     Configuration,
     ConfigurationError,
+    _is_supervised_worker,
     _merge_sources,
     _sqlalchemy_url,
     _unknown_keys_message,
@@ -41,7 +43,12 @@ from .config import (
     broker_name_advice,
     load_configuration,
 )
-from .discovery import detect_application_package, find_module_spec
+from .discovery import (
+    detect_application_package,
+    find_module_spec,
+    package_not_detected,
+    rests_on_the_event,
+)
 from .event_bus import (
     InMemoryEventBus,
     _listener_name,
@@ -96,6 +103,24 @@ _ASYNC_DRIVERS = {
 }
 
 
+def _closed_when_dropped() -> dict[str, Any]:
+    """Arguments for ``sqlite3.connect``: a connection that nobody holds closes itself.
+
+    aiosqlite loses the connection it is opening when the opening is cancelled,
+    as it is when a test's event loop closes while the outbox works.
+    """
+    import sqlite3
+
+    class Connection(sqlite3.Connection):
+        def __del__(self) -> None:
+            # Raised for a connection that never opened.
+            with contextlib.suppress(sqlite3.ProgrammingError):
+                self.close()
+
+    # The last reference can go on another thread than aiosqlite's.
+    return {"factory": Connection, "check_same_thread": False}
+
+
 def _create_outbox_engine(
     url: str,
     pool: dict[str, Any],
@@ -144,7 +169,10 @@ def _create_outbox_engine(
         if parsed.get_backend_name() == "sqlite":
             engine = create_async_engine(parsed, **sizes)
             if not pooled and isinstance(engine.pool, QueuePool):
-                engine = create_async_engine(parsed, poolclass=NullPool)
+                connect_args = (
+                    _closed_when_dropped() if engine.dialect.driver == "aiosqlite" else {}
+                )
+                engine = create_async_engine(parsed, poolclass=NullPool, connect_args=connect_args)
             return engine
         from .adapters.db_broker import _create_server_engine
 
@@ -324,6 +352,13 @@ def _require_event_instance(event: Any, function: str = "publish") -> None:
         )
     if event is None:
         raise TypeError(f"{function}() needs an event instance, got None.")
+
+
+def _nobody_subscribes(exc: Exception) -> bool:
+    """Whether a broker refused an event because no consumer group wants it."""
+    from .adapters.db_broker import NoSubscribersError
+
+    return isinstance(exc, NoSubscribersError)
 
 
 def _set_journal_mode_wal(dbapi_connection: Any, _record: Any) -> None:
@@ -693,17 +728,28 @@ class Runtime:
         """Send every event to the broker: who else consumes them is unknown."""
         self._remote_event_types = None
 
-    def in_memory_event_types(self) -> list[str]:
-        """The event types with a local listener that never leave this process."""
-        remote = self._remote_event_types
-        if remote is None or self._event_bus is None:
-            return []
-        return [
-            fqn
-            for event_type in self.local_event_types(self._event_bus)
+    def keep_events_in_memory(self) -> None:
+        """Send no event with a local listener to the broker, unless it is ``@externalized``."""
+        self._remote_event_types = frozenset()
+
+    def in_memory_event_types(self) -> dict[str, set[str | None]]:
+        """The event types with a local listener that never leave this process.
+
+        Each with the module packages owning those listeners, None for one that
+        no module owns, such as a plugin's.
+        """
+        remote, bus = self._remote_event_types, self._event_bus
+        if remote is None or bus is None:
+            return {}
+        return {
+            fqn: {
+                self._listener_owners.get(h)
+                for h in self.local_listeners(bus.listeners_for(event_type))
+            }
+            for event_type in self.local_event_types(bus)
             if (fqn := f"{event_type.__module__}.{event_type.__qualname__}") not in remote
             and not getattr(event_type, "__modulith_externalized__", False)
-        ]
+        }
 
     def local_listeners(self, handlers: list[Callable[..., Any]]) -> list[Callable[..., Any]]:
         """The subset of ``handlers`` this process owns."""
@@ -919,7 +965,11 @@ class Runtime:
                     target, optional, _ = route
                     payload = self._wire_payload(event, self._encoded(event), optional=optional)
                     if payload is not None:
-                        records.append(await outbox._persist_broker_payload(event, target, payload))
+                        records.append(
+                            await outbox._persist_broker_payload(
+                                event, target, payload, optional=optional
+                            )
+                        )
             except BaseException as exc:
                 # The publish failed BETWEEN the paired publish hooks.
                 # modulith_after_event_published is contractually scoped to
@@ -1062,7 +1112,7 @@ class Runtime:
         *,
         has_local_handler: bool,
         failed_listeners: Collection[str] = (),
-        route: tuple[str, bytes | list[BaseException], bool] | None = None,
+        route: tuple[str, bytes | list[BaseException], bool, bool] | None = None,
     ) -> None:
         """``_maybe_route_to_broker`` + publish-span cleanup on failure.
 
@@ -1128,9 +1178,10 @@ class Runtime:
         error encoding raises, a ``BaseException`` or ``CancelledError`` user
         code raises included (encoding never awaits, so a cancel of the
         publishing task lands at its next await), except ``KeyboardInterrupt``
-        and ``SystemExit``, which propagate. Serialization uses the default
-        JSON serializer; these publications are observational only — they are
-        never persisted or redelivered.
+        and ``SystemExit``, which propagate. The bytes are those of the default
+        JSON serializer, without its check that a listener can rebuild the
+        event: these publications are observational only — they are never
+        persisted or redelivered.
 
         Skipped — back to ``b""`` — when no hookimpl outside modulith is
         registered for any publication-carrying hook: a full recursive
@@ -1263,6 +1314,7 @@ class Runtime:
         traceparent: str | None = None,
         tracestate: str | None = None,
         publisher_module: str | None = None,
+        failures: list[tuple[Callable[..., Any], BaseException]] | None = None,
     ) -> None:
         """Deliver an event received from another process to local listeners.
 
@@ -1274,6 +1326,9 @@ class Runtime:
         ``publisher_modules``). The process that sent it already ran the
         listeners it names, so they are skipped here; every other listener
         runs. Without the header, every local listener runs.
+
+        ``failures`` receives each failed listener with its exception instead of
+        the log: the consumer knows the delivery attempt, and logs both in one line.
 
         The cross-process consumers call this instead of ``bus.publish`` so a
         remotely-delivered event fires the same per-listener lifecycle hooks
@@ -1303,16 +1358,18 @@ class Runtime:
         trace_context = {"traceparent": traceparent} if traceparent else None
         if trace_context is not None and tracestate:
             trace_context["tracestate"] = tracestate
-        failures = await self._run_listeners(
+        failed = await self._run_listeners(
             event,
             handlers,
             payload=self._serialized_payload(event),
             event_type=f"{type(event).__module__}.{type(event).__qualname__}",
             trace_context=trace_context,
-            dispatcher_logs_first=True,
+            log_failures=failures is None,
         )
-        if failures:
-            raise failures[0][1]
+        if failures is not None:
+            failures.extend(failed)
+        if failed:
+            raise failed[0][1]
 
     async def _run_listeners(
         self,
@@ -1322,7 +1379,7 @@ class Runtime:
         payload: bytes,
         event_type: str,
         trace_context: dict[str, str] | None = None,
-        dispatcher_logs_first: bool = False,
+        log_failures: bool = True,
     ) -> list[tuple[Callable[..., Any], BaseException]]:
         """Run every listener concurrently, wrapped in the per-listener hooks.
 
@@ -1333,9 +1390,8 @@ class Runtime:
         raises the first failure itself. Every failure is logged HERE,
         before returning, so a caller that goes on to raise for its own reasons
         — a broker route failing during an outage — can never swallow the
-        listener diagnostics along with it. ``dispatcher_logs_first`` leaves the first
-        failure's traceback to the consumer it is raised to, which prints it on the
-        first attempt and not again on every retry.
+        listener diagnostics along with it. Without ``log_failures`` that is
+        left to the caller.
         """
         from .builtin.outbox import _listener_id
 
@@ -1373,13 +1429,8 @@ class Runtime:
         failures: list[tuple[Callable[..., Any], BaseException]] = []
         for handler, result in zip(handlers, results, strict=False):
             if isinstance(result, BaseException):
-                log_listener_failure(
-                    logger,
-                    handler,
-                    event,
-                    result,
-                    traceback=bool(failures) or not dispatcher_logs_first,
-                )
+                if log_failures:
+                    log_listener_failure(logger, handler, event, result)
                 failures.append((handler, result))
         return failures
 
@@ -1444,11 +1495,12 @@ class Runtime:
 
         A route sent only because ``remote_event_types`` is unknown, and an
         on-failure route, are optional: an event with no JSON form stays
-        in-process (see ``_wire_payload``). One a module in another process
-        consumes is not, so such an event fails the publish instead of missing
-        that module. The destination is the fully-qualified event name (module
-        + qualname), matching the ``event_type`` header so a future consumer
-        keys producer and consumer identically.
+        in-process (see ``_wire_payload``), and a database broker's
+        ``NoSubscribersError`` means that nobody else listens. One a module in
+        another process consumes is not, so such an event fails the publish
+        instead of missing that module. The destination is the fully-qualified
+        event name (module + qualname), matching the ``event_type`` header so a
+        future consumer keys producer and consumer identically.
 
         Returns None when topology is ``single`` or when the event carries no
         cross-process signal. Every other target is validated and
@@ -1570,10 +1622,10 @@ class Runtime:
 
     def _direct_route(
         self, event: Any, *, has_local_handler: bool
-    ) -> tuple[str, bytes | list[BaseException], bool] | None:
-        """The broker target of a direct publish, its wire payload, and whether
-        it is sent only when a listener fails, or None when the event stays
-        in-process (``_broker_route_target``).
+    ) -> tuple[str, bytes | list[BaseException], bool, bool] | None:
+        """The broker target of a direct publish, its wire payload, whether the
+        route is optional, and whether it is sent only when a listener fails, or
+        None when the event stays in-process (``_broker_route_target``).
 
         The event is encoded once, here, and every copy sent is those bytes. A
         route sent regardless is settled here (``_direct_payload``); an
@@ -1586,9 +1638,9 @@ class Runtime:
         target, optional, on_failure = route
         encoded = self._encoded(event)
         if on_failure:
-            return target, encoded, True
+            return target, encoded, True, True
         payload = self._direct_payload(event, encoded, optional=optional)
-        return None if payload is None else (target, payload, False)
+        return None if payload is None else (target, payload, optional, False)
 
     async def _maybe_route_to_broker(
         self,
@@ -1596,7 +1648,7 @@ class Runtime:
         *,
         has_local_handler: bool,
         failed_listeners: Collection[str] = (),
-        route: tuple[str, bytes | list[BaseException], bool] | None = None,
+        route: tuple[str, bytes | list[BaseException], bool, bool] | None = None,
     ) -> None:
         """Send an event to the broker when it crosses processes (direct path).
 
@@ -1613,12 +1665,12 @@ class Runtime:
             route = self._direct_route(event, has_local_handler=has_local_handler)
             if route is None:
                 return
-        target, payload, on_failure = route
+        target, payload, optional, on_failure = route
         if on_failure:
             if not failed_listeners:
                 return
             target = self._checked_target(event, target)
-            sent = self._direct_payload(event, payload, optional=True)
+            sent = self._direct_payload(event, payload, optional=optional)
             if sent is None:
                 return
             payload = sent
@@ -1633,7 +1685,13 @@ class Runtime:
         publishers = self.publisher_modules(failed_listeners, event_type=type(event))
         if publishers is not None:
             headers[_PUBLISHER_MODULE_HEADER] = publishers
-        await registry.publish(target, payload, headers)
+        try:
+            await registry.publish(target, payload, headers)
+        except Exception as exc:
+            if not (optional and _nobody_subscribes(exc)):
+                raise
+            logger.debug("nobody subscribes to %s, which only listeners here take", target)
+            return
         logger.debug("routed %s to broker target %s", event_type, target)
         if self._dev_events is not None:
             self._dev_events.sent(event, target)
@@ -1933,6 +1991,23 @@ class Runtime:
             # 6's listeners.
             flushed = self._flush_pending_listeners(event_bus, flushed)
 
+            # 6.75. Refuse a detected package that only the event being
+            # published led to and that has no listener: a package of shared
+            # event classes, while the modules are elsewhere.
+            if (
+                detected
+                and config.auto_discover
+                and config.topology == "single"
+                and self._first_event_type is not None
+                and not event_bus.listeners_for(self._first_event_type)
+                and not self._has_registered_listeners(package)
+                and rests_on_the_event(package)
+            ):
+                raise package_not_detected(
+                    f": nothing but the event being published points at {package!r}, "
+                    "and no @listener was found there"
+                )
+
             # 6.8. Bind the configured outbox store, the last step that can
             # fail (a missing driver, an invalid outbox_options setting), so a
             # failure still rolls back. Without discovery the bus lacks the
@@ -1998,6 +2073,14 @@ class Runtime:
         if self._first_event_type is not None:
             seen.append(self._first_event_type.__module__)
         return detect_application_package(seen)
+
+    def _has_registered_listeners(self, package: str) -> bool:
+        """Whether a module of ``package`` registered a listener that is still queued."""
+        with self._lock:
+            return any(
+                f"{importing[0]}.".startswith(f"{package}.")
+                for importing in self._queued_listener_modules.values()
+            )
 
     def _flush_pending_listeners(self, event_bus: InMemoryEventBus, flushed: int) -> int:
         """Register the listeners queued after the first ``flushed`` on ``event_bus``.
@@ -2065,16 +2148,37 @@ class Runtime:
             task.add_done_callback(_background_tasks.discard)
 
     def _log_banner(self) -> None:
-        """Log active configuration so users see what modulith is doing."""
+        """Log active configuration so users see what modulith is doing.
+
+        Unless the command that started this process has: ``modulith dev`` leaves
+        its banner in ``MODULITH_DEV_BANNER``, and the supervisor's command
+        printed one for all its workers. A different one is still logged.
+        """
+        banner = self._banner()
+        shown = _is_supervised_worker() or (
+            os.environ.get("MODULITH_DEV_BANNER") == "\n".join(text for _, text in banner)
+        )
+        for level, text in banner:
+            logger.log(logging.DEBUG if shown else level, "%s", text)
+
+    def _banner(self) -> list[tuple[int, str]]:
+        """The start-up lines, each with its level."""
         cfg = self._config
         assert cfg is not None  # we just set it
-        logger.info("detected application package %r", cfg.package)
-        if self._modules:
-            module_list = ", ".join(m.name for m in self._modules)
-            logger.info("discovered %d module(s): %s", len(self._modules), module_list)
-        else:
-            logger.info("no modules discovered under %r", cfg.package)
-        logger.info("outbox=%s, broker=%s, topology=%s", cfg.outbox, cfg.broker, cfg.topology)
+        names = ", ".join(m.name for m in self._modules)
+        lines = [
+            (
+                logging.INFO,
+                f"discovered {len(self._modules)} module(s): {names}"
+                if names
+                else f"no modules discovered under {cfg.package!r}",
+            ),
+            (
+                logging.INFO,
+                f"package={cfg.package}, outbox={cfg.outbox}, broker={cfg.broker}, "
+                f"topology={cfg.topology}",
+            ),
+        ]
         registry = self._broker_registry
         if registry is not None and self.missing_broker_adapter() is not None:
             # A cross-process topology whose configured scheme has no adapter
@@ -2085,30 +2189,35 @@ class Runtime:
             # embedders and tests legitimately register brokers after
             # bootstrap via runtime.broker_registry. ``modulith run`` and
             # ``dev`` do refuse it, before they start a worker (_inspect.py).
-            logger.warning(
-                "topology=%r but no broker adapter is registered for the "
-                "configured scheme %r (registered: %s) — cross-process "
-                "publishes will fail until one is registered. %s",
-                cfg.topology,
-                cfg.broker,
-                registry.schemes() or "none",
-                broker_name_advice(cfg.broker),
+            lines.append(
+                (
+                    logging.WARNING,
+                    f"topology={cfg.topology!r} but no broker adapter is registered for the "
+                    f"configured scheme {cfg.broker!r} (registered: "
+                    f"{registry.schemes() or 'none'}) — cross-process publishes will fail "
+                    f"until one is registered. {broker_name_advice(cfg.broker)}",
+                )
             )
         if cfg.outbox_url and cfg.outbox == "memory" and not cfg.is_explicit("outbox"):
-            logger.warning(
-                "outbox_url is set but outbox is not, so the URL is unused: events are "
-                "delivered in memory and none are saved. Set [tool.modulith].outbox = "
-                "'postgres' (or MODULITH_OUTBOX=postgres) to turn the outbox on, or "
-                "outbox = 'memory' to keep it off without this warning."
+            lines.append(
+                (
+                    logging.WARNING,
+                    "outbox_url is set but outbox is not, so the URL is unused: events are "
+                    "delivered in memory and none are saved. Set [tool.modulith].outbox = "
+                    "'postgres' (or MODULITH_OUTBOX=postgres) to turn the outbox on, or "
+                    "outbox = 'memory' to keep it off without this warning.",
+                )
             )
         elif cfg.outbox == "memory" and not cfg.production:
-            logger.info(
-                "outbox disabled — for durable delivery, set [tool.modulith].outbox = "
-                "'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, "
-                "and wire the session and lifespan as modupy's README section "
-                '"Never lose an event" shows'
+            lines.append(
+                (
+                    logging.INFO,
+                    "outbox disabled: an event published just before a crash is lost. To store "
+                    "events, set outbox = 'postgres' and outbox_url, run `modulith migrate` and "
+                    'wire the session as the README\'s "Never lose an event" shows',
+                )
             )
-        logger.info("bootstrapped")
+        return lines
 
     def missing_broker_adapter(self) -> str | None:
         """Why the configured cross-process broker cannot work, or None when it can."""

@@ -34,13 +34,9 @@ import time
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-<<<<<<< HEAD
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from textwrap import dedent
-||||||| 26ac8f8
-=======
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
->>>>>>> 081e4a9
 from typing import Any
 
 import httpx

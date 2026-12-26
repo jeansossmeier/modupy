@@ -740,7 +740,6 @@ async def test_in_memory_dispatch_hook_publications_carry_real_payload() -> None
         assert b'"x":7' in payload, f"{name} hook got payload {payload!r}"
 
 
-<<<<<<< HEAD
 class _UserBaseError(BaseException):
     pass
 
@@ -880,8 +879,6 @@ async def test_any_error_encoding_the_hook_payload_of_a_delivered_event_degrades
     _assert_one_debug_record_names_the_failed_encode(caplog, error)
 
 
-||||||| 26ac8f8
-=======
 async def test_hook_payload_is_written_from_the_event_as_published(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -924,7 +921,6 @@ async def test_hook_payload_is_written_from_the_event_as_published(
     assert [r.message for r in caplog.records if r.levelname == "WARNING"] == []
 
 
->>>>>>> 081e4a9
 def test_is_builtin_plugin_module() -> None:
     """The builtin-module classifier is exact: it recognizes the package's
     own modules — and nothing that merely borrows its name. The old
