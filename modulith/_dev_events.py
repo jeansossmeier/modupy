@@ -74,7 +74,7 @@ _lock = threading.Lock()
 # that request waiting below it.
 @hookimpl(trylast=True)
 def modulith_before_event_published(event: Any) -> None:
-    module = _detect_calling_module()
+    module = _detect_calling_module(event)
     _open(event, "" if module == "unknown" else f" from {_short(module)}")
 
 

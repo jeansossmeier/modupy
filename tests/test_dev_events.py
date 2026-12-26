@@ -94,6 +94,26 @@ async def test_a_line_names_the_publisher_and_each_listener(
     ]
 
 
+def test_a_line_names_the_publisher_of_publish_sync(
+    make_fake_app: Callable[..., str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """From a ``def`` route and from a ``def`` listener: each publishes on another thread."""
+    source = {
+        name: text.replace("async def", "def").replace("await publish(", "publish_sync(")
+        for name, text in _SHOP.items()
+    }
+    make_fake_app({n: t.replace("publish\n", "publish_sync\n") for n, t in source.items()})
+    configure(package="fakeapp")
+    from fakeapp.orders import create
+
+    create("ord-1")
+
+    assert _lines(capsys) == [
+        "event:    OrderCreated from orders → payments.charge N ms",
+        "event:      PaymentReceived from payments → orders.on_payment N ms",
+    ]
+
+
 async def test_a_failure_names_its_type_and_line_but_not_its_text(
     make_fake_app: Callable[..., str], capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -515,6 +515,32 @@ async def test_publish_span_carries_calling_module(make_fake_app, span_exporter)
     assert publish_span.attributes["event.module"] == "fakeapp.orders"
 
 
+def test_the_publish_span_of_publish_sync_carries_its_caller(make_fake_app, span_exporter) -> None:
+    make_fake_app(
+        {
+            "orders": """
+                from dataclasses import dataclass
+                from modulith import event, publish_sync
+
+                @event
+                @dataclass(frozen=True)
+                class SyncPing:
+                    n: int
+
+                def go() -> None:
+                    publish_sync(SyncPing(n=1))
+            """
+        }
+    )
+    configure(package="fakeapp")
+    import fakeapp.orders as orders
+
+    orders.go()
+
+    (publish_span,) = _spans_by_name(span_exporter, "modulith.event.publish")
+    assert publish_span.attributes["event.module"] == "fakeapp.orders"
+
+
 async def test_publish_span_carries_calling_module_for_modulith_prefixed_app_package(
     make_fake_app, span_exporter
 ) -> None:

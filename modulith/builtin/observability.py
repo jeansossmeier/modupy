@@ -104,6 +104,9 @@ _dispatch_span: ContextVar[Any] = ContextVar("_modulith_dispatch_span", default=
 _dispatch_token: ContextVar[Token[Any] | None] = ContextVar(
     "_modulith_dispatch_token", default=None
 )
+# The event a publish_sync() is publishing, and the module that called it: the
+# hooks then run on another thread, where the caller is not on the stack.
+_sync_caller: ContextVar[tuple[Any, str] | None] = ContextVar("_modulith_sync_caller", default=None)
 
 
 # ---------------------------------------------------------------------------
@@ -127,7 +130,7 @@ def modulith_before_event_published(event: Any) -> None:
             "modulith.event.publish",
             attributes={
                 "event.type": _event_type(event),
-                "event.module": _detect_calling_module(),
+                "event.module": _detect_calling_module(event),
             },
         )
     except Exception:
@@ -306,14 +309,17 @@ def _event_type(event: Any) -> str:
     return f"{type(event).__module__}.{type(event).__qualname__}"
 
 
-def _detect_calling_module() -> str:
-    """Best-effort: which application module called ``publish()``.
+def _detect_calling_module(event: Any) -> str:
+    """Best-effort: which application module called ``publish()`` with ``event``.
 
     Walks the call stack for the first frame whose module is under the
     configured application package and isn't modulith itself. Returns
     ``"unknown"`` if detection fails — observability must never block or
     perturb business logic over best-effort metadata.
     """
+    caller = _sync_caller.get()
+    if caller is not None and caller[0] is event:
+        return caller[1]
     try:
         from ..runtime import _runtime
 
