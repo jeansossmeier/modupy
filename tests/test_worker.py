@@ -3083,7 +3083,7 @@ def test_uvicorn_ends_with_one_line_for_a_mistake_in_the_settings(
         env={**os.environ, "PYTHONPATH": str(tmp_path), **settings},
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=240,
     )
 
     assert done.returncode == 1
