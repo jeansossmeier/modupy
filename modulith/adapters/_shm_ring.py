@@ -261,10 +261,10 @@ class ShmRing:
             # Drop the temporary name here rather than leaving it to the
             # ``finally`` clause. Between the link and the unlink the inode
             # carries two names, and a peer worker starting at the same moment
-            # rejects a hint file with st_nlink != 1 outright (see
-            # _state_path._validate_regular_file, which treats extra links as a
-            # possible hijack) — a hard startup failure caused entirely by this
-            # process's own scratch name. Unlinking on the success path leaves
+            # waits up to two seconds for one of them to go (see
+            # _state_path._validate_regular_file, which treats an extra link
+            # that stays as a possible hijack); a peer on 0.13.2 refuses to
+            # start at once. Unlinking on the success path leaves
             # only these two adjacent syscalls exposed; link-then-unlink is the
             # tightest a create that must not clobber a peer can get.
             with suppress(OSError):

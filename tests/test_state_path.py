@@ -8,6 +8,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -285,6 +286,29 @@ def test_state_file_rejects_hardlinks(tmp_path: Path) -> None:
             state_dir=state_dir,
             label="broker database",
         )
+
+
+@pytest.mark.skipif(
+    not hasattr(os.stat(__file__), "st_nlink") or not hasattr(os, "link"),
+    reason="filesystem does not expose reliable hard-link counts",
+)
+def test_state_file_waits_for_the_second_name_of_one_being_created(tmp_path: Path) -> None:
+    """A worker creating the SHM hint file links it into place and then drops
+    the temporary name; one starting in between must not refuse to start."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(mode=0o700)
+    temporary = state_dir / ".hints.tmp"
+    temporary.write_bytes(b"ring")
+    os.link(temporary, state_dir / "hints")
+
+    creator = threading.Timer(0.1, temporary.unlink)
+    creator.start()
+    try:
+        path = resolve_state_file("demo", filename="hints", state_dir=state_dir)
+    finally:
+        creator.join()
+
+    assert path.read_bytes() == b"ring"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="FIFO creation is POSIX-only")

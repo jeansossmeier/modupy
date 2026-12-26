@@ -10,6 +10,7 @@ import re
 import stat
 import struct
 import sys
+import time
 from os import PathLike
 from pathlib import Path
 
@@ -18,6 +19,9 @@ from ..config import ConfigurationError, _symlinks_followed
 logger = logging.getLogger(__name__)
 
 _SAFE_NAMESPACE = re.compile(r"[^A-Za-z0-9._-]+")
+# Longest a worker creating the SHM hint file may leave it with two names
+# (``_shm_ring`` links it into place, then drops the temporary name).
+_SECOND_NAME_WINDOW_S = 2.0
 
 
 def _absolute_unresolved(path: str | PathLike[str]) -> Path:
@@ -374,6 +378,14 @@ def resolve_state_directory(
 
 
 def _validate_regular_file(path: Path, info: os.stat_result, label: str) -> None:
+    deadline = time.monotonic() + _SECOND_NAME_WINDOW_S
+    while (
+        stat.S_ISREG(info.st_mode)
+        and getattr(info, "st_nlink", 1) == 2
+        and time.monotonic() < deadline
+    ):
+        time.sleep(0.005)
+        info = path.lstat()
     if not stat.S_ISREG(info.st_mode):
         raise ConfigurationError(
             f"{label} path {path} is not a regular file; remove it or choose another path."
