@@ -1972,13 +1972,12 @@ def add_module(name: str = typer.Argument(..., help="Module name")) -> None:
     if pyproject is None:
         _fail("no pyproject.toml here or above; start a project with `modulith init`")
     try:
-        resolved = load_configuration()
-        package = resolved.package or _detect_from_pyproject_name()
+        contracts = load_configuration().contracts_module
     except ConfigurationError as exc:
         _fail(str(exc))
     package = _settle_package_or_exit()
     try:
-        added = write_module(pyproject.parent, package, name, contracts=resolved.contracts_module)
+        added = write_module(pyproject.parent, package, name, contracts=contracts)
     except FileExistsError as exc:
         taken = _shown(Path(exc.filename or exc.args[0]))
         _fail(f"{taken} already exists; add never overwrites it")
