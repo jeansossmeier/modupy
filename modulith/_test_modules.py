@@ -5,6 +5,8 @@ in-memory state. For a test that imports the application itself,
 ``modulith_app`` sets the loaded copy aside and the import makes a new one. A
 test whose file already imported the application keeps that copy: another import
 of ``OrderCreated`` makes another class, which no listener for the first receives.
+What a conftest.py imported when pytest started, such as the settings it changes
+for the tests, stays loaded too, unless it registers a listener.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from itertools import accumulate
 from pathlib import Path
-from types import CodeType, ModuleType
+from types import CodeType, FunctionType, MethodType, ModuleType
 from typing import Any
 
 import pytest
@@ -34,6 +36,9 @@ _IMPORTABLE_AGAIN = pytest.StashKey[dict[str, bool]]()
 # What pytest runs before a function-scoped fixture without being asked for it.
 _MODULE_SET_UP = ("setup_module", "setUpModule", "setup_function")
 _CLASS_SET_UP = ("setup_class", "setUpClass", "setup_method")
+
+# The hooks of a conftest.py that pytest calls once, before it collects the tests.
+_START_HOOKS = ("pytest_configure", "pytest_sessionstart")
 
 
 _STORES = "modulith.adapters.postgres_outbox"
@@ -61,11 +66,13 @@ def application_for(
     application = _Application(request, test_files, imported_by_fixture)
     application.packages.add(_application_package())
     calls = _runtime._reset_for_testing()
-    aside = application.set_aside()
+    aside = application.set_aside({c.module.__name__ for c in calls if not c.is_setting})
     _runtime.repeat_import_time_calls(
         call
         for call in calls
-        if call.is_current and not call.is_setting and application.is_for_this_test(call.module)
+        if call.is_current
+        and (not call.is_setting or call.module.__name__ in application.set_up_by_conftest)
+        and application.is_for_this_test(call.module)
     )
     before = set(sys.modules)
     stores = _live_stores()
@@ -139,32 +146,79 @@ def _imports_of(namespace: Mapping[str, Any]) -> frozenset[str]:
     return _imported_on_load(_file(namespace), namespace.get("__package__") or "")
 
 
-def _imported_by_call(function: Any) -> set[str]:
-    """What calling ``function`` imports, itself or through the project's functions it uses.
+@functools.cache
+def _names_in(code: CodeType) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """The modules that running ``code`` imports, the globals it uses, and the attributes it can read.
 
     ``"a.b.c"`` counts as ``a``, ``a.b`` and ``a.b.c``, for ``monkeypatch.setattr("a.b.c", ...)``.
     """
+    imported: set[str] = set()
+    used: set[str] = set()
+    attributes = set(code.co_names)
+    for const in code.co_consts:
+        if inspect.iscode(const):
+            of_const = _names_in(const)
+            imported |= of_const[0]
+            used |= of_const[1]
+            attributes |= of_const[2]
+        elif isinstance(const, str) and "." in const:
+            imported.update(accumulate(const.split("."), "{}.{}".format))
+    for instruction in dis.get_instructions(code):
+        if instruction.opname == "IMPORT_NAME":
+            imported.add(instruction.argval)
+        elif instruction.opname == "LOAD_GLOBAL":
+            used.add(instruction.argval)
+    return frozenset(imported), frozenset(used), frozenset(attributes)
+
+
+# What a method or property found on a class wraps its function in.
+_WRAPPERS: dict[type, str] = {
+    MethodType: "__func__",
+    classmethod: "__func__",
+    staticmethod: "__func__",
+    property: "fget",
+    functools.cached_property: "func",
+}
+
+
+def _imported_by_call(function: Any) -> set[str]:
+    """What calling ``function`` imports, itself or through the project's code it uses.
+
+    That code is the functions it names, those it reads from a module it names
+    or imports, and every method of a class it names, itself or by an instance.
+    """
     names: set[str] = set()
-    seen: set[CodeType] = set()
-    function = inspect.unwrap(function)
-    pending = [(function.__code__, function.__globals__)] if inspect.isfunction(function) else []
+    seen: set[object] = set()
+    pending: list[tuple[Any, frozenset[str]]] = [(function, frozenset())]
     while pending:
-        code, namespace = pending.pop()
-        if code in seen:
-            continue
-        seen.add(code)
-        for const in code.co_consts:
-            if inspect.iscode(const):
-                pending.append((const, namespace))
-            elif isinstance(const, str) and "." in const:
-                names.update(accumulate(const.split("."), "{}.{}".format))
-        for instruction in dis.get_instructions(code):
-            if instruction.opname == "IMPORT_NAME":
-                names.add(instruction.argval)
-            elif instruction.opname == "LOAD_GLOBAL":
-                used = namespace.get(instruction.argval)
-                if inspect.isfunction(used) and _is_own(used.__module__, used.__code__.co_filename):
-                    pending.append((used.__code__, used.__globals__))
+        used, attributes = pending.pop()
+        if type(used) in _WRAPPERS:
+            used = getattr(used, _WRAPPERS[type(used)])
+        kind = type(used)
+        if issubclass(kind, ModuleType):
+            if (id(used), attributes) not in seen and _is_own(used.__name__, _file(vars(used))):
+                seen.add((id(used), attributes))
+                pending += [(vars(used).get(name), attributes) for name in attributes]
+        elif kind is FunctionType:
+            used = inspect.unwrap(used)
+            code = getattr(used, "__code__", None)
+            if (
+                code is None
+                or code in seen
+                or (seen and not _is_own(used.__module__, code.co_filename))
+            ):
+                continue
+            seen.add(code)
+            imported, used_globals, attributes = _names_in(code)
+            names |= imported
+            values = [*map(used.__globals__.get, used_globals), *map(sys.modules.get, imported)]
+            pending += [(value, attributes) for value in values]
+        else:
+            cls = used if issubclass(kind, type) else kind
+            home = sys.modules.get(cls.__module__)
+            if id(cls) not in seen and home and _is_own(home.__name__, _file(vars(home))):
+                seen.add(id(cls))
+                pending += [(m, frozenset()) for base in cls.__mro__ for m in vars(base).values()]
     return names
 
 
@@ -178,6 +232,7 @@ class _Application:
         imported_by_fixture: Mapping[Any, set[str]],
     ) -> None:
         self.packages: set[str | None] = set()
+        self.set_up_by_conftest: set[str] = set()
         self._request = request
         self._test_files = test_files
         self._imported_by_fixture = imported_by_fixture
@@ -195,16 +250,51 @@ class _Application:
             return Path(file).parent in self._request.path.parents
         return module is self._test_module or file not in self._test_files
 
-    def set_aside(self) -> dict[str, ModuleType]:
-        """Unload the application, unless the test has objects of it, and return its modules."""
+    def set_aside(self, registering: Collection[str]) -> dict[str, ModuleType]:
+        """Unload the application, unless the test has objects of it, and return its modules.
+
+        ``registering`` names the modules that registered a listener on import.
+        """
         loaded = self._loaded_modules()
-        if (
-            self._is_held_by_test(loaded)
-            or self._adds_tables_to_a_lasting_model_base(loaded)
-            or not self._can_import_again(loaded)
-        ):
+        if self._is_held_by_test(loaded):
             return {}
+        lasting = self._imported_by_conftest(loaded, registering)
+        if not lasting.isdisjoint(registering):
+            return {}
+        loaded = [name for name in loaded if name not in lasting]
+        if self._adds_tables_to_a_lasting_model_base(loaded) or not self._can_import_again(loaded):
+            return {}
+        self.set_up_by_conftest = lasting
         return _unload(loaded)
+
+    def _imported_by_conftest(
+        self, loaded: Collection[str], registering: Collection[str]
+    ) -> set[str]:
+        """The modules that a conftest.py of the test imported as pytest started.
+
+        Left out are those whose import registers a listener: a test that wants
+        to see it run gets a new copy. The packages around a module and what it
+        imports itself belong to it, so one of them can register a listener.
+        """
+        names: set[str] = set()
+        for plugin in filter(self.is_for_this_test, self._plugins):
+            names |= _imports_of(vars(plugin))
+            names = names.union(
+                *(_imported_by_call(getattr(plugin, h, None)) for h in _START_HOOKS)
+            )
+        imports = {
+            name: _imports_of(vars(sys.modules[name])).intersection(loaded) for name in loaded
+        }
+        lead_to_a_listener = set(registering)
+        while more := {n for n in loaded if imports[n] & lead_to_a_listener} - lead_to_a_listener:
+            lead_to_a_listener |= more
+        found: set[str] = set()
+        pending = names.intersection(loaded) - lead_to_a_listener
+        while pending:
+            found |= pending
+            parents = {name.rpartition(".")[0] for name in pending}.intersection(loaded)
+            pending = parents.union(*(imports[name] for name in pending)) - found
+        return found
 
     def unload_since(self, before: set[str]) -> None:
         """Unload the application's modules that are not in ``before``."""

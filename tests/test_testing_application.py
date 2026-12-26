@@ -137,6 +137,23 @@ _SCENARIO_TEST_WITH_TOP_LEVEL_IMPORTS = """
 """
 
 
+# What a session fixture calls to get a client: the application is imported there.
+_LAZY_CLIENTS = """
+    from fastapi.testclient import TestClient
+
+
+    def make_client():
+        from shop.main import app
+
+        return TestClient(app)
+
+
+    class Shop:
+        def __init__(self):
+            self.http = make_client()
+"""
+
+
 @pytest.fixture
 def project(pytester: pytest.Pytester):
     """Write the application and the given files; the returned function runs pytest there."""
@@ -231,8 +248,35 @@ def test_an_import_at_the_top_of_a_test_file_works_beside_scenario_tests(project
                     return the_client
             """,
         },
+        {
+            "tests/clients.py": _LAZY_CLIENTS,
+            "tests/conftest.py": """
+                import clients
+                import pytest
+
+
+                @pytest.fixture(scope="session")
+                def client():
+                    return clients.make_client()
+            """,
+            "tests/test_a_loads_the_application_first.py": "import shop.main",
+        },
+        {
+            "tests/clients.py": _LAZY_CLIENTS,
+            "tests/conftest.py": """
+                import pytest
+
+
+                @pytest.fixture(scope="session")
+                def client():
+                    from clients import Shop
+
+                    return Shop().http
+            """,
+            "tests/test_a_loads_the_application_first.py": "import shop.main",
+        },
     ],
-    ids=["conftest", "earlier-fixture", "helper"],
+    ids=["conftest", "earlier-fixture", "helper", "function-of-a-helper", "class-of-a-helper"],
 )
 def test_modulith_app_keeps_the_listeners_of_an_application_the_test_already_has(
     project, files
@@ -293,6 +337,140 @@ def test_modulith_app_keeps_what_an_earlier_fixture_patched(project) -> None:
                     scenario.call(create_order).expect_event(PaymentReceived).within(seconds=20)
 
                     assert charged == ["ord-1"]
+            """,
+        }
+    )
+
+    result.assert_outcomes(passed=1)
+
+
+_SETTINGS = {
+    "shop/settings.py": """
+        from modulith import configure
+
+
+        class Settings:
+            database_url = "postgresql://production/shop"
+
+
+        settings = Settings()
+        configure(worker_port_base=9100)
+    """,
+    "shop/orders/__init__.py": f"""
+from shop.settings import settings
+{dedent(_PROJECT["shop/orders/__init__.py"])}
+
+def database():
+    return settings.database_url
+""",
+    "tests/test_orders.py": """
+        import pytest
+
+
+        @pytest.mark.parametrize("attempt", [1, 2])
+        def test_the_first_order_is_paid_in_the_test_database(scenario, attempt):
+            import shop.settings
+            from modulith.runtime import _runtime
+            from shop.events import PaymentReceived
+            from shop.orders import create_order, database
+
+            payment = scenario.call(create_order).expect_event(PaymentReceived).within(seconds=20)
+
+            assert payment == PaymentReceived("ord-1")
+            assert database() == shop.settings.settings.database_url == "sqlite:///test.db"
+            assert _runtime.config.worker_port_base == 9100
+    """,
+}
+
+
+@pytest.mark.parametrize(
+    "conftest",
+    [
+        """
+        from shop.settings import settings
+        settings.database_url = "sqlite:///test.db"
+        """,
+        """
+        def pytest_configure(config):
+            from shop.settings import settings
+            settings.database_url = "sqlite:///test.db"
+        """,
+        """
+        import helpers
+
+        def pytest_sessionstart(session):
+            helpers.use_the_test_database()
+        """,
+    ],
+    ids=["top", "pytest_configure", "helper"],
+)
+def test_settings_that_conftest_changes_apply_to_a_fresh_application(project, conftest) -> None:
+    result = project(
+        {
+            **_SETTINGS,
+            "tests/conftest.py": conftest,
+            "tests/helpers.py": """
+                def use_the_test_database():
+                    from shop.settings import settings
+                    settings.database_url = "sqlite:///test.db"
+            """,
+        }
+    )
+
+    result.assert_outcomes(passed=2)
+
+
+def test_settings_that_conftest_changes_apply_when_the_package_imports_its_modules(project) -> None:
+    """``import shop.settings`` in conftest.py then loads the listeners as well, and the
+    settings are an attribute of that copy of the package: the tests share all of it."""
+    result = project(
+        {
+            **_SETTINGS,
+            "shop/__init__.py": "from shop import orders, payments",
+            "tests/conftest.py": """
+                from shop.settings import settings
+                settings.database_url = "sqlite:///test.db"
+            """,
+            "tests/test_orders.py": """
+                def test_an_order_is_paid_in_the_test_database(scenario):
+                    import shop.settings
+                    from shop.events import PaymentReceived
+                    from shop.orders import create_order, database
+
+                    scenario.call(create_order).expect_event(PaymentReceived).within(seconds=20)
+
+                    assert database() == shop.settings.settings.database_url == "sqlite:///test.db"
+            """,
+        }
+    )
+
+    result.assert_outcomes(passed=1)
+
+
+def test_an_event_made_by_conftest_reaches_the_listeners_of_a_fresh_application(project) -> None:
+    result = project(
+        {
+            "tests/factories.py": """
+                from shop.events import OrderCreated
+
+
+                def order():
+                    return OrderCreated("ord-7")
+            """,
+            "tests/conftest.py": """
+                from factories import order
+
+
+                def pytest_configure(config):
+                    config.make_order = order
+            """,
+            "tests/test_payments.py": """
+                def test_the_order_is_paid(request, scenario):
+                    import shop.payments
+                    from shop.events import PaymentReceived
+
+                    order = request.config.make_order()
+                    scenario.publish(order).expect_event(PaymentReceived).within(seconds=20)
             """,
         }
     )

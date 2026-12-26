@@ -1319,6 +1319,12 @@ module-level state carries over from one to the next. The `configure()` values
 that copy set at import do not apply under `modulith_app` and `scenario`, which
 start every test with an unconfigured runtime.
 
+Settings that `conftest.py` changes when pytest starts (`from myapp.settings import
+settings` and `settings.database_url = ...` at its top or in `pytest_configure`)
+apply to the fresh copies too. A module that leads to a listener is not kept that
+way, so a change to the app object, such as `app.dependency_overrides`, belongs in
+a fixture that the test uses.
+
 `.within()` is the terminal step: it fires the trigger, then polls the captured
 events for a match, raising `AssertionError` on a miss (never a bare
 `TimeoutError`). The time modulith needs to start is not counted. The failure
