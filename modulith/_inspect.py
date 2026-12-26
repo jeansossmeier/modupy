@@ -53,7 +53,6 @@ import os
 import sys
 import threading
 from collections.abc import Iterable, Iterator
-from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -520,9 +519,6 @@ def _report_app_differences(
     seconds: float = _APP_CHECK_SECONDS,
 ) -> None:
     """``_warn_about_app_differences``, bounded and never fatal."""
-    # Not part of the app's import: a busy machine can take seconds for it.
-    with suppress(ImportError):  # which the check reports
-        import fastapi  # noqa: F401
     watchdog = threading.Timer(seconds, _skip_slow_check, (app_module, seconds))
     watchdog.daemon = True
     try:

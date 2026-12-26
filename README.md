@@ -384,9 +384,10 @@ $ curl -s localhost:8000/inventory/ord-1
 ### Install
 
 ```bash
-pip install 'modupy[fastapi,cli]'   # or: uv add 'modupy[fastapi,cli]'
+pip install 'modupy[fastapi,cli]'
 ```
 
+In a uv project, run `uv add 'modupy[fastapi,cli]'`.
 `fastapi` brings FastAPI and uvicorn, and `cli` adds the `modulith` command.
 The other extras are `postgres` (the durable outbox), `redis` and `database` (brokers for more than one machine), `otel` (tracing), `test` (what the pytest fixtures use) and `all`.
 The core alone, `pip install modupy`, has one dependency: `pluggy`.

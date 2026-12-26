@@ -219,8 +219,7 @@ async def test_a_dead_connection_does_not_hold_up_the_shutdown(
     if engine.dialect.driver == "asyncpg":  # the engine's pool and the lock pool
         assert len(dropped) == 2
         assert all("by dropping them: the database did not answer" in line for line in dropped)
-        password = direct.url.password
-        assert password is not None and f":{password}@" not in caplog.text
+        assert all("//***@127.0.0.1:" in line for line in dropped)
     else:
         assert dropped == []
 

@@ -19,6 +19,7 @@ import sys
 import textwrap
 import time
 from collections.abc import AsyncIterator, Callable, MutableMapping
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
@@ -1834,6 +1835,12 @@ async def test_the_access_line_names_the_worker_that_answered(
             capsys.readouterr()
             for path in ("/orders/fast?token=hunter2", "/orders/fast", "/stock/x", "/nothing"):
                 await c.get(path)
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(
+                b"POST /orders/fast HTTP/1.1\r\nHost: x\r\nContent-Length: 11534336\r\n\r\n"
+            )
+            assert b" 413 " in await reader.readline()
+            writer.close()
     finally:
         restart.set()
         await serving
@@ -1851,6 +1858,8 @@ async def test_the_access_line_names_the_worker_that_answered(
         '"GET /stock/x HTTP/1.1" 502 Bad Gateway (stock did not answer)',
         '"GET /nothing HTTP/1.1" 404 Not Found',
     ]
+    refused = f'"POST /orders/fast HTTP/1.1" 413 {HTTPStatus(413).phrase}'  # by the proxy itself
+    assert [line.partition(" - ")[2] for line in lines if "POST" in line] == [refused]
 
 
 async def _reachable(client: httpx.AsyncClient) -> None:

@@ -138,6 +138,29 @@ def test_an_app_argument_without_an_attribute_is_refused(command: str, monkeypat
     )
 
 
+@pytest.mark.parametrize("command", ["dev", "run"])
+@pytest.mark.parametrize(
+    ("given", "meant"),
+    [
+        ("myapp/main.py", "myapp.main:app"),
+        ("./myapp/main.py:api", "myapp.main:api"),
+        ("myapp\\main.py", "myapp.main:app"),
+        ("main.py", "main:app"),
+    ],
+)
+def test_a_file_as_the_app_argument_is_answered_with_its_module(
+    command: str, given: str, meant: str, monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "main.py").touch()
+
+    result = runner.invoke(app, [command, given])
+
+    assert result.exit_code == 1
+    assert result.stderr.endswith(f"expected 'package.module:app', such as {meant}\n")
+
+
 @pytest.mark.parametrize(
     "argv",
     [

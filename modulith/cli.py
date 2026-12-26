@@ -805,11 +805,15 @@ def _configure_cli_logging(log_level: str) -> str:
 def _validate_app_module(app_module: str) -> None:
     """Reject an app module uvicorn cannot import, before its reloader waits on it forever."""
     module, _, attribute = app_module.strip().partition(":")
-    if module and attribute:
+    is_path = "/" in module or "\\" in module or (module.endswith(".py") and Path(module).is_file())
+    if is_path:
+        module = re.sub(r"[/\\]+", ".", module.removesuffix(".py")).strip(".")
+    elif module and attribute:
         return
     example = ""
     if module:
-        example = f", such as {module if '.' in module else f'{module}.main'}:app"
+        named = module if is_path or "." in module else f"{module}.main"
+        example = f", such as {named}:{attribute or 'app'}"
     _fail(f"invalid app module {app_module!r}: expected 'package.module:app'{example}")
 
 
@@ -2384,12 +2388,13 @@ def _against_baseline(baseline: Path, violations: list[Violation]) -> tuple[list
     if not baseline.exists():
         typer.echo(f"note: baseline {baseline} not found: nothing is grandfathered", err=True)
     elif recorded.list_format:
-        unrecordable = (
-            f", which could not record {result.unrecordable} of the violations found now; "
-            "they are accepted"
-            if result.unrecordable
-            else ""
-        )
+        unrecordable = ""
+        if result.unrecordable:
+            rules = ", ".join(sorted({violation.rule for violation in result.unrecordable}))
+            unrecordable = (
+                f", which could not record {len(result.unrecordable)} of the violations found "
+                f"now ({rules}); they are accepted, and `modulith verify` lists them"
+            )
         typer.echo(
             f"note: {baseline} was written by an earlier version of modupy{unrecordable}. "
             f"Once this command passes, run `{rewrite}` to rewrite it",

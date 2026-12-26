@@ -1359,6 +1359,16 @@ def test_a_baseline_accepts_a_change_and_catches_the_next_one(shop) -> None:
     assert "gained `country`" in _breaking(shop.run("verify", "--mode=ratchet"))
 
 
+def test_a_baseline_older_than_the_record_accepts_no_change(shop, tmp_path: Path) -> None:
+    """0.13.2 had no such rule, but the record it breaks was committed since."""
+    (tmp_path / ".modulith-baseline.json").write_text("[]\n")
+    shop.record(_placed("order_id: str\n"))
+    shop.release(_placed("order_id: str\ncurrency: str\n"))
+
+    assert "gained `currency`" in _breaking(shop.run("verify", "--mode=ratchet"))
+    assert shop.run("doctor").exit_code == 1
+
+
 def test_disabling_the_rule_silences_it(shop, tmp_path: Path) -> None:
     shop.record(_placed("order_id: str\n"))
     (tmp_path / "pyproject.toml").write_text(

@@ -654,6 +654,20 @@ def test_listener_registration_reports_a_listener_file_nothing_imports(make_fake
     assert "Add `from fakeapp.shipping import handlers as handlers" in check.details[0]
 
 
+def test_a_baseline_of_an_earlier_version_does_not_hide_a_listener_file_nothing_imports(
+    make_fake_app, tmp_path: Path
+) -> None:
+    """0.13.2 could not see such a file, so nobody accepted that it never runs."""
+    make_fake_app({"shipping": ""}, extra_files={"shipping/handlers.py": _LISTENER_FILE})
+    (tmp_path / ".modulith-baseline.json").write_text("[]\n")
+    configure(package="fakeapp")
+
+    check = _check(run_doctor(), "listener registration")
+
+    assert (check.status, check.summary) == ("warn", "1 issue(s)")
+    assert "nothing imports fakeapp/shipping/handlers.py" in check.details[0]
+
+
 @pytest.mark.parametrize(
     ("shipping", "extra_files"),
     [

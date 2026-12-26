@@ -121,6 +121,7 @@ except ImportError as exc:  # pragma: no cover — exercised in a subprocess tes
 
 from modulith import EventPublication
 from modulith._claims import BROKER_ROUTE_LISTENER_PREFIX, LockConnectionTimeout
+from modulith._error_text import masked_url
 from modulith.builtin import outbox
 from modulith.builtin.outbox import (
     _bound_session,
@@ -524,7 +525,7 @@ async def _close_engine(engine: AsyncEngine) -> None:
         logger.warning(
             "closed the outbox's connections to %s by dropping them: the database did not "
             "answer within %gs",
-            engine.url.render_as_string(hide_password=True),
+            masked_url(engine.url),
             _CLOSE_TIMEOUT_S,
         )
 

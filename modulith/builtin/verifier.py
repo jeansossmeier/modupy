@@ -1336,7 +1336,7 @@ class BaselineComparison(NamedTuple):
     new: list[Violation]
     grandfathered: int
     gone: int  # recorded violations that no longer occur
-    unrecordable: int  # accepted because the list format could not hold them
+    unrecordable: list[Violation]  # accepted because the list format could not hold them
 
 
 def _normalize_location(location: str | None) -> str:
@@ -1439,7 +1439,8 @@ def compare_with_baseline(
     A list-format baseline is matched by the message its writer gave each
     statement. When none of the messages it may have had is recorded — some of
     its names were fixed — a recorded violation of the same rule in the same
-    file that no longer occurs stands in for it.
+    file that no longer occurs stands in for it. A change of an event's schema
+    is always new to it: the committed record it breaks is the younger file.
     """
     list_format = isinstance(baseline, Baseline) and baseline.list_format
     recorded: dict[tuple[str, str, str], list[BaselineEntry]] = defaultdict(list)
@@ -1479,12 +1480,15 @@ def compare_with_baseline(
         )
 
     reported: dict[int, Violation] = {}
-    unrecordable = 0
+    unrecordable: list[Violation] = []
     for index in sorted(range(len(violations)), key=moved):
         violation = violations[index]
         if list_format:
             if not candidates[index]:
-                unrecordable += 1
+                if violation.rule == "event-schema":
+                    reported[index] = violation
+                else:
+                    unrecordable.append(violation)
             elif not any(admitted(index, key) for key in candidates[index]):
                 reported[index] = violation
             continue
@@ -1509,7 +1513,7 @@ def compare_with_baseline(
         stood_in = set()
         for index, violation in sorted(reported.items()):
             file = _normalize_location(violation.location)
-            if not isinstance(violation, _Finding) or not file:
+            if not isinstance(violation, _Finding) or not file or not candidates[index]:
                 continue
             statement = (file, candidates[index][0])
             if statement not in stood_in and spare[violation.rule, file] > 0:
@@ -1525,7 +1529,7 @@ def compare_with_baseline(
         )
     return BaselineComparison(
         new=[reported[index] for index in sorted(reported)],
-        grandfathered=len(violations) - len(reported) - unrecordable,
+        grandfathered=len(violations) - len(reported) - len(unrecordable),
         gone=gone,
         unrecordable=unrecordable,
     )

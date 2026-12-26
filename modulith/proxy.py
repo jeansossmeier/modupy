@@ -761,6 +761,7 @@ def create_proxy_app(
         query_string = request.scope.get("query_string", b"")
 
         def too_large() -> JSONResponse:
+            answered_by.set("")
             logger.warning(
                 "refused %s %s with 413: the request body is over the proxy's limit of "
                 "%d bytes; set MODULITH_PROXY_MAX_BODY_BYTES to raise it",

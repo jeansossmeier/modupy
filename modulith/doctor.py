@@ -38,7 +38,7 @@ import traceback
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
 from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
@@ -606,12 +606,18 @@ def _violation_lines(violations: list[Violation]) -> list[str]:
 
 
 def _violations(rt: Runtime, rules: set[str], baseline_path: Path) -> list[Violation]:
-    """The violations of *rules* that the baseline does not cover."""
-    from .builtin.verifier import collect_violations, filter_against_baseline, load_baseline
+    """The violations of *rules* that the baseline does not cover.
+
+    Those that an earlier version's baseline could not hold are warnings: the
+    ratchet accepts them, but nobody ever did.
+    """
+    from .builtin.verifier import collect_violations, compare_with_baseline, load_baseline
 
     found = [v for v in collect_violations(rt.modules, rt.plugin_manager) if v.rule in rules]
     if found and baseline_path.exists():
-        found = filter_against_baseline(found, load_baseline(baseline_path))
+        compared = compare_with_baseline(found, load_baseline(baseline_path))
+        unseen = [replace(v, severity=ViolationSeverity.WARNING) for v in compared.unrecordable]
+        found = compared.new + unseen
     return found
 
 
