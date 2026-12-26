@@ -2618,6 +2618,13 @@ def k8s_manifest(
             f"the pyproject.toml in the image: {', '.join(left)}",
             err=True,
         )
+    if unset := k8s.settings_of_this_shell(cfg):
+        typer.echo(
+            f"note: {', '.join(unset)} is set in this shell, not in pyproject.toml, so the manifest "
+            "leaves it out. If the pods need it, set it in pyproject.toml or in the "
+            f"{k8s.env_secret(cfg.package or '')} Secret",
+            err=True,
+        )
     if str(output) == "-":
         typer.echo(manifest, nl=False)
     else:

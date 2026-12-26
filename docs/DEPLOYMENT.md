@@ -1335,12 +1335,13 @@ the requests still open 20 s after the signal to stop (see
 The manifest sets module, package, topology, broker, and
 `MODULITH_CONTRACTS_MODULE` explicitly, and `MODULITH_OUTBOX`,
 `MODULITH_SUBSCRIPTION_SOURCE`, `MODULITH_PRODUCTION`, `MODULITH_OBSERVABILITY`,
-`MODULITH_VERIFY_MANIFESTS` and `MODULITH_STRICT_BOUNDARIES` when you set them,
-in `pyproject.toml` or in the environment you run the generator in. It emits
-only database broker options
+`MODULITH_VERIFY_MANIFESTS` and `MODULITH_STRICT_BOUNDARIES` when
+`pyproject.toml` sets them to something other than their default. One that only
+the environment you run the generator in sets is left out, and the command says
+so. It emits only database broker options
 with a supported `MODULITH_BROKER_*` contract and Redis options with their
 established `MODULITH_STREAM_PREFIX` and `MODULITH_STREAM_MAXLEN` names, from
-either place too. A setting with no environment variable (`outbox_options`,
+`pyproject.toml` or that environment. A setting with no environment variable (`outbox_options`,
 `subscriptions`, any other broker option) cannot be carried: the command names it
 on stderr and in the manifest's first comment, without its value, and the image
 must hold the `pyproject.toml` that sets it.
@@ -1357,7 +1358,12 @@ commands. Each container also references a `<package>-env` Secret via `envFrom`
 for additional variables. The reference is `optional: true`, so applying the
 manifest never requires the Secret, but whenever `outbox` is not `memory` it
 must carry `MODULITH_OUTBOX_URL`, the business database's async SQLAlchemy URL
-(unless the image's `[tool.modulith]` already sets `outbox_url`). A pod with a
+(unless the image's `[tool.modulith]` already sets `outbox_url`). In Kubernetes a
+variable the manifest lists under `env` wins over the same one in this Secret,
+and the Secret wins over the `pyproject.toml` in the image. So
+`MODULITH_OUTBOX=postgres` in the Secret turns the outbox on for a project whose
+`pyproject.toml` has `outbox = "memory"`, but it cannot change a setting that the
+manifest carries: edit `pyproject.toml` and generate again. A pod with a
 durable outbox and no store refuses to start:
 
 ```bash

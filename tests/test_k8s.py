@@ -176,6 +176,24 @@ def test_render_manifests_carries_every_setting_that_changes_what_a_pod_does() -
     assert "hunter2" not in text
 
 
+def test_render_manifests_leaves_a_setting_at_its_default_to_the_env_secret() -> None:
+    """A variable in the manifest beats the Secret, where production turns the outbox on."""
+    settings = {
+        "outbox": "memory",
+        "subscription_source": "manifest",
+        "production": False,
+        "verify_manifests": True,
+        "strict_boundaries": False,
+    }
+    cfg = _cfg(**settings, explicit_keys=frozenset(settings))
+
+    text = render_manifests(cfg, _two_module_specs(), image="shop:dev")
+
+    assert not {f"MODULITH_{name.upper()}" for name in settings} & set(_container_env(text))
+    header = " ".join(text.split("\n---\n", 1)[0].replace("\n#", " ").split())
+    assert "wins over the same variable in this Secret" in header
+
+
 def test_render_manifests_leaves_settings_nobody_set_to_the_pod() -> None:
     env = _container_env(render_manifests(_cfg(), _two_module_specs(), image="shop:dev"))
 
@@ -701,21 +719,44 @@ def test_k8s_manifest_cli_stdout_output_starts_with_comment_and_has_ingress(
     assert "kind: Ingress" in result.output
 
 
-def test_k8s_manifest_cli_carries_an_outbox_configured_in_the_environment(
-    make_fake_app, monkeypatch, tmp_path
+@pytest.mark.parametrize(
+    ("file", "shell", "written"),
+    [("", "postgres", None), ('outbox = "postgres"\n', "memory", "postgres")],
+    ids=["set in the shell only", "overridden in the shell"],
+)
+def test_k8s_manifest_cli_names_a_setting_that_only_this_shell_holds(
+    make_fake_app, monkeypatch, tmp_path, file, shell, written
 ):
     make_fake_app({"orders": ""})
-    (tmp_path / "pyproject.toml").write_text('[tool.modulith]\npackage = "fakeapp"\n')
+    (tmp_path / "pyproject.toml").write_text(f'[tool.modulith]\npackage = "fakeapp"\n{file}')
     monkeypatch.setenv("MODULITH_BROKER", "database")
     monkeypatch.setenv("MODULITH_BROKER_URL", "postgresql+asyncpg://shop:hunter2@db/broker")
-    monkeypatch.setenv("MODULITH_OUTBOX", "postgres")
+    monkeypatch.setenv("MODULITH_OUTBOX", shell)
     monkeypatch.setenv("MODULITH_OUTBOX_URL", "postgresql+asyncpg://shop:hunter3@db/shop")
 
     result = runner.invoke(app, ["k8s-manifest", "--output", "-"])
 
     assert result.exit_code == 0, result.output
-    assert _container_env(result.stdout)["MODULITH_OUTBOX"] == "postgres"
+    assert _container_env(result.stdout).get("MODULITH_OUTBOX") == written
+    (note,) = [line for line in result.stderr.splitlines() if "MODULITH_OUTBOX" in line]
+    assert "pyproject.toml" in note
+    assert "fakeapp-env" in note
     assert "hunter" not in result.output
+
+
+def test_k8s_manifest_cli_says_nothing_of_a_shell_that_agrees_with_the_file(
+    make_fake_app, monkeypatch, tmp_path
+):
+    make_fake_app({"orders": ""})
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "database"\nstrict_boundaries = true\n'
+    )
+    monkeypatch.setenv("MODULITH_STRICT_BOUNDARIES", "true")
+
+    result = runner.invoke(app, ["k8s-manifest", "--output", "-"])
+
+    assert _container_env(result.stdout)["MODULITH_STRICT_BOUNDARIES"] == "true"
+    assert "MODULITH_STRICT_BOUNDARIES" not in result.stderr
 
 
 def test_k8s_manifest_cli_says_which_settings_the_image_must_hold(
