@@ -530,6 +530,7 @@ def _report_app_differences(
 def _skip_slow_check(app_module: str, seconds: float) -> None:
     """Give up on an app import that is still going; the report is written."""
     _warn_unchecked(app_module, f"its import took over {seconds:g} s")
+    sys.stdout.flush()
     sys.stderr.flush()
     os._exit(0)
 

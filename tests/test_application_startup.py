@@ -684,6 +684,42 @@ def test_configure_in_a_module_says_where_to_put_it(run_app: RunApp) -> None:
     assert "at the top of the application package's __init__.py" in output, output
 
 
+def test_an_inspection_is_heard_out_by_a_terminal_that_is_slow(run_app: RunApp) -> None:
+    output = run_app(
+        {
+            **_CONFIGURED,
+            "shop/payments/__init__.py": """
+                for number in range(4):
+                    print("line", number)
+                print("the last one", end="")
+            """,
+            "main.py": """
+                import time
+
+                import typer
+
+                from modulith import cli
+
+                echo = typer.echo
+
+                def slow_echo(message, **options):
+                    time.sleep(0.7)
+                    echo(message, **options)
+
+                typer.echo = slow_echo
+                cli._inspect_application(
+                    "shop", app_module="shop.main:app", log_level="error",
+                    verify_warn=False, isolate=None,
+                )
+                echo("returned", err=True)
+            """,
+        },
+    )
+    said, _, after = output.partition("returned")
+    assert "line 3" in said and "the last one" in said, output
+    assert not after.strip(), output
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="needs process groups")
 @pytest.mark.parametrize("where", ["shop/__init__.py", "shop/main.py"])
 def test_an_import_that_leaves_a_process_running_does_not_hold_the_inspection_up(
