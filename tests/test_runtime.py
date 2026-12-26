@@ -1290,9 +1290,9 @@ async def test_a_failed_listener_is_logged_with_its_exception_type(
 def test_configure_refuses_an_unknown_key_at_the_call() -> None:
     """It was recorded, and raised only by the first publish or bootstrap."""
     with pytest.raises(ConfigurationError, match=r"\['brokr'\].*Did you mean: 'brokr' -> 'broker'"):
-        configure(package="keytest", brokr="redis-streams")
+        configure(package="keytest", brokr="redis-streams")  # type: ignore[call-arg]
     with pytest.raises(ConfigurationError, match="'disable_plugin' -> 'disable_plugins'"):
-        configure(disable_plugin=["modulith.builtin.docs"])
+        configure(disable_plugin=["modulith.builtin.docs"])  # type: ignore[call-arg]
 
     assert _runtime._config_overrides == {}
     configure(package="keytest", auto_discover=False)
