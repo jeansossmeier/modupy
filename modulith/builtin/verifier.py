@@ -966,6 +966,7 @@ def _check_data_ownership(
         subject: str,
         location: str | None = None,
         *,
+        advice: str = "",
         former: str | None = None,
         known: bool = True,
     ) -> None:
@@ -974,6 +975,7 @@ def _check_data_ownership(
                 module,
                 rule="data-ownership",
                 message=message,
+                advice=advice,
                 subjects=[subject],
                 severity=ViolationSeverity.WARNING,
                 location=location,
@@ -992,8 +994,15 @@ def _check_data_ownership(
                 f"modules: {names}. Exactly one module may own a table — "
                 f"resolve the manifest conflict."
             )
+            advice = (
+                "If each has a table of that name in a schema of its own, write the schema in "
+                f"both entries, as in '{module.name}.{claim.entry}'."
+                if "." not in claim.entry
+                else ""
+            )
             known = claim.entry in rivals.values()
-            warn(message, f"{claim.entry} (also declared by {names})", known=known)
+            subject = f"{claim.entry} (also declared by {names})"
+            warn(message, subject, advice=advice, known=known)
 
     for file in scan_module(module).files:
         for table in file.tables:
