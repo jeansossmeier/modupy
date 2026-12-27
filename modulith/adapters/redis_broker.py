@@ -385,8 +385,7 @@ def _drop_connections(client: Any) -> None:
 
     redis-py and asyncio close a connection through its loop, and one left to the
     garbage collector costs a ResourceWarning. So the sockets are closed here,
-    through attributes that redis-py and asyncio keep private. A loop that is
-    stopped and not closed frees its transports itself if it runs again.
+    through attributes that redis-py and asyncio keep private.
     """
     pool = client.connection_pool
     for connection in (*pool._available_connections, *pool._in_use_connections):
@@ -396,8 +395,12 @@ def _drop_connections(client: Any) -> None:
         connection._reader = connection._writer = None
         transport = writer.transport
         sock = transport.get_extra_info("socket")
+        ready = getattr(writer._loop, "_ready", ())
+        waiting = len(ready)
         with contextlib.suppress(Exception):  # a closed loop refuses the last step
             transport.abort()
+        while len(ready) > waiting:  # a stopped loop took it, and may never run it
+            ready.pop()._run()
         if sock is not None:
             with contextlib.suppress(OSError):  # such as one the server already closed
                 sock.shutdown(socket.SHUT_RDWR)
@@ -409,22 +412,26 @@ def _drop_connections(client: Any) -> None:
 
 async def _close_clients(loop: asyncio.AbstractEventLoop | None, clients: _Clients) -> None:
     """Close the clients of ``loop``, on it while it runs."""
-    for client in clients:
-        if loop is asyncio.get_running_loop():
+
+    async def close() -> None:
+        for client in clients:
             await client.aclose()
-            continue
-        if loop is not None and loop.is_running():
-            closing = asyncio.run_coroutine_threadsafe(client.aclose(), loop)
-            done, _ = await asyncio.wait({asyncio.wrap_future(closing)}, timeout=_CLOSE_TIMEOUT_S)
-            if done:
-                closing.result()
-                continue
+
+    if loop is asyncio.get_running_loop():
+        await close()
+    elif loop is not None and loop.is_running():
+        closing = asyncio.run_coroutine_threadsafe(close(), loop)
+        done, _ = await asyncio.wait({asyncio.wrap_future(closing)}, timeout=_CLOSE_TIMEOUT_S)
+        if done:
+            closing.result()
+        else:
             logger.warning(
                 "an event loop did not close its Redis connections within %gs; they end with "
                 "the process",
                 _CLOSE_TIMEOUT_S,
             )
-        elif loop is not None:
+    elif loop is not None:
+        for client in clients:
             _drop_connections(client)
 
 
