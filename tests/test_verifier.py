@@ -477,7 +477,7 @@ def test_one_run_parses_each_file_and_looks_each_package_up_once(
     parse, look_up = _source._parse, _source._package_portions
 
     def parsing(source: bytes, path: Path) -> ast.Module:
-        parsed.append(path.name)
+        parsed.append(f"{path.parent.name}/{path.name}")
         return parse(source, path)
 
     def looking_up(package: str) -> list[Path]:
@@ -490,7 +490,12 @@ def test_one_run_parses_each_file_and_looks_each_package_up_once(
     first = verifier.collect_violations(modules, _BUILTINS)
 
     assert [v.rule for v in first] == ["no-cyclic-dependency"]
-    assert sorted(parsed) == ["__init__.py", "__init__.py", "api.py"]
+    assert sorted(parsed) == [
+        "fakeapp/__init__.py",
+        "orders/__init__.py",
+        "orders/api.py",
+        "payments/__init__.py",
+    ]
     assert looked_up.count("fakeapp.payments") == 1
 
     # Nothing outlives the run: the next one reads the files as they are then.
