@@ -111,7 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Ctrl-C and SIGTERM end `modulith run` after at most 30 seconds and `modulith dev` after at most 3 while a stream or another request is still open. On Linux and macOS, a process that a worker started ends with it
 - The `database` broker runs its transactions in READ COMMITTED on PostgreSQL and MySQL. On a MySQL server with `binlog_format=STATEMENT`, which refuses that level, it logs a WARNING and stays on REPEATABLE READ
 - `retention_age_seconds` on the `database` broker counts from when a delivery was handled or dead-lettered, not from when its event was published
-- `modulith k8s-manifest` writes the outbox, observability and strictness settings that your `pyproject.toml` changes from their default, and names each setting that only the image's `pyproject.toml` can carry
+- `modulith k8s-manifest` writes the outbox, observability and strictness settings that your `pyproject.toml` changes from their default, every option of the broker that has a variable, and names each setting that only the image's `pyproject.toml` can carry
 - The engines that modupy builds for the outbox and the `database` broker test a pooled connection before each use, one more round trip, so the first call after a database restart no longer fails. `pool_pre_ping = false` turns it off
 
 #### Dependencies

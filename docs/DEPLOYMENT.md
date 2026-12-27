@@ -1539,11 +1539,12 @@ The manifest sets module, package, topology, broker, and
 `MODULITH_VERIFY_MANIFESTS` and `MODULITH_STRICT_BOUNDARIES` when
 `pyproject.toml` sets them to something other than their default. One that only
 the environment you run the generator in sets is left out, and the command says
-so. It emits only database broker options
-with a supported `MODULITH_BROKER_*` contract and Redis options with their
-established `MODULITH_STREAM_PREFIX` and `MODULITH_STREAM_MAXLEN` names, from
-`pyproject.toml` or that environment. A setting with no environment variable (`outbox_options`,
-`subscriptions`, any other broker option) cannot be carried: the command names it
+so. It emits every option of the configured broker that has a variable, from
+`pyproject.toml` or that environment: `MODULITH_BROKER_<OPTION>`, but
+`MODULITH_STREAM_PREFIX` and `MODULITH_STREAM_MAXLEN` for Redis. A setting with
+no environment variable (`outbox_options`, `subscriptions`, and
+`max_delivery_attempts`, `poll_block_ms` and `reclaim_min_idle_ms` of
+`redis-streams`) cannot be carried: the command names it
 on stderr and in the manifest's first comment, without its value, and the image
 must hold the `pyproject.toml` that sets it.
 The broker URL is never embedded: `MODULITH_BROKER_URL` (and `REDIS_URL` for
