@@ -16,12 +16,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import logging
 import os
+import signal
 import sys
+import tempfile
+import threading
 import time
 import types
+import warnings
+from collections.abc import Coroutine, Iterator
 from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -107,6 +115,210 @@ def _consumer(
 async def _publish(broker, value: int) -> None:
     payload = JsonEventSerializer().serialize(StreamEvent(value=value))
     await broker.publish(_TARGET, payload, {"event_type": _TARGET})
+
+
+# ---------------------------------------------------------------------------
+# Event loops and processes: a connection works only on the loop that opened it
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def redis_sync_client(redis_url: str, redis_key_prefix: str):
+    """A blocking client for tests that start event loops of their own."""
+    import redis
+
+    client = redis.Redis.from_url(redis_url)
+    try:
+        yield client
+    finally:
+        keys = list(client.scan_iter(match=f"{redis_key_prefix}*"))
+        if keys:
+            client.delete(*keys)
+        client.close()
+
+
+@contextlib.contextmanager
+def _loop_in_a_thread() -> Iterator[asyncio.AbstractEventLoop]:
+    """A second running loop, such as the one ``publish_sync()`` uses."""
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        yield loop
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(10)
+        loop.close()
+
+
+@contextlib.contextmanager
+def _no_resource_warning() -> Iterator[None]:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        yield
+        gc.collect()
+    assert [str(w.message) for w in caught if w.category is ResourceWarning] == []
+
+
+def _named(redis_url: str, name: str) -> str:
+    """The URL of connections that ``_connections`` tells from every other one."""
+    return f"{redis_url}?client_name={name}"
+
+
+def _connections(client: Any, name: str) -> list[str]:
+    """The ids of the connections Redis holds open under ``name``."""
+    return [row["id"] for row in client.client_list() if row["name"] == name]
+
+
+def _until_connections(client: Any, name: str, count: int) -> None:
+    """Redis sees a closed connection a moment after the client closed it."""
+    deadline = time.monotonic() + 10.0
+    while len(_connections(client, name)) != count and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert len(_connections(client, name)) == count
+
+
+async def test_two_event_loops_publish_and_consume_through_one_broker(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """A worker consumes on the app's loop while ``publish_sync()`` in a plain
+    ``def`` route publishes on another. Idle connections were handed to
+    whichever loop asked first."""
+    broker = _broker(redis_url, redis_key_prefix)
+    received: list[int] = []
+    consumer = _consumer(broker, "modulith-mod", "c:1", received, reclaim_min_idle_ms=60_000)
+    try:
+        await consumer.start()
+        with _loop_in_a_thread() as other:
+            for start in range(0, 100, 10):
+                there = [
+                    asyncio.wrap_future(
+                        asyncio.run_coroutine_threadsafe(_publish(broker, n), other)
+                    )
+                    for n in range(start, start + 5)
+                ]
+                here = [_publish(broker, n) for n in range(start + 5, start + 10)]
+                await asyncio.gather(*there, *here)
+            await _until(lambda: len(received) >= 100, timeout=30.0)
+            await consumer.stop()
+            await broker.close()
+        assert sorted(received) == list(range(100))
+        pending = await redis_client.xpending(_stream(redis_key_prefix), "modulith-mod")
+        assert pending["pending"] == 0
+    finally:
+        await consumer.stop()
+        await broker.close()
+
+
+def test_a_loop_that_ended_leaves_no_connection_behind(
+    redis_url, redis_sync_client, redis_key_prefix
+) -> None:
+    """Each ``asyncio.run()`` of a script is a new loop."""
+    with _no_resource_warning():
+        broker = _broker(_named(redis_url, redis_key_prefix), redis_key_prefix)
+        for number in range(10):
+            asyncio.run(_publish(broker, number))
+        _until_connections(redis_sync_client, redis_key_prefix, 1)
+        asyncio.run(broker.close())
+        _until_connections(redis_sync_client, redis_key_prefix, 0)
+    assert redis_sync_client.xlen(_stream(redis_key_prefix)) == 10
+
+
+@pytest.mark.parametrize("state", ["running", "stopped", "closed"])
+def test_close_ends_the_connections_of_every_loop(
+    redis_url, redis_sync_client, redis_key_prefix, state: str
+) -> None:
+    broker = _broker(_named(redis_url, redis_key_prefix), redis_key_prefix)
+    with _no_resource_warning(), _loop_in_a_thread() as running:
+        other = running if state == "running" else asyncio.new_event_loop()
+        if state == "running":
+            asyncio.run_coroutine_threadsafe(_publish(broker, 1), other).result(30)
+        else:
+            other.run_until_complete(_publish(broker, 1))
+        if state == "closed":
+            other.close()
+
+        async def publish_and_close() -> None:
+            await _publish(broker, 2)
+            await broker.close()
+
+        asyncio.run(publish_and_close())
+        _until_connections(redis_sync_client, redis_key_prefix, 0)
+        if state == "stopped":
+            other.close()
+    assert redis_sync_client.xlen(_stream(redis_key_prefix)) == 2
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.parametrize("running", [False, True], ids=["stopped", "running"])
+def test_a_forked_child_leaves_its_parents_connection_alone(
+    redis_url, redis_sync_client, redis_key_prefix, running: bool
+) -> None:
+    broker = _broker(_named(redis_url, redis_key_prefix), redis_key_prefix)
+
+    async def in_the_child() -> None:
+        await _publish(broker, 2)
+        await broker.close()
+
+    with contextlib.ExitStack() as stack:
+        if running:
+            loop = stack.enter_context(_loop_in_a_thread())
+        else:
+            loop = asyncio.new_event_loop()
+            stack.callback(loop.close)
+
+        def on_loop(coro: Coroutine[Any, Any, None]) -> None:
+            if running:
+                asyncio.run_coroutine_threadsafe(coro, loop).result(30)
+            else:
+                loop.run_until_complete(asyncio.wait_for(coro, 30))
+
+        on_loop(_publish(broker, 1))
+        before = _connections(redis_sync_client, redis_key_prefix)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+            pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                signal.signal(signal.SIGALRM, signal.SIG_DFL)
+                signal.alarm(60)
+                asyncio.run(in_the_child())
+                gc.collect()  # what the child dropped of the parent's is freed now
+                code = 0
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        _until_connections(redis_sync_client, redis_key_prefix, 1)
+        on_loop(_publish(broker, 3))
+        assert _connections(redis_sync_client, redis_key_prefix) == before
+        on_loop(broker.close())
+    assert redis_sync_client.xlen(_stream(redis_key_prefix)) == 3
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs Unix sockets")
+async def test_a_unix_socket_url_reaches_redis(redis_url, redis_client, redis_key_prefix) -> None:
+    address = urlsplit(redis_url)
+
+    async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with contextlib.suppress(ConnectionError):
+            while data := await reader.read(65536):
+                writer.write(data)
+        writer.close()
+
+    async def forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        upstream = await asyncio.open_connection(address.hostname, address.port or 6379)
+        await asyncio.gather(pipe(reader, upstream[1]), pipe(upstream[0], writer))
+
+    # A socket path may have about 100 characters, fewer than pytest's tmp_path.
+    with tempfile.TemporaryDirectory() as directory:
+        path = f"{directory}/redis.sock"
+        async with await asyncio.start_unix_server(forward, path):
+            broker = _broker(f"unix://{path}", redis_key_prefix)
+            await _publish(broker, 1)
+            await broker.close()
+    assert await redis_client.xlen(_stream(redis_key_prefix)) == 1
 
 
 # ---------------------------------------------------------------------------

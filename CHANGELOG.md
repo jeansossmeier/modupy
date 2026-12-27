@@ -149,6 +149,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A child of `os.fork()`, such as a fork-started `multiprocessing` worker, no longer uses its parent's database connections, which broke the next call of both
 - A PostgreSQL or MySQL server that stops answering no longer blocks a `publish()` on the `database` broker, or the outbox's retry loop, for ever: the call fails with `TimeoutError` after 60 seconds, and a worker's `/health` reports `degraded` after 30
 - A `redis-streams` worker opens its port at once and works off its backlog afterwards, and stopping it hands unfinished events back without counting a delivery, so repeated deploys no longer dead-letter a healthy event
+- The `redis-streams` broker accepts a `unix://` URL, which it passed an option that redis-py refuses for a socket
 - With redis-py 8, more than 100 publishes at the same time no longer fail with `Too many connections`, and a URL with `?protocol=3` delivers events at once instead of a minute later
 - An `async def` listener stuck in a call without a timeout no longer keeps the server from stopping: it is cancelled after 10 seconds, and its event is delivered again after the restart. Python cannot stop a plain `def` listener, so give calls that can hang a timeout of their own
 - Several workers starting together on an empty database, or on a new state directory of the `shm` broker, no longer make one of them exit
