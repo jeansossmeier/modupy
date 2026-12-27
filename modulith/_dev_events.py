@@ -9,9 +9,10 @@
 A line is printed when the last listener is done, with the events published
 meanwhile indented below it. A delivery from the outbox or a broker that fails
 has none of its own: whoever delivers it logs the failure, with the attempt and
-the next one. It names events, listeners and exception types,
-never the content of an event or the text of an exception, which may hold
-personal data or a password.
+the next one. A listener that kept the event loop from running anything else is
+marked ``(blocked the event loop for 4.0 s)``. The log names events, listeners and
+exception types, never the content of an event or the text of an exception,
+which may hold personal data or a password.
 
 The runtime loads this plugin when ``modulith dev`` set ``MODULITH_DEV_EVENTS``
 (to ``color`` when the log is read in a terminal), so nothing here runs otherwise.
@@ -20,11 +21,13 @@ The runtime loads this plugin when ``modulith dev`` set ``MODULITH_DEV_EVENTS``
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import sys
 import threading
 import time
 import traceback
+from collections.abc import Coroutine, Generator
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -33,6 +36,7 @@ from typing import Any
 
 import typer
 
+from . import event_bus, sync
 from ._claims import BROKER_ROUTE_LISTENER_PREFIX
 from ._terminal import make_printable
 from .builtin.observability import _detect_calling_module
@@ -40,6 +44,8 @@ from .markers import hookimpl
 from .types import EventPublication, EventPublishReceipt
 
 _SLOW_SECONDS = 0.5
+_BLOCKED_SECONDS = 0.1
+_SYNC_FILE = sync.wrap_sync_listener.__code__.co_filename
 
 
 @dataclass(eq=False)
@@ -62,11 +68,71 @@ class _Run:
     is_delivery: bool  # the entry is this run's own, not a publish it belongs to
     attempt: int
     started: float
+    blocked: float = 0.0  # seconds in steps that each kept the event loop waiting too long
 
 
 _current: ContextVar[_Entry | None] = ContextVar("_modulith_dev_event", default=None)
 _run: ContextVar[_Run | None] = ContextVar("_modulith_dev_listener", default=None)
 _lock = threading.Lock()
+_advised: set[str] = set()  # the listeners whose line said what to do about blocking
+
+
+class _Steps(Generator[Any, Any, Any]):
+    """Awaits a listener's coroutine and times each of its steps.
+
+    A step is what runs between two waits. The event loop runs nothing else
+    until it is over, and it is this listener's alone: whatever it publishes or
+    starts runs in tasks of its own.
+    """
+
+    def __init__(self, coroutine: Coroutine[Any, Any, Any], run: _Run) -> None:
+        self._coroutine = coroutine
+        self._run = run
+
+    def __await__(self) -> _Steps:
+        return self
+
+    def send(self, value: Any) -> Any:
+        return self._step(self._coroutine.send, value)
+
+    def throw(self, *error: Any) -> Any:
+        return self._step(self._coroutine.throw, *error)
+
+    def _step(self, resume: Any, *args: Any) -> Any:
+        queued = _seconds_queued()
+        started = time.perf_counter()
+        try:
+            return resume(*args)
+        finally:
+            took = time.perf_counter() - started
+            if took >= _BLOCKED_SECONDS:
+                took -= _seconds_queued() - queued
+            if took >= _BLOCKED_SECONDS:
+                self._run.blocked += took
+
+
+def _seconds_queued() -> float:
+    """How long this thread could have run, but other programs had the processors.
+
+    A machine that compiles meanwhile is not the listener's doing. Only Linux
+    tells; elsewhere it is 0.
+    """
+    try:
+        with open("/proc/thread-self/schedstat", "rb") as file:
+            return int(file.read().split()[1]) / 1e9
+    except (OSError, IndexError):
+        return 0.0
+
+
+def _watch(running: Any) -> Any:
+    run = _run.get()
+    if run is None or not inspect.iscoroutine(running):
+        return running
+    # A plain ``def`` listener: all that runs on the loop is modulith's start of its thread.
+    return running if running.cr_code.co_filename == _SYNC_FILE else _Steps(running, run)
+
+
+event_bus.watch_listener = _watch
 
 
 # The before hook runs last and the closing hooks first: a plugin that raises
@@ -146,6 +212,12 @@ def modulith_on_listener_complete(listener_name: str, exception: BaseException |
         text = _style(text, "yellow")
     if run.attempt > 1:
         text += f" (attempt {run.attempt})"
+    if run.blocked:
+        advice = (
+            "" if listener_name in _advised else ": use an async library, or make it a plain def"
+        )
+        _advised.add(listener_name)
+        text += _style(f" (blocked the event loop for {_duration(run.blocked)}{advice})", "yellow")
     run.entry.outcomes.append(text)
     if run.is_delivery:
         _close(run.entry)

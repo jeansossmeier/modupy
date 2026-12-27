@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 #### See what your events do
 
 - `modulith events` shows, for every event, who publishes it and who receives it, with a `file:line` for each, and what is not connected. It needs no manifests, database or broker, and `modulith events OrderCreated` or `modulith events payments` shows only that
-- `modulith dev` prints one line per published event: who handled it, how long each listener took, and what failed at which line of your code. It never prints an event's content, and `--no-events` turns it off
+- `modulith dev` prints one line per published event: who handled it, how long each listener took, and what failed at which line of your code. It marks a listener that `blocked the event loop`, as `time.sleep` or a sync HTTP client in an `async def` does, with what to do about it. It never prints an event's content, and `--no-events` turns it off
 - `modulith outbox log [TEXT]` shows what happened to recent events, listener by listener, and `modulith outbox log o-123` follows one order through all of them, as long as the events carry its id
 - `modulith dev --topology processes` reloads: a changed file restarts every worker, and code that does not import prints its error and waits for the next change
 

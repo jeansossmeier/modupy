@@ -251,7 +251,10 @@ each delivery after the commit has a line of its own:
 `OrderPlaced from the outbox → payments.charge 14 ms (attempt 2)`. In separate
 processes it is `sent to the shm broker`, and the worker that receives it prints
 the rest. A delivery that fails prints a log line instead, which says which
-attempt it was and when the next one is. The `event:` lines name events,
+attempt it was and when the next one is. An `async def` listener that kept the
+event loop from running anything else, with `time.sleep` or a sync HTTP client,
+is marked `(blocked the event loop for 4.0 s)`: use an async library, or make it
+a plain `def`, which runs in a thread. The `event:` lines name events,
 listeners and exception types, never the content of an event. `--no-events` turns them off, and `modulith run` never prints them.
 
 ---

@@ -59,6 +59,10 @@ def _listener_name(handler: Callable[..., Any]) -> str:
     return f"{handler.__module__}.{qualname}" if qualname else repr(handler)
 
 
+# Set by ``_dev_events``: what a listener's coroutine is awaited through, to time it.
+watch_listener: Callable[[Any], Any] | None = None
+
+
 async def invoke_listener(handler: Callable[..., Any], event: Any) -> None:
     """Await one listener, keeping whatever it raises one listener's failure.
 
@@ -67,7 +71,8 @@ async def invoke_listener(handler: Callable[..., Any], event: Any) -> None:
     process that also runs every other listener.
     """
     try:
-        await handler(event)
+        running = handler(event)
+        await (running if watch_listener is None else watch_listener(running))
     except SystemExit as exc:
         raise RuntimeError(
             f"listener {_listener_name(handler)} raised SystemExit({exc.code!r}): a listener "
