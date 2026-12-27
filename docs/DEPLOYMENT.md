@@ -1685,12 +1685,19 @@ max_overflow = 2
 
 With the same numbers on the application's engine that is 8 × 12 = 96.
 
-The outbox's `pool_size` is also how many events of one commit are delivered at
-a time (5 by default, also with an engine of your own that has no queue pool),
-less one when `max_overflow` is 0, so that a connection is left for your
-application. A small one slows a burst down and loses nothing. Raise it when one commit
-publishes many events whose listeners mostly wait, on an HTTP call say. The alternatives are a higher `max_connections` or
-PgBouncer in front of the database.
+The alternatives are a higher `max_connections` or PgBouncer in front of the
+database.
+
+**How many deliveries run at once.** The outbox's pool also sets how many events
+an event loop delivers at a time after commits: two thirds of `pool_size` +
+`max_overflow`, and at least one. That is 10 by default, and also with an engine
+of your own whose pool sets no limit. The rest wait their turn, so a commit with
+hundreds of events, or a burst of requests that publish one each, leaves
+connections for your application. A delivery keeps its place until its listener
+returns, so slow listeners hold the others up, and a listener must not wait for
+the delivery of an event it published itself. Raise `pool_size` when many
+listeners mostly wait, on an HTTP call say. A small pool slows a burst down and
+loses nothing.
 
 ### Vertical Scaling (Increase Worker Resources)
 

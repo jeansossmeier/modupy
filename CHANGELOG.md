@@ -81,7 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - An exception that a plugin raises in `modulith_after_event_published` is logged. It failed a publish whose listeners had already run. To refuse an event, raise in `modulith_before_event_published`
 - A listener that fails logs one line per attempt, `listener myapp.inventory.reserve failed for OrderCreated (attempt 1 of 5, next try in 50 ms): KeyError: 'sku'`, with the traceback on the first. It is an ERROR with a broker, and a WARNING with the outbox. An outbox event used to fail ten times without a log line
 - With the outbox on, the first event of each type published outside a transaction logs a WARNING: it is delivered at once and not saved
-- One commit's events are delivered at most `pool_size` at a time (5 unless set). A commit with hundreds of events used to open a connection for each, and some listeners then ran twice
+- After a commit at most 10 events are delivered at a time (two thirds of `pool_size` + `max_overflow`), so the outbox leaves your application a third of its connections. A burst used to open a connection for each event until the pool was empty, and some listeners then ran twice
 - The startup banner is three lines: the modules, then `package=myapp, outbox=memory, broker=memory, topology=single`, and a line about the outbox when it is off. `ready` is no longer logged
 - A test suite inside the application package (`myapp/tests/`) is no longer imported at startup or given a worker. A module that is only named `tests` stays one
 - Storing an event that holds a list of 20 dataclasses takes a twentieth of the CPU time it did, and reading it back about a thirteenth (Python 3.13)
@@ -276,7 +276,7 @@ Outbox and database
 - `bind_session()` raises in a `def` dependency with `yield`, where it never worked, and for an object that cannot take a row, such as a connection or a sessionmaker. Use `transaction()` in the route, or an `async def` dependency
 - Your own Alembic: look for `op.drop_table('event_publications')` in revisions you already generated, and delete it before they run on another database. If you ran `modulith migrate` of 0.13.2 in that database, check that your `alembic_version` table still holds your revision
 - `publish_sync()` and `await publish()` in one process use a connection pool each. Allow for twice the connections on the server
-- A slow listener takes a large commit in turns of `pool_size`. Raise `pool_size` to run more at once
+- A slow listener takes a burst of events 10 at a time, and holds up the events of other listeners meanwhile. Raise `pool_size` to run more at once
 - `JsonEventSerializer()` without `allowed_event_types` builds only dataclasses and classes marked `@event`. Mark the others, or list them
 
 Processes and brokers
