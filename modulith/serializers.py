@@ -1273,10 +1273,16 @@ def _path(steps: Iterable[Any], *, exact: bool = True) -> str:
 
     A step is a field name, or an index or dict key in a one-tuple.
     """
-    shown = [
-        f".{step}" if isinstance(step, str) else f"[{_quoted(step[0])}]" if exact else "[...]"
-        for step in itertools.islice(steps, 21)
-    ]
+    shown = []
+    for step in itertools.islice(steps, 21):
+        if isinstance(step, str):
+            shown.append(f".{step}")
+        elif not exact:
+            shown.append("[...]")
+        elif type(step[0]) is int:
+            shown.append(f"[{step[0]}]")
+        else:
+            shown.append(f"[{_quoted(step[0])}]")
     return "".join(shown[:20]) + ("..." if len(shown) > 20 else "")
 
 
