@@ -40,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `modulith events --update-schemas` records the fields of every event, a published or received class without `@event` included, in `.modulith-event-schemas.json`. Commit it, and `modulith verify` fails on a change that events already stored cannot survive, and names the safe way (`event-schema`)
 - `renamed_listeners` under `[tool.modulith.outbox_options]` delivers the events saved for a listener you have since renamed or moved: `"myapp.payments.charge" = "myapp.payments.charge_card"`
 - `modulith outbox status` counts the waiting events whose listener no module registers any more (`no listener:`)
-- `modulith outbox dead-letter --event OrderCreated` and `--listener payments` narrow the list and `--retry-all`, and `modulith outbox purge --dry-run` counts what a purge would delete
+- `modulith outbox dead-letter --event OrderCreated` and `--listener payments` narrow the list and `--retry-all`, and name what is dead-lettered when nothing matches. `modulith outbox purge --dry-run` counts what a purge would delete
 - `pool_size`, `max_overflow` and `pool_pre_ping` under `[tool.modulith.outbox_options]` set up the outbox's connection pool. `pool_pre_ping` also works in `broker_options` of the `database` broker
 - `EventPublication.is_dead_lettered`, and optional methods and keywords that a store of your own can add. [STABILITY.md](docs/STABILITY.md) lists them
 

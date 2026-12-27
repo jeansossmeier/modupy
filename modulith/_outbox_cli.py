@@ -7,16 +7,20 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
+
+import typer
 
 from ._claims import BROKER_ROUTE_LISTENER_PREFIX
 from ._error_text import error_text, is_store_error
 from .builtin import outbox
 from .types import EventPublication
 
+# How many kinds of dead letters a filter that matches none names.
+_MAX_NAMED = 10
 _CONTROL_CHARACTERS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
@@ -169,15 +173,34 @@ def _iso(moment: datetime | None) -> str | None:
 
 
 def named(
-    publications: Iterable[EventPublication], *, event: str | None, listener: str | None
+    publications: list[EventPublication], *, event: str | None, listener: str | None
 ) -> list[EventPublication]:
-    """The publications of ``event`` and for ``listener``, each a full dotted name or
-    whole parts of one: ``OrderPlaced``, ``payments``, ``payments.charge``."""
-    return [
+    """The dead letters of ``event`` and for ``listener``, each a full dotted name or
+    whole parts of one: ``OrderPlaced``, ``payments``, ``payments.charge``.
+
+    When there are none, one line on stderr names those there are, so that a
+    misspelled name does not read as "nothing left to do".
+    """
+    kept = [
         publication
         for publication in publications
         if _has_parts(publication.event_type, event) and _has_parts(publication.listener, listener)
     ]
+    filters = [("--event", event), ("--listener", listener)]
+    asked = " ".join(f"{option} {value}" for option, value in filters if value is not None)
+    if asked and not kept:
+        found = Counter(f"{p.event_type} for {p.listener}" for p in publications).most_common()
+        there = ", ".join(f"{name} ({count})" for name, count in found[:_MAX_NAMED])
+        if len(found) > _MAX_NAMED:
+            there += f" and {len(found) - _MAX_NAMED} more"
+        typer.echo(
+            one_line(
+                f"nothing matches {asked}. "
+                + (f"Dead-lettered: {there}" if there else "No publication is dead-lettered")
+            ),
+            err=True,
+        )
+    return kept
 
 
 def _has_parts(name: str | None, parts: str | None) -> bool:

@@ -429,7 +429,8 @@ without charging the attempt that was cut off.
 
 `dead-letter --retry-all` does the same for every dead letter, or for those
 `--event OrderCreated` and `--listener myapp.payments.charge` select (a module's
-name selects all its listeners). It prints one line per event, `delivered`,
+name selects all its listeners). When nothing matches them, it exits 0 and
+stderr names what is dead-lettered. It prints one line per event, `delivered`,
 `failed again` with the error, or `not attempted` for a row another process
 holds or was faster to retry, and exits 1 when any failed again. Run both where the listeners have
 their credentials and network: they run inside the command. Both, and `purge`,

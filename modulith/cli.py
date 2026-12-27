@@ -3674,7 +3674,8 @@ def outbox_dead_letter(
     """List dead-lettered events for manual inspection, or resubmit them.
 
     Listing is the default; `--list` makes it explicit and is refused with
-    `--retry-all`. `--event` and `--listener` narrow both. A resubmitted
+    `--retry-all`. `--event` and `--listener` narrow both, and when nothing
+    matches them, stderr names what is dead-lettered. A resubmitted
     event is delivered by this command, and its line says how that went;
     exit code 1 when any delivery failed again. Run it where the listeners
     have what they need: credentials, network, environment.
