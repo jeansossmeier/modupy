@@ -19,11 +19,14 @@ would try to register this already-registered module a second time, under
 a different name, and abort the whole session. To disable the plugin, use
 `-p no:modulith` (the entry-point name), not the module path.
 
-Three primary fixtures:
+Four primary fixtures:
 
-  modulith_app    — fresh runtime per test, in-memory bus, no I/O
-  modulith_module — module-isolated tests with mocked dependencies
-  scenario        — fluent API for event-driven flow tests
+  modulith_app      — fresh runtime per test, in-memory bus, no I/O
+  modulith_database — the same with the outbox on, in a database of the test's own
+  modulith_module   — module-isolated tests with mocked dependencies
+  scenario          — fluent API for event-driven flow tests
+
+And a helper to import, ``eventually``, that waits for what a listener does.
 
 Plus markers:
 
@@ -33,6 +36,7 @@ Plus markers:
 
 from __future__ import annotations as _annotations
 
+import argparse
 import asyncio
 import concurrent.futures
 import contextlib
@@ -47,6 +51,7 @@ import math
 import os
 import pkgutil
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -207,6 +212,151 @@ def modulith_app(request: pytest.FixtureRequest) -> Iterator[ModulithTestApp]:
         _runtime._extra_plugins.append(_SpyPlugin(test_app))
         _runtime._pool_outbox = False
         yield test_app
+
+
+# ---------------------------------------------------------------------------
+# Fixture: modulith_database — a real outbox in a database of the test's own
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="session")
+def _modulith_migrated_database(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A database with modulith's tables and no rows, for each test to copy."""
+    try:
+        import aiosqlite  # noqa: F401
+        from alembic import command
+        from alembic.config import Config
+        from sqlalchemy.ext import asyncio as _asyncio  # noqa: F401
+    except ImportError as exc:
+        pytest.fail(
+            f"modulith_database cannot open a database ({exc}). "
+            "Run: pip install 'modupy[database]'",
+            pytrace=False,
+        )
+    path = tmp_path_factory.mktemp("modulith") / "migrated.db"
+    ini = os.path.join(os.path.dirname(__file__), "adapters", "alembic.ini")
+    options = argparse.Namespace(x=[f"url=sqlite:///{path.as_posix()}"])
+    command.upgrade(Config(ini, cmd_opts=options), "head")
+    return path
+
+
+@functools.cache
+def _databases_closed_after_use() -> set[str]:
+    """The database files whose connections are closed as soon as they are given back.
+
+    An engine of the application would keep them for the next use, on an event
+    loop that ends with the test. A delivery that the end of the test cancels
+    gives its connection back later still, so this holds for the whole run.
+    """
+    from sqlalchemy import Engine, event
+    from sqlalchemy.pool import Pool
+
+    paths: set[str] = set()
+
+    def opening(_dialect: Any, entry: Any, arguments: Any, _options: Any) -> None:
+        entry.info["modulith_database"] = bool(arguments) and arguments[0] in paths
+
+    def given_back(_connection: Any, entry: Any) -> None:
+        if entry.info.get("modulith_database"):
+            entry.close()
+
+    event.listen(Engine, "do_connect", opening)
+    event.listen(Pool, "checkin", given_back)
+    return paths
+
+
+class _DatabaseGuard:
+    """Stops an application that would store the test's events somewhere else."""
+
+    def __init__(self, url: str) -> None:
+        self._url = url
+
+    @markers.hookimpl
+    def modulith_register_brokers(self) -> None:
+        from .runtime import _runtime
+
+        used = _runtime._config
+        if used is not None and used.outbox_url != self._url:
+            raise _config.ConfigurationError(
+                "the application sets outbox_url with configure(), so this test would not use "
+                "the database of modulith_database. Leave outbox_url to MODULITH_OUTBOX_URL, or "
+                "point the setting it comes from at the value of the fixture before the "
+                "application is imported."
+            )
+
+
+@pytest.fixture
+def modulith_database(
+    modulith_app: ModulithTestApp,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    _modulith_migrated_database: Path,
+) -> str:
+    """Turn the outbox on, in a SQLite file of the test's own, and return its URL.
+
+    The file has modulith's tables and no rows. ``MODULITH_OUTBOX`` and
+    ``MODULITH_OUTBOX_URL`` name it, for modulith and for the application's own
+    engine, which has to read the latter: import the application in the test,
+    not at the top of the file. Includes ``modulith_app``.
+
+    Tables of the application's own are its business. When its start does not
+    create them, a fixture of the same name in ``conftest.py`` can::
+
+        @pytest.fixture
+        def modulith_database(modulith_database):
+            from myapp.db import Base
+
+            engine = create_engine(modulith_database.replace("+aiosqlite", ""))
+            Base.metadata.create_all(engine)
+            return modulith_database
+
+    A connection to the file is closed after each use, whichever engine opened
+    it, so none outlives the test.
+    """
+    from .runtime import _runtime
+
+    path = tmp_path / "modulith.db"
+    shutil.copy(_modulith_migrated_database, path)
+    _databases_closed_after_use().add(str(path))
+    url = f"sqlite+aiosqlite:///{path.as_posix()}"
+    monkeypatch.setenv("MODULITH_OUTBOX", "sqlite")
+    monkeypatch.setenv("MODULITH_OUTBOX_URL", url)
+    _runtime._extra_plugins.append(_DatabaseGuard(url))
+    return url
+
+
+async def eventually(check: Callable[[], Any], seconds: float = 5.0) -> Any:
+    """Call ``check`` until it passes, and return what it returned.
+
+    It passes when it returns something true, or when it is a function that
+    returns None, having asserted what it had to. An ``AssertionError`` or
+    anything false means "not yet"; any other exception is raised at once. After
+    ``seconds`` the last ``AssertionError`` is raised as it is::
+
+        await eventually(lambda: client.get("/orders/ord-1/fulfilment").is_success)
+
+    ``check`` may be an ``async def``. A None from a ``lambda`` means "not yet",
+    as it cannot assert anything.
+    """
+    __tracebackhide__ = True
+    deadline = time.monotonic() + seconds
+    returns_none = getattr(check, "__name__", "") != "<lambda>"
+    while True:
+        try:
+            value = check()
+            if inspect.isawaitable(value):
+                value = await value
+            if value or (value is None and returns_none):
+                return value
+            hint = " (a lambda has to return something true)" if value is None else ""
+            missed = AssertionError(
+                f"check still returned {_short(value)} after {seconds:g} s{hint}"
+            )
+        except AssertionError as exc:
+            missed = exc
+        if not time.monotonic() < deadline:
+            raise missed
+        await asyncio.sleep(0.02)
 
 
 # For ``application_for``: the files collected, and what each fixture's set-up imported.
@@ -1396,7 +1546,9 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
 __all__ = [
     "ModulithTestApp",
     "Scenario",
+    "eventually",
     "modulith_app",
+    "modulith_database",
     "modulith_module",
     "scenario",
 ]

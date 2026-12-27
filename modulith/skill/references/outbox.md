@@ -302,6 +302,7 @@ A lease is renewed while its listener runs, for at most ten lease lengths (600 s
 ## Tests
 
 The pytest fixtures give every test a fresh runtime, which reads the same `pyproject.toml`. With `outbox_url` set, a test that publishes inside `transaction()` writes to that database.
+Request `modulith_database` to give the test a migrated SQLite file of its own, and `await eventually(...)` for what a delivery leads to.
 Mark a test `@pytest.mark.modulith_no_outbox` to bind no store, so every `publish()` in it is delivered in memory.
 Fixtures, `Scenario` and patterns are in [testing.md](testing.md).
 

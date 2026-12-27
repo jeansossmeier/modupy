@@ -651,7 +651,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 ```
 
-Listeners now run after the commit, in the background, so the tests you have need a database and have to wait for the result: [Test an app that uses the outbox](https://github.com/jeansossmeier/modupy/blob/main/docs/COOKBOOK.md#test-an-app-that-uses-the-outbox) shows how.
+Listeners now run after the commit, in the background, so the tests you have need a database and have to wait for the result. The `modulith_database` fixture and `eventually` do both: [Test an app that uses the outbox](https://github.com/jeansossmeier/modupy/blob/main/docs/COOKBOOK.md#test-an-app-that-uses-the-outbox).
 Delivery is at least once, so make listeners safe to run twice.
 
 Watch delivery, and fix it when a listener keeps failing:

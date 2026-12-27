@@ -65,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 #### Tests and editors
 
+- The `modulith_database` fixture gives a test a real outbox in a SQLite file of its own, migrated and with no connection left open, and `await eventually(check)` from `modulith.testing` waits for what a listener does. They replace the fixture and the polling loop of the cookbook, which every project had to copy
 - A `scenario` that misses its event says why: the likely cause, then each published event, who received it and what became of it. One `scenario` can run several steps, each ending in `.within()`
 - `modulith_app`, `scenario` and `configure()` are typed: `expect_event(PaymentReceived).within(2)` is a `PaymentReceived` for a type checker. An `@externalized` class keeps its type, where Pyright saw `Any`
 

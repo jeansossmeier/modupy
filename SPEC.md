@@ -1253,7 +1253,15 @@ def test_order_lifecycle(scenario):
     scenario.publish(OrderPlaced(...)) \
             .expect_event(OrderConfirmed) \
             .within(seconds=2)
+
+# A real outbox: a migrated SQLite file per test, and a wait for what a delivery leads to
+async def test_a_payment_is_booked(modulith_database):
+    from myapp.orders import create_order, is_fulfilled
+    order_id = await create_order("123")
+    await eventually(lambda: is_fulfilled(order_id))
 ```
+
+`modulith_database` requests `modulith_app`, copies a database that the session migrated once, and sets `MODULITH_OUTBOX` and `MODULITH_OUTBOX_URL` for the test. A connection to the file is closed when it is given back, whichever engine opened it: an engine of the application would otherwise keep it for an event loop that ends with the test. An application that names another database in `configure(outbox_url=...)` does not start. `eventually(check, seconds=5)` calls `check` until it returns something true, or returns None without having raised `AssertionError`, and then raises the last `AssertionError` as it is. None from a `lambda`, which cannot assert, means "not yet".
 
 ### 11.2 The Scenario API
 

@@ -72,8 +72,9 @@ fixtures and markers load in any pytest run where modupy is installed — the
 `modupy[test]` extra adds pytest and pytest-asyncio, and does not gate
 registration.
 
-- Fixtures: `modulith_app`, `modulith_module`, `scenario`. A `scenario` runs any number of steps, each ending in `.within()`, and one that never reaches `.within()` fails its test
+- Fixtures: `modulith_app`, `modulith_database`, `modulith_module`, `scenario`. A `scenario` runs any number of steps, each ending in `.within()`, and one that never reaches `.within()` fails its test
 - Classes: `ModulithTestApp`, `Scenario` (what those fixtures hand you)
+- Functions: `eventually`
 - Markers: `modulith_isolated`, `modulith_no_outbox`
 - Ini option: `modulith_isolated_timeout` (seconds an isolated test's subprocess may run; default 300)
 
