@@ -395,7 +395,7 @@ def _drop_connections(client: Any) -> None:
         connection._reader = connection._writer = None
         transport = writer.transport
         sock = transport.get_extra_info("socket")
-        ready = getattr(writer._loop, "_ready", ())
+        ready: Any = getattr(writer._loop, "_ready", ())
         waiting = len(ready)
         with contextlib.suppress(Exception):  # a closed loop refuses the last step
             transport.abort()
