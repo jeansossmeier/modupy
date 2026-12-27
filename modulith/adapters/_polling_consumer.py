@@ -96,7 +96,7 @@ class PollingConsumer(DeliveryDispatch):
         self._health = ConsumerHealth(ready=False, status="stopped")
         self._health_failures = HealthFailures(completion_expiry_s=reclaim_stale_seconds)
         self._consecutive_failures = 0
-        self._gate = _DispatchGate(dispatch_concurrency, self._renew_deadline_s())
+        self._gate = _DispatchGate(dispatch_concurrency, self._renew_deadline_s(), self._log_hold)
         self._batches = set()
         self._outages = OutageLog(logger)
 
@@ -387,8 +387,9 @@ class PollingConsumer(DeliveryDispatch):
                 targets=self._targets,
                 # A listener past its renew deadline holds a lapsed claim, or
                 # a peer charged it back to pending; claiming it here would
-                # run it a second time beside itself.
-                exclude_ids=[admission.row["id"] for admission in self._gate.running],
+                # run it a second time beside itself. A row that waited past
+                # that deadline would be queued a second time.
+                exclude_ids=self._gate.row_ids(),
             )
         finally:
             stalled.cancel()

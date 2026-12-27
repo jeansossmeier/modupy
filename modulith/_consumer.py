@@ -89,6 +89,7 @@ from .config import (
     ConfigurationError,
     retry_backoff_s,
 )
+from .event_bus import _listener_name
 from .manifest import get_manifest
 from .protocols import ConsumerHealth
 from .runtime import _PUBLISHER_MODULE_HEADER, _runtime
@@ -190,6 +191,22 @@ def listened_event_type_name(event_type: str, bus: Any) -> str | None:
     if resolved is None or resolved not in local:
         return None
     return f"{resolved.__module__}.{resolved.__qualname__}"
+
+
+def listener_names(bus: Any, event_type: object, target: str) -> str:
+    """This module's listeners for messages of ``event_type``, or, when that is
+    not known yet, for every event it receives from ``target``."""
+    name = listened_event_type_name(event_type, bus) if isinstance(event_type, str) else None
+    return ", ".join(
+        _listener_name(handler)
+        for cls in _runtime.local_event_types(bus)
+        if (fqn := f"{cls.__module__}.{cls.__qualname__}") == name
+        or (
+            name is None
+            and getattr(cls, "__modulith_broker_target__", f":{fqn}").partition(":")[2] == target
+        )
+        for handler in _runtime.local_listeners(bus.listeners_for(cls))
+    )
 
 
 class StartLock:

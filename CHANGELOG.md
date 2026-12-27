@@ -142,6 +142,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 #### Hangs and crashes
 
+- An event that keeps killing a worker that several modules share no longer uses up the attempts of the other modules' events. When it has killed the worker twice, it runs with nothing beside it: the other modules wait up to 10 seconds, and a WARNING names the event and its listener
 - The first `publish()` could freeze the whole process when another thread was importing one of the application's modules at that moment
 - `publish_sync()` calls no longer block one another under load, and one listener that called `sys.exit()` no longer breaks every later call. On Python 3.11, a `def` listener whose `next()` found nothing made `publish()` wait for ever
 - Two event loops can share an outbox, as `publish_sync()` beside `await publish()` does. On asyncpg and the MySQL drivers that failed with `attached to a different loop` or crashed the process

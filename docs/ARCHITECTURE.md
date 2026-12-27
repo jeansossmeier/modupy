@@ -962,7 +962,7 @@ no worker reads as, so an idle entry with any other owner is one whose consumer
 died. Each charged claim of such an entry logs a WARNING and a dead letter by
 reclaim an ERROR, worded like the polling brokers' `log_charged_reclaim`. As
 there, in a worker that several modules share an entry charged twice, or on its
-last attempt, runs alone in the whole process. Messages lacking an `event_type`
+last attempt, holds the other modules back for a moment. Messages lacking an `event_type`
 header, or that exhaust handling, go to a bounded dead-letter stream. Exhaustion is counted on
 Redis's own delivery count for the entry (`XPENDING`'s times-delivered: 1 once
 the consumer starts the entry, raised by each `XAUTOCLAIM`). The consumer checks
@@ -1102,9 +1102,13 @@ caused it, so a crash loop dead-letters the killer alone. A listener counts as
 live for `reclaim_stale_seconds * 10` after it starts; a hung one past that no
 longer holds a suspect row back. A worker that several modules share has a gate
 per module, and one crash charges the rows running for all of them. A row
-charged twice, or on its last attempt, therefore runs alone in the whole
-process, so a row that keeps killing the worker cannot use up the attempts of
-another module's rows.
+charged twice, or on its last attempt, therefore never runs beside a charged
+row of another module, so a row that keeps killing the worker cannot use up the
+attempts of another module's rows. Once its own module has room for it, it also
+holds the other modules back, so that it runs beside nothing at all: they start
+no listener for one lease or 10 s, whichever is shorter, and then not for as
+long again. After that it starts beside what still runs, so a listener that is
+slow or never returns stops no other module.
 
 *Completions are owner-guarded.* `ack` / `fail` / `dead_letter` are each a
 compare-and-swap on `status='claimed' AND claimed_by=<this consumer>`: a late

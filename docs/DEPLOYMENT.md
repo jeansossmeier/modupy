@@ -2252,11 +2252,19 @@ naming the message, event type, target and group. The ERROR ends with the last
 error and the command that resubmits the message: `... dead-lettered after 5
 attempt(s): RuntimeError: warehouse offline. Fix the cause, then run `modulith
 broker dead-letter --retry-all`.`
-A crash charges what every module in that worker was running, so when several
-modules share a worker, a message charged twice, or on its last attempt, runs
-alone in the whole process and cannot use up the attempts of another module's
-messages. `own_process` keeps such a crash away from the other modules'
-requests too. Several event types can
+A crash charges what every module in that worker was running. So when several
+modules share a worker, a message charged twice, or on its last attempt, also
+holds the other modules back: it runs with nothing beside it, and cannot use up
+the attempts of their messages. This costs the other modules a pause of at most
+`reclaim_stale_seconds` (`reclaim_min_idle_ms` on Redis) or 10 s, whichever is
+shorter, and as long again passes before the next one. After the pause they
+start listeners again, and the message starts beside a listener that is still
+running, but never beside another charged one. A WARNING names the message, its
+listener and the length of the pause: `message ... was running when its worker
+died, 2 time(s) so far: to run ... beside nothing else, the other modules of
+this worker start no listener for up to 10s`. A message that waits for a slot in
+its own module holds back no other module. `own_process` keeps such a crash
+away from the other modules' requests too. Several event types can
 share one target (an explicit `@externalized(target=...)`), so a module can
 receive messages for types it has no listener for. Its consumer compares the
 message's `event_type` header with the types the module listens to before
@@ -2312,7 +2320,7 @@ up.
 - A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again
 - A consumer logs an outage of its broker once in full: an ERROR with the traceback when the first call fails, one WARNING line when another call starts failing for a different reason, then one line a minute with the error and the number of failures, and one line at the end (`the broker answers again after 42s (17 calls failed)`)
 - A worker that cannot reach its broker when it starts exits with one line naming the broker's address, and the supervisor restarts it as after a crash. Set `--log-level debug` to see the traceback
-- A message that a stopped or crashed consumer left claimed or pending is delivered again once it has sat idle for `reclaim_stale_seconds` (database and SHM) or `reclaim_min_idle_ms` plus the failure backoff (Redis). Consumers reclaim it themselves: the supervisor takes no part, and nothing rebalances
+- A message that a stopped or crashed consumer left claimed or pending is delivered again once it has sat idle for `reclaim_stale_seconds` (database and SHM) or `reclaim_min_idle_ms` plus the failure backoff (Redis). Consumers reclaim it themselves: the supervisor takes no part, and nothing rebalances. Do not set either far below 60 seconds: two messages that each kill the worker then crash it more than five times without a healthy run of 60 s in between, and the supervisor gives up on the module ([Worker Crash Loop](#worker-crash-loop))
 - A consumer that stops gracefully hands back the messages it claimed but never started delivering, uncharged, so a peer takes them on its next poll. If a listener is still running when the stop's 1 s grace ends, the stop cancels it (except a plain `def` listener; see [Graceful Shutdown](#graceful-shutdown)) and still hands back the messages queued behind it. It hands back the message whose listener the stop cancelled at once as well, without charging a delivery attempt, so restarts of a healthy worker never dead-letter it. That holds while the listener has run for less than `reclaim_stale_seconds * 10` (`reclaim_min_idle_ms * 10` on Redis; 600 s by default), the point where `/health` reports it stuck. A listener past that keeps its message claimed, and the reclaim charges the message one attempt, so a listener that hangs on every delivery still ends dead-lettered after `max_delivery_attempts`
 
 **Redis broker:**
