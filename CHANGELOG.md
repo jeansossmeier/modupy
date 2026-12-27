@@ -138,7 +138,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `modulith outbox purge` deletes 5,000 rows at a time. Publishers waited for as long as one large delete took, up to 28 seconds on MySQL, and failed on SQLite
 - On a Postgres engine set to `SERIALIZABLE`, the outbox's own transactions run at `READ COMMITTED`, so most deliveries no longer fail once and wait for a retry
 - On `redis-streams`, `modulith broker dead-letter --retry-all` no longer trims events that nobody has read. It stops at half of `max_stream_len`, exits 1 and says so: run it again once the workers have caught up
-- `outbox_url` without `outbox`, `outbox` without `outbox_url`, a retry loop that nothing started, missing outbox tables, a session on another database than `outbox_url`, and events saved for a listener that no longer exists each log one line that says what to do
+- `outbox_url` without `outbox`, `outbox` without `outbox_url`, a misspelled `outbox`, a retry loop that nothing started, missing outbox tables, a session on another database than `outbox_url`, and events saved for a listener that no longer exists each log one line that says what to do
 
 #### Hangs and crashes
 

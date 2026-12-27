@@ -35,11 +35,13 @@ from .brokers import BrokerRegistry, ConsumerRegistry, _split_broker_target
 from .config import (
     Configuration,
     ConfigurationError,
+    _did_you_mean,
     _is_supervised_worker,
     _merge_sources,
     _sqlalchemy_url,
     _unknown_keys_message,
     _validate,
+    _warn_once,
     broker_name_advice,
     load_configuration,
 )
@@ -63,6 +65,15 @@ if TYPE_CHECKING:
     from .serializers import JsonEventSerializer
 
 logger = logging.getLogger("modulith")
+
+
+def _unknown_outbox_name(name: str) -> str:
+    """What to write instead of an ``outbox`` modupy has no name for, or ""."""
+    known = ("memory", "postgres")
+    if name in known:
+        return ""
+    hint = _did_you_mean(name, known, cutoff=0.5)
+    return f" modupy's outboxes are 'memory' and 'postgres' (any SQL database).{hint}"
 
 
 def _is_regular_package(module: Any) -> bool:
@@ -896,6 +907,15 @@ class Runtime:
             raise
         self._owned_outbox = outbox._owned_resources = (store, engine)
         self._outbox_serializer = serializer
+        if unknown := _unknown_outbox_name(cfg.outbox):
+            _warn_once(
+                f"outbox={cfg.outbox}",
+                "outbox is %r.%s Any other name with an outbox_url works as 'postgres' does, "
+                "so events are saved there. Write 'postgres' to keep that, or 'memory' to turn "
+                "the outbox off.",
+                cfg.outbox,
+                unknown,
+            )
 
     def local_event_types(self, bus: Any) -> list[type]:
         """Registered event types with at least one listener this process owns."""
@@ -1040,8 +1060,7 @@ class Runtime:
         from .builtin import outbox
 
         if outbox._store is None:
-            if outbox._has_open_bind():
-                self._warn_once_if_outbox_store_missing()
+            self._warn_once_if_outbox_store_missing()
             return
         assert self._event_bus is not None and self._config is not None
         event_type = type(event)
@@ -1072,10 +1091,14 @@ class Runtime:
         Events are then dispatched in memory right away: not durable, and
         before the business commit. Bootstrap cannot say so, because an
         application may still call ``outbox.configure()`` after it; the callers
-        are ``outbox.start()`` and the first publish with a session bound.
+        are ``outbox.start()`` and the first publish.
         """
+        from .builtin import outbox
+
         cfg = self._config
         if self._warned_missing_outbox_store or cfg is None or cfg.outbox == "memory":
+            return
+        if outbox.configure.__module__ != outbox.__name__:  # modulith_no_outbox replaced it
             return
         self._warned_missing_outbox_store = True
         if cfg.outbox_url:
@@ -1086,12 +1109,13 @@ class Runtime:
                 "database's async SQLAlchemy URL"
             )
         logger.warning(
-            "outbox is %r but no outbox store is bound, so a publish with a "
-            "transaction session bound is dispatched in memory: not durable, and "
-            "before the transaction commits. To save events, %s, or call "
-            "outbox.configure() with a store of your own before outbox.start().",
+            "outbox is %r but no outbox store is bound, so events are delivered in memory: "
+            "none are saved, and one published in a transaction is delivered before it "
+            "commits. To save events, %s, or call outbox.configure() with a store of your "
+            "own before outbox.start().%s",
             cfg.outbox,
             fix,
+            _unknown_outbox_name(cfg.outbox),
         )
 
     def _outbox_owns_dispatch(self) -> bool:

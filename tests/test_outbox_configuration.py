@@ -192,6 +192,19 @@ def test_a_url_beside_an_explicit_memory_outbox_is_accepted(
     assert warnings == []
 
 
+@pytest.mark.parametrize(("name", "meant"), [("postgre", "postgres"), ("memroy", "memory")])
+def test_an_unknown_outbox_name_beside_a_url_names_the_nearest_one(
+    database_url: str, warnings: list[str], name: str, meant: str
+) -> None:
+    """Every name but ``memory`` turns the outbox on, so a misspelled one did too."""
+    _bootstrap(outbox=name, outbox_url=database_url)
+    assert outbox._store is not None
+    [message] = warnings
+    assert f"outbox is {name!r}." in message
+    assert f"Did you mean {meant!r}?" in message
+    assert "events are saved there" in message
+
+
 async def test_starting_an_outbox_without_a_url_says_what_is_missing(warnings: list[str]) -> None:
     _bootstrap(outbox="postgres")
     outbox.start()
