@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import subprocess
@@ -71,9 +72,10 @@ def _calls(app: FastAPI) -> list[str]:
         (_only_modupy, []),
         (_more, ["create_tables", "connect", "client.stream"]),
         (_plain_generator, ["create_tables"]),
+        (functools.partial(_plain_generator), ["create_tables"]),
         (lambda app: _only_modupy(app), []),
     ],
-    ids=["none", "only-modupy", "more", "plain-generator", "lambda"],
+    ids=["none", "only-modupy", "more", "plain-generator", "partial", "lambda"],
 )
 def test_a_lifespan_is_reported_for_what_a_worker_does_not_do(
     lifespan: Any, expected: list[str]

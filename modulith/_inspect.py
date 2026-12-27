@@ -48,6 +48,7 @@ module, the child exits without waiting for threads an import started.
 from __future__ import annotations
 
 import ast
+import functools
 import inspect
 import json
 import logging
@@ -230,6 +231,8 @@ def _startup_functions(app: Any) -> list[Any]:
     pending = [app.router.lifespan_context, *getattr(app.router, "on_startup", ())]
     while pending:
         function = inspect.unwrap(pending.pop())
+        if isinstance(function, functools.partial):
+            function = inspect.unwrap(function.func)
         if _origin(function).partition(".")[0] in ("fastapi", "starlette"):
             cells = getattr(function, "__closure__", None) or ()
             pending += [cell.cell_contents for cell in cells if callable(cell.cell_contents)]
@@ -246,7 +249,7 @@ def _startup_calls(function: Any, application: set[str]) -> list[str]:
     came from a call that is listed. A function that a library defines is listed itself.
     """
     if _origin(function).partition(".")[0] not in application:
-        return [_named(function)]
+        return [_named(function if hasattr(function, "__qualname__") else type(function))]
     try:
         [definition] = ast.parse(textwrap.dedent(inspect.getsource(function))).body
         body: list[ast.stmt] = definition.body  # type: ignore[attr-defined]
