@@ -97,8 +97,8 @@ def test_a_startup_handler_and_a_lifespan_of_a_factory_are_reported() -> None:
 
         return FastAPI(lifespan=lifespan)
 
-    def on_startup() -> None:
-        create_tables()
+    async def on_startup() -> None:
+        await create_tables()
 
     assert _calls(create_app(_more)) == ["warm_up"]
     assert _calls(FastAPI(on_startup=[on_startup])) == ["create_tables"]
