@@ -47,6 +47,10 @@ The default rules:
      and is checked once by ``collect_violations``.
   9. An event class can still read what was stored before: it is compared with
      the committed record of event schemas, if the project keeps one.
+  10. ``publish(...)`` is awaited, or handed to something that can await it: a
+     call that is a statement of its own only makes a coroutine and publishes
+     nothing. The one rule that also reads the application's files outside its
+     modules, such as ``main.py``.
 
 Imports in code that never runs, such as ``if TYPE_CHECKING:`` blocks, are
 collected too (tagged ``type_only``) and checked by the boundary rules
@@ -79,9 +83,10 @@ import pluggy
 
 from modulith import ModuleInfo, Violation, hookimpl
 from modulith.config import ConfigurationError
+from modulith.decorators import publish
 from modulith.types import ViolationSeverity
 
-from .._events import unloaded_files
+from .._events import _means, application_files, application_scans, unloaded_files
 from .._schemas import compare, event_classes, load_record, record_path
 from ._fastapi import called_names
 from ._source import (
@@ -123,6 +128,7 @@ RULE_NAMES: frozenset[str] = frozenset(
         "missing-init",
         "listener-not-imported",
         "event-schema",
+        "publish-not-awaited",
         "unused-ignore",
     }
 )
@@ -902,6 +908,47 @@ def _check_event_schemas(all_modules: list[ModuleInfo]) -> list[Violation]:
 
 
 # ---------------------------------------------------------------------------
+# Rule 10: events that are never published
+# ---------------------------------------------------------------------------
+
+
+def _check_lost_publishes(all_modules: list[ModuleInfo]) -> list[Violation]:
+    """Each ``publish(...)`` whose coroutine is dropped, in all files of the application."""
+    with shared_scan() as reader:
+        lost = [
+            (file, call)
+            for file in application_files(all_modules, reader)
+            for call in file.dropped_calls
+            if _means(call.target, publish)
+        ]
+    violations: list[Violation] = []
+    for file, call in lost:
+        written = f"{call.name}({call.argument})"
+        violations.append(
+            _finding(
+                _owning_module(file.module, all_modules)
+                or ModuleInfo(name=file.path.name, package=""),
+                rule="publish-not-awaited",
+                message=(
+                    f"`{written}`{f' in {call.function}' if call.function else ''} has no "
+                    "`await`, so the event is never published and no listener receives it."
+                ),
+                advice=(
+                    f"Write `await {written}`."
+                    if call.in_async
+                    else f"Outside an `async def`, write `publish_sync({call.argument})`, also "
+                    "from modulith; if async code calls the function, make it an `async def` "
+                    "and await."
+                ),
+                subjects=[f"{call.function or file.module} loses {written}"],
+                location=f"{file.location}:{call.line}",
+                known=False,
+            )
+        )
+    return violations
+
+
+# ---------------------------------------------------------------------------
 # Rule 5: data ownership (best-effort)
 # ---------------------------------------------------------------------------
 
@@ -1109,6 +1156,7 @@ def collect_violations(
         violations += _check_unimported_listeners(modules)
         if "event-schema" not in disabled:  # the check imports more of the application
             violations += _check_event_schemas(modules)
+        violations += _check_lost_publishes(modules)
         violations = [v for v in violations if v.rule not in disabled]
 
         comments = _ignore_comments(modules)
@@ -1146,8 +1194,9 @@ def _is_discoverable(module: ModuleInfo) -> bool:
 def _ignore_comments(modules: list[ModuleInfo]) -> dict[str, list[Ignore]]:
     """Every ignore comment by the ``path:line`` it applies to."""
     comments: dict[str, list[Ignore]] = {}
-    for module in modules:
-        scan = scan_module(module)
+    with shared_scan() as reader:
+        scans = application_scans(modules, reader)
+    for scan in scans:
         for file in (*scan.files, *scan.unreadable):
             for line, ignores in file.ignores.items():
                 # A plugin may report the absolute path instead of the portable one.

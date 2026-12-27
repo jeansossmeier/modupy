@@ -211,7 +211,7 @@ def test_a_misspelled_disabled_rule_is_logged_once(project, tmp_path: Path, capl
         "disabled_rules names no known rule: no-internal-import (known: "
         "contracts-is-sink, data-ownership, event-schema, listener-not-imported, "
         "missing-init, no-cyclic-dependency, no-internal-imports, own-process-import, "
-        "parse-error, undeclared-dependency, unused-ignore, use-contracts)"
+        "parse-error, publish-not-awaited, undeclared-dependency, unused-ignore, use-contracts)"
     ]
 
 
@@ -413,6 +413,67 @@ def test_an_ignore_comment_that_names_no_rule_is_refused(
     assert advice in result.stdout
 
 
+PLACED = "from modulith import event, publish\n\n\n@event\nclass Placed: ...\n\n\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "code", "reported"),
+    [
+        (
+            "orders/__init__.py",
+            "async def place():\n    publish(Placed())\n",
+            "orders:\n  [ERROR] publish-not-awaited: `publish(Placed(...))` in place has no `await`, "
+            "so the event is never published and no listener receives it. Write `await "
+            "publish(Placed(...))`.  (fakeapp/orders/__init__.py:9)",
+        ),
+        (
+            "orders/__init__.py",
+            "class Desk:\n    def place(self, placed):\n        publish(event=placed)\n",
+            "orders:\n  [ERROR] publish-not-awaited: `publish(placed)` in Desk.place has no `await`, "
+            "so the event is never published and no listener receives it. Outside an `async def`, "
+            "write `publish_sync(placed)`, also from modulith; if async code calls the function, "
+            "make it an `async def` and await.  (fakeapp/orders/__init__.py:10)",
+        ),
+        (
+            "main.py",
+            "import modulith\nmodulith.publish([Placed()][0])\n",
+            "main.py:\n  [ERROR] publish-not-awaited: `modulith.publish(...)` has no `await`, "
+            "so the event is never published and no listener receives it. Outside an `async def`, "
+            "write `publish_sync(...)`, also from modulith; if async code calls the function, "
+            "make it an `async def` and await.  (fakeapp/main.py:9)",
+        ),
+    ],
+    ids=["async", "plain", "outside the modules"],
+)
+def test_a_dropped_publish_is_reported_with_what_to_write(
+    project, name: str, code: str, reported: str
+) -> None:
+    result = project({name: PLACED + code})
+
+    assert result.exit_code == 1, result.output
+    assert reported in result.stdout
+
+
+@pytest.mark.parametrize("name", ["orders/__init__.py", "main.py"])
+def test_a_dropped_publish_can_be_ignored_on_its_line(project, name: str) -> None:
+    ignored = "publish(Placed())  # modulith: ignore[publish-not-awaited]\n"
+    result = project({name: f"{PLACED}async def place():\n    {ignored}"})
+
+    assert result.exit_code == 0, result.output
+    assert "✓ no boundary violations" in result.stdout
+
+
+def test_the_rule_about_dropped_publishes_can_be_disabled(project, tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith.verify]\ndisabled_rules = ["publish-not-awaited"]\n'
+    )
+
+    result = project({"orders/__init__.py": f"{PLACED}async def place():\n    publish(Placed())\n"})
+
+    assert result.exit_code == 0, result.output
+    assert "✓ no boundary violations" in result.stdout
+
+
 class _LineRule:
     @hookimpl
     def modulith_verify_module(self, module, all_modules) -> list[Violation]:
@@ -505,8 +566,19 @@ def test_a_strict_start_only_warns_about_what_earlier_versions_did_not_see(
             "no-cyclic-dependency",
         ),
         ({"shared.py": "def f(:\n"}, "parse-error"),
+        (
+            {"payments/s.py": "import modulith\n\n\ndef pay(e):\n    modulith.publish(e)\n"},
+            "publish-not-awaited",
+        ),
     ],
-    ids=["name in dead code", "quoted type", "single-file contracts", "their cycle", "unreadable"],
+    ids=[
+        "name in dead code",
+        "quoted type",
+        "single-file contracts",
+        "their cycle",
+        "unreadable",
+        "dropped publish",
+    ],
 )
 def test_what_0_13_2_accepted_is_reported_but_starts_and_ratchets(
     project, monkeypatch, tmp_path: Path, files: dict[str, str], rule: str

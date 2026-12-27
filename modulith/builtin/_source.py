@@ -370,6 +370,17 @@ class Construction(NamedTuple):
     passed_to: str | None  # the call it is the first argument of, or None
 
 
+class DroppedCall(NamedTuple):
+    """A call that is a statement of its own, so nothing takes what it returns."""
+
+    target: str
+    name: str  # as the source spells it
+    argument: str  # the first one in short: ``Placed(...)``, or ``...``
+    line: int
+    function: str  # qualname of the function around it, "" at module level
+    in_async: bool  # whether ``await`` may stand there
+
+
 @dataclass
 class Ignore:
     """One rule named by a ``# modulith: ignore[rule]`` comment."""
@@ -419,6 +430,7 @@ class SourceFile:
     classes: list[Definition] = field(default_factory=list)
     decorated: list[Definition] = field(default_factory=list)
     constructions: list[Construction] = field(default_factory=list)
+    dropped_calls: list[DroppedCall] = field(default_factory=list)
 
     # Module-level names: the module each is bound to, None for anything else.
     # A star import binds ``*``.
@@ -891,6 +903,8 @@ class _Scanner:
         self._decorated: list[_Defined] = []
         self._constructions: list[tuple[_Scope, list[str], int, list[str] | None]] = []
         self._first_arguments: dict[int, list[str]] = {}
+        self._dropped: list[tuple[_Scope, list[str], ast.Call]] = []
+        self._async_bodies: set[_Scope] = set()
         self._declared_exports: list[str] | None = None
         self._postponed = False  # ``from __future__ import annotations``
         self._star = False
@@ -903,6 +917,7 @@ class _Scanner:
             ast.Import: self._import,
             ast.ImportFrom: self._import_from,
             ast.Call: self._call,
+            ast.Expr: self._statement,
             ast.Assign: self._assign,
             ast.AnnAssign: self._annotated_assign,
             ast.If: self._if,
@@ -963,6 +978,19 @@ class _Scanner:
                 function = scope.qualname.removesuffix(".<locals>")
                 passed_to = scope.origin(outer, file.module) if outer else None
                 file.constructions.append(Construction(target, line, function, passed_to))
+        for scope, called, call in self._dropped:
+            target = scope.origin(called, file.module)
+            if target is not None:
+                file.dropped_calls.append(
+                    DroppedCall(
+                        target,
+                        ".".join(called),
+                        _in_short(_argument(call, 0, "event")),
+                        call.lineno,
+                        scope.qualname.removesuffix(".<locals>"),
+                        scope.home in self._async_bodies,
+                    )
+                )
 
     def _definition(
         self,
@@ -1101,6 +1129,12 @@ class _Scanner:
             self._constructions.append((scope, called, node.lineno, outer))
         return None
 
+    def _statement(self, node: ast.Expr, scope: _Scope, live: bool, place: int) -> None:
+        if live and isinstance(node.value, ast.Call):
+            function = _dotted_name(node.value.func)
+            if function is not None:
+                self._dropped.append((scope, function, node.value))
+
     def _dynamic_import(self, node: ast.Call, live: bool, *, relative: bool) -> None:
         """Record the import *node* performs, or list it as unresolved.
 
@@ -1182,6 +1216,8 @@ class _Scanner:
             self._maybe_called(parameter.annotation, default)
         around = self._with_type_parameters(node, scope)
         body = _Scope(around, f"{scope.nested(node.name)}.<locals>", body=node.body)
+        if isinstance(node, ast.AsyncFunctionDef):
+            self._async_bodies.add(body)
         parameters += [each for each in (args.vararg, args.kwarg) if each is not None]
         for parameter in parameters:
             body.others.add(parameter.arg)
@@ -1454,6 +1490,13 @@ class _Scanner:
             return []
         ast.increment_lineno(quoted, node.lineno - 1)
         return [(quoted, scope, False, _TYPE)]
+
+
+def _in_short(argument: ast.expr | None) -> str:
+    """``Placed(...)`` for a call, a name as it is, and ``...`` for anything else."""
+    if isinstance(argument, ast.Call):
+        return f"{_in_short(argument.func)}(...)"
+    return ".".join((argument and _dotted_name(argument)) or ["..."])
 
 
 def _names_class(name: str) -> bool:

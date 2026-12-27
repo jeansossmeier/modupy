@@ -35,7 +35,7 @@ The same three facts appear in the startup log as `discovered 4 module(s): contr
 
 ## A listener never fires
 
-Start `modulith dev myapp.main:app`, repeat the request and read the `event:` line it prints ([cli.md](cli.md#modulith-dev)). No line: nothing was published. `nobody listens`: causes 1 to 3. `FAILED`: the listener ran and raised at the line it names. Otherwise work down the list; stop at the first cause that matches.
+Start `modulith dev myapp.main:app`, repeat the request and read the `event:` line it prints ([cli.md](cli.md#modulith-dev)). No line: nothing was published; `modulith verify` finds a `publish()` without `await` (`publish-not-awaited`). `nobody listens`: causes 1 to 3. `FAILED`: the listener ran and raised at the line it names. Otherwise work down the list; stop at the first cause that matches.
 
 1. **The file holding the `@listener` is never imported.** A module's `__init__.py` must import it; discovery imports only the package itself.
 
