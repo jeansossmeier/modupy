@@ -184,6 +184,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A worker's redirect to `//evil.example/` no longer leaves your host: the proxy sent it to the client as it was
 - modupy refuses a `pyproject.toml` above the working directory that somebody else could have put there: one that belongs to, or can be written by, a user who has no such right on the working directory. It decides which package is imported. The working directory's own file is always trusted
 - modupy refuses a state directory for the `shm` broker when another user owns a directory above it or may write there through an ACL
+- The image that `modulith extract` describes runs as a user of its own, uid 10001, where it ran as root. A directory you mount for the service to write to must belong to that uid
 - A stored event or a broker message can no longer make a worker build a class that is neither a dataclass nor marked `@event`, whatever type name it carries, with or without `allowed_event_types`
 - User names, passwords and the whole query of a database or broker URL are masked in every message, `postgresql+psycopg://***@db.example.com:5432/app?***`. 0.13.2 showed the user name, most query values, and the end of a password that holds an `@`
 
@@ -286,7 +287,7 @@ Processes and brokers
 - If you build links from `request.base_url`, let only your own host names through your ingress
 - A process that must outlive the worker that started it needs `subprocess.Popen(..., start_new_session=True)`
 - Two modupy apps on one machine need their own `--worker-port-base`
-- Kubernetes and extracted services: run `modulith k8s-manifest --force` and `modulith extract` again. The new files carry the timeouts that stop occasional 502s behind a load balancer, and the outbox settings of your `pyproject.toml`. In a pod they win over the same variable in the Secret, so change them in `pyproject.toml` and generate again
+- Kubernetes and extracted services: run `modulith k8s-manifest --force` and `modulith extract` again. The new files carry the timeouts that stop occasional 502s behind a load balancer, and the outbox settings of your `pyproject.toml`. The extracted image no longer runs as root, so `chown -R 10001` what a volume of the old one holds. In a pod the settings win over the same variable in the Secret, so change them in `pyproject.toml` and generate again
 - Kubernetes pods, extracted services and workers you start by hand send every event they publish to the broker, also one that only their own module listens to, because somebody else may listen to it. While the broker is down, such a `publish()` outside a transaction raises after the module's own listeners have run. Set `MODULITH_REMOTE_EVENT_TYPES` on them to the events that others listen to, or to an empty string, and every other event stays in the process
 
 Tests

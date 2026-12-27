@@ -1286,8 +1286,8 @@ dependency (`dependencies = ["modupy[fastapi,cli,postgres]"]`, or
 modupy, not to your project, so `pip install '.[fastapi,cli,postgres]'` finds
 none. Copy the source before installing, because `pip install .` builds
 your package. The Dockerfile `modulith extract` generates follows the same
-order. These images run as root, and so does the generated one.
-[Running as a Non-Root User](#running-as-a-non-root-user) adds the lines that
+order, and runs as a user of its own. The images below run as root:
+[Running as a Non-Root User](#running-as-a-non-root-user) has the lines that
 drop privileges.
 
 Run `modulith` commands in the directory that holds `pyproject.toml`, the
@@ -1381,8 +1381,16 @@ user:
 ```dockerfile
 RUN useradd --create-home --uid 10001 app \
  && chown -R app:app /app
-USER app
+USER 10001
 ```
+
+`USER` takes the uid and not the name, because Kubernetes' `runAsNonRoot`
+refuses an image whose user is a name.
+
+The Dockerfile that `modulith extract` writes has these lines, and creates the
+directories that `state_dir`, `sqlite_path` and `hint_path` in your
+`broker_options` name, owned by that user. A directory you mount, such as one
+for a SQLite file, must be writable by uid 10001.
 
 **SHM broker state directory.** The default `shm` broker keeps its SQLite store
 in a state directory, and the new user must own that directory. modupy creates
@@ -1404,7 +1412,7 @@ RUN useradd --create-home --uid 10001 app \
  && mkdir -p /var/lib/myapp/modulith \
  && chown -R app:app /app /var/lib/myapp/modulith \
  && chmod 700 /var/lib/myapp/modulith
-USER app
+USER 10001
 ENV MODULITH_BROKER_STATE_DIR=/var/lib/myapp/modulith
 ```
 
@@ -1590,8 +1598,15 @@ Readiness uses
 `httpGet /health`; liveness uses `tcpSocket` so a temporary broker outage does
 not crash-loop a healthy pod. No `resources` or Secret objects are emitted,
 and no `securityContext`: pods run as the image's user. Once the image runs as
-a non-root user ([Running as a Non-Root User](#running-as-a-non-root-user)),
-add `runAsNonRoot` and related fields with a patch or overlay.
+a non-root user, as the one of `modulith extract` does
+([Running as a Non-Root User](#running-as-a-non-root-user)), have Kubernetes
+refuse any other with a patch or overlay that adds this to each Deployment under
+`spec.template.spec`:
+
+```yaml
+securityContext:
+  runAsNonRoot: true
+```
 
 `modulith k8s-manifest` refuses to generate manifests for a broker that cannot be shared across pods: `memory`, `shm`, or `database` pointed at a `sqlite://` URL. Configure `database` with a networked URL (`postgresql://`, `mysql://`) or `redis-streams` first.
 
