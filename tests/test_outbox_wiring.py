@@ -273,6 +273,24 @@ async def test_the_wrong_with_statement_names_the_right_one(
             pass
 
 
+async def test_what_is_no_sessionmaker_is_refused_with_what_to_pass(
+    engine: AsyncEngine, store: PostgresPublicationStore, tmp_path: Path
+) -> None:
+    async def get_session() -> AsyncIterator[AsyncSession]:
+        async with async_sessionmaker(engine)() as session:
+            yield session
+
+    for given, named in [(engine, "AsyncEngine"), (get_session, "async_generator")]:
+        with pytest.raises(TypeError) as refused:
+            async with transaction(given):
+                pass
+        assert "takes a sessionmaker, such as async_sessionmaker(engine)" in str(refused.value)
+        assert str(refused.value).endswith(f"got {named}")
+    with pytest.raises(TypeError, match=r"takes a sessionmaker, .* got Engine$"):
+        with transaction(create_engine(f"sqlite:///{tmp_path / 'sync.db'}")):
+            pass
+
+
 async def test_one_transaction_call_runs_one_block(
     engine: AsyncEngine, store: PostgresPublicationStore
 ) -> None:

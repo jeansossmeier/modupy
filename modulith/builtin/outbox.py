@@ -372,9 +372,16 @@ class transaction(Generic[_S]):
         it was opened here."""
         if self._block is not None:
             raise RuntimeError("write transaction(...) in each `with`: one call runs one block")
+        session = self._sessions
         # A session class has commit() too, and is called like a sessionmaker.
-        borrowed = hasattr(self._sessions, "commit") and not isinstance(self._sessions, type)
-        session = self._sessions if borrowed else self._sessions()
+        borrowed = hasattr(session, "commit") and not isinstance(session, type)
+        if not borrowed and callable(session):
+            session = session()
+        if not hasattr(session, "commit"):
+            raise TypeError(
+                "transaction() takes a sessionmaker, such as async_sessionmaker(engine), or an "
+                f"open SQLAlchemy session, got {type(session).__name__}"
+            )
         needed = "async with" if inspect.iscoroutinefunction(session.commit) else "with"
         if statement != needed:
             raise TypeError(
