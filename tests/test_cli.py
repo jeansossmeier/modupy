@@ -1312,6 +1312,24 @@ def _run_processes_with_main(
             "exception handlers: ValueError",
             id="exception-handlers",
         ),
+        pytest.param(
+            "from contextlib import asynccontextmanager\n"
+            "from modulith import bootstrap\n"
+            "from modulith.builtin import outbox\n"
+            "async def create_tables():\n"
+            "    pass\n"
+            "@asynccontextmanager\n"
+            "async def lifespan(app):\n"
+            "    await create_tables()\n"
+            "    bootstrap()\n"
+            "    outbox.start()\n"
+            "    yield\n"
+            "    await outbox.shutdown()\n"
+            "app = FastAPI(lifespan=lifespan)\n"
+            "app.include_router(router, prefix='/orders')\n",
+            "calls at startup: create_tables\n",
+            id="lifespan",
+        ),
     ],
 )
 def test_run_processes_warns_about_what_the_app_adds_that_no_worker_runs(

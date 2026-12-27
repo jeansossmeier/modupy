@@ -1416,7 +1416,7 @@ def test_an_order_is_fulfilled(database):
 - The app's own engine has to read `MODULITH_OUTBOX_URL` as well, or the test
   writes to your development database.
 - `migrate` creates only modupy's tables. Create your own in the lifespan, as the
-  README does, or in the fixture, with your migrations.
+  README does for one process, or in the fixture, with your migrations.
 - For a test of what a listener does, not of its delivery, mark it
   `@pytest.mark.modulith_no_outbox`: `publish()` then delivers in memory, before
   it returns.

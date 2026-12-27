@@ -107,7 +107,8 @@ middleware and this outbox wiring are absent from every worker. A login check ke
 `main.py` therefore stops guarding the module's routes. `modulith run` and
 `modulith dev` import `main.py` once, in a short-lived process before any worker
 starts, and log a startup warning naming the middleware, dependencies and
-exception handlers the app adds (not its lifespan); an import still going after
+exception handlers the app adds, and what its lifespan calls before the `yield`
+besides modupy and the standard library; an import still going after
 5 seconds skips the warning. Put the login check on the module's own
 `router`, as the README's layout rules show. Set `outbox_url` (below)
 so each worker binds the store itself. A worker whose `outbox` is not
@@ -913,7 +914,7 @@ too; they look for the app in `myapp/main.py`, `myapp/app.py`, `main.py` and
 
 | Startup warning | What it means | What to do |
 |---|---|---|
-| `sets up what no worker runs` | middleware, `dependencies=`, exception handlers and `configure()` options of `main.py` have no effect in a worker | put checks on the module's `router`, middleware in a proxy in front of modupy, options in `[tool.modulith]` or `MODULITH_*` variables |
+| `sets up what no worker runs` | middleware, `dependencies=`, exception handlers and `configure()` options of `main.py` have no effect in a worker, and `calls at startup` names what its lifespan calls and a worker does not | put checks on the module's `router`, middleware in a proxy in front of modupy, options in `[tool.modulith]` or `MODULITH_*` variables; create tables before the start |
 | `does not serve these routes, but workers do` | a module's `router` that `main.py` leaves out, or API docs it turns off, become public | take the routes off that `router` or guard them there; block the docs URLs in the ingress |
 | `serves URLs that answer 404 under the process topology` | routes on the app itself, mounts, and a router mounted under another prefix | mount each router at `/<module>`; move the app's own routes onto a module's `router` |
 | `WebSocket routes answer 403` | the proxy forwards HTTP only | use server-sent events, or `--topology single` |

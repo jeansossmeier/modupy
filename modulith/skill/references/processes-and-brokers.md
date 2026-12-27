@@ -69,7 +69,7 @@ A worker builds its own app from the module's `router`. Nothing your `main.py` a
 | a login check, rate limit or other `dependencies=` on `FastAPI(...)` or on `include_router(...)` | not run: the routes are open | on the module's own router (below) |
 | middleware (CORS, sessions, request ids) | not run | in a reverse proxy in front of modupy |
 | exception handlers | not run: the exception becomes a 500 | raise `HTTPException` in the module |
-| the lifespan | not run | outbox: set `outbox_url` ([outbox.md](outbox.md)); other resources: create them when the module is imported, or on first use |
+| the lifespan | not run | outbox: set `outbox_url` ([outbox.md](outbox.md)); tables: create them before the start; other resources: create them when the module is imported, or on first use |
 | routes defined on `app` itself, a prefix other than `/<module>` | do not exist | a module's `router` |
 | `configure(...)` | not run | `pyproject.toml`, the environment, or the same call at the top of `myapp/__init__.py` |
 | leaving a module's `router` out, `FastAPI(openapi_url=None)` | the routes and `/<module>/docs` are public | keep private routes off `router`; block the docs URLs in the ingress |
@@ -106,10 +106,11 @@ WARNING:  myapp.main:app sets up what no worker runs: a worker, under the proces
   middleware: CORSMiddleware
   dependencies added to the routes of orders: require_user
   exception handlers: OutOfStock
-Put a check a module's routes need on that module's own router, APIRouter(dependencies=[Depends(...)]), raise HTTPException in the module instead of relying on an app exception handler, and put app-wide middleware such as CORS in a proxy in front of modupy. ...
+  calls at startup: create_tables
+Put a check a module's routes need on that module's own router, APIRouter(dependencies=[Depends(...)]), raise HTTPException in the module instead of relying on an app exception handler, create tables before the workers start, and put app-wide middleware such as CORS in a proxy in front of modupy. ...
 ```
 
-The warning is only a warning: the workers start and serve the routes without the check. It does not report the lifespan. Treat any such line as a bug to fix before shipping.
+The warning is only a warning: the workers start and serve the routes without the check. `calls at startup` lists what the lifespan calls before its `yield`, without modupy's own functions and the standard library's. Treat any such line as a bug to fix before shipping.
 
 More startup lines to act on:
 

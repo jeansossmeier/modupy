@@ -59,7 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `--json` on `verify`, `doctor`, `info`, `events`, `broker dead-letter` and `outbox status`, `log`, `failing` and `dead-letter` prints one JSON document on stdout, with the same exit code
 - `modulith doctor` also connects to the configured broker, and exits 1 when it does not answer within five seconds or when a worker could not start. It exited 0 with a broker that was down
 - A misspelled `broker_options` key, an option of another broker, an unknown `[tool.modulith.verify]` key, a near miss of a `MODULITH_*` variable and a `[tool.modulith.subscriptions]` key that names no module are logged as a WARNING that says which one you meant. They were ignored without a word
-- `modulith run`, `dev`, `k8s-manifest` and `extract` warn about what one process per module changes: a login check, middleware or exception handler in `main.py` that no worker runs, routes that become public, URLs that answer 404 there, and WebSocket routes, which the proxy does not forward
+- `modulith run`, `dev`, `k8s-manifest` and `extract` warn about what one process per module changes: a login check, middleware, exception handler or startup call, such as `create_tables()`, in `main.py` that no worker runs, routes that become public, URLs that answer 404 there, and WebSocket routes, which the proxy does not forward
 - `modulith openapi --output -` and `modulith audit --output -` write to stdout, and `modulith docs` takes `--output`
 
 #### Tests and editors
