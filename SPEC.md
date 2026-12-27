@@ -1141,7 +1141,8 @@ but before the fenced acknowledgement commits can cause a duplicate.
 
 Canonical `state_dir`, `sqlite_path`, and `hint_path` resolve to absolute,
 package-namespaced paths under a private per-user directory (`0700` directories
-and `0600` files on POSIX, owned by the effective user). A directory above them
+and `0600` files on POSIX, owned by the effective user). `shm_name` is the older
+name of `hint_path`, read when that is not set. A directory above them
 that another user could use to replace them is rejected: one that neither the
 effective user nor root owns, or that others may write to, through its mode or an
 ACL, without the sticky bit. Group write access passes for the effective user's

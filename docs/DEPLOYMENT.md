@@ -1375,10 +1375,9 @@ The Postgres credentials are throwaway demo values, and this file publishes no P
 
 ### Running as a Non-Root User
 
-To run as a non-root user, add these lines to any of the three Dockerfiles
-after `RUN pip install`. `COPY` leaves its files owned by root whatever `USER`
-says, so the `chown` follows it and gives the application directory to the new
-user:
+To run as a non-root user, add these lines to either Dockerfile after
+`RUN pip install`. `COPY` leaves its files owned by root whatever `USER` says,
+so the `chown` follows it and gives the application directory to the new user:
 
 ```dockerfile
 RUN useradd --create-home --uid 10001 app \

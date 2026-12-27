@@ -209,6 +209,7 @@ modulith doctor
 - a connection URL that its driver would misread. Write `@` as `%40`, `/` as `%2F`, `?` as `%3F`, `#` as `%23` and `[` as `%5B` in user names and passwords, and a `%` in a database or file name as `%25`
 - a `@listener` that could never run
 - a `pyproject.toml` or state directory that another user controls
+- `dispatch_concurrency` with `redis-streams` that is not a whole number of 1 or more, such as `0` or `"3"`. 0.13.2 did not read it there
 
 A WARNING about an unknown option or variable means that it never did anything. Correct the name, or delete it. An option of the broker shows up only with that broker configured, so run this with the settings of production, not of your laptop.
 
@@ -239,6 +240,8 @@ pytest
 ```bash
 modulith migrate
 ```
+
+If your 0.13.2 processes run `modulith migrate` themselves when they start, as in a container's start command, take that out of their start before you migrate. One that restarts afterwards ends with `Can't locate revision identified by '0010_outbox_sqlite_pending'` and does not come back.
 
 Then update the processes that listen to events, and after them the ones that publish. Until all of them run this release, add no field to an event: 0.13.2 cannot read an event with a field it does not know.
 

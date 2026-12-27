@@ -345,7 +345,7 @@ Inside the block, the other modules of the package are unloaded, each name in `m
 
 - `@pytest.mark.modulith_isolated`: runs the test in a fresh `python -m pytest` subprocess (it sees `MODULITH_ISOLATED_SUBPROCESS=1`), for import-time state that a re-import cannot reset. It runs in the directory where you started pytest, with the options of the whole run, from `addopts`, `PYTEST_ADDOPTS` and the command line.
 - **Debugging an isolated test**: run pytest with `-s` for a `breakpoint()`, or with `--pdb`. The subprocess then uses your terminal, without a time limit. Without `-s`, a `breakpoint()` fails the test at once.
-- **Coverage of an isolated test**: none. Code that only isolated tests reach counts as not covered.
+- **Coverage of an isolated test**: counted only when coverage measures subprocesses: set `patch = subprocess` under `[run]` in its configuration. Without it, code that only isolated tests reach counts as not covered.
 - `modulith_isolated_timeout` (ini option, seconds, default `300`): the subprocess limit. Past it: `AssertionError: isolated subprocess for <test id> timed out after 1.0s (tune via the modulith_isolated_timeout ini option)`.
 - `@pytest.mark.modulith_no_outbox`: no outbox store is bound in this test, so events dispatch in memory and the outbox tables are not needed.
 
