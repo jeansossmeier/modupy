@@ -157,6 +157,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Requests no longer fail now and then with a 502 from a healthy worker: after a few seconds without traffic, when another request to the module raised, or while the proxy was under heavy load
 - `modulith run` and `dev` with one process per module refuse a configuration that no worker can start with, with the message and the fix `modulith doctor` gives. Every worker crashed six times instead, behind a proxy that answered 502
+- A request that is cut off in the middle, because its worker died or because a reload or a shutdown did not wait any longer, is one WARNING that names the request and the module, instead of up to 120 lines of traceback. The client's connection still breaks off, so it cannot take the part it has for the whole
+- A WebSocket request to the process topology gets `403`, as the startup warning says, also when no WebSocket library is installed. It got `404` there
 - `WEB_CONCURRENCY` no longer multiplies the servers inside each worker, and the proxy forwards every HTTP method, where it answered some with 405
 - `modulith run` and `dev` no longer wait for ever at startup when importing the application starts a process or thread that keeps running, or when a signal arrives during the import
 - `modulith run` and `dev` with one process per module print what an application printed before its import took over 5 s, which often says what it was waiting for. Loading FastAPI no longer counts towards the 5 s

@@ -63,6 +63,7 @@ from ._uvicorn import KEEP_ALIVE_S
 from ._worker import (
     LIVENESS_PROBE_TARGET,
     install_access_log_filter,
+    install_filter_once,
     module_router,
     quiet_httpx,
     quiet_uvicorn_lifecycle,
@@ -1386,8 +1387,9 @@ async def _serve_uvicorn(
 
     After a shutdown signal, requests still in flight get ``_SHUTDOWN_TIMEOUT``
     seconds to finish, the time ``stop()`` then gives the workers, before
-    uvicorn cancels them; one waiting on a worker that never answers would
-    otherwise hold the proxy, and every worker behind it, up for good.
+    uvicorn cancels them, each with one WARNING that names it; one waiting on a
+    worker that never answers would otherwise hold the proxy, and every worker
+    behind it, up for good.
 
     The proxy trusts ``X-Forwarded-For`` and ``X-Forwarded-Proto`` only from
     the addresses in ``FORWARDED_ALLOW_IPS``, and from no one when it is unset:
@@ -1400,7 +1402,7 @@ async def _serve_uvicorn(
     from uvicorn.config import LOGGING_CONFIG
     from uvicorn.logging import AccessFormatter
 
-    from .proxy import answered_by
+    from .proxy import InterruptedRequestFilter, answered_by
 
     class ProxyAccessFormatter(AccessFormatter):
         def formatMessage(self, record: logging.LogRecord) -> str:
@@ -1420,6 +1422,7 @@ async def _serve_uvicorn(
         proxy_headers=False,
     )
     install_access_log_filter()
+    install_filter_once("uvicorn.error", InterruptedRequestFilter())
     quiet_uvicorn_lifecycle()
     quiet_httpx()
 
