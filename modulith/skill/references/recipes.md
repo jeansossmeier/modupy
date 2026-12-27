@@ -111,7 +111,7 @@ class OrderShipped:
     tracking_number: str
 ```
 
-Publish it from the owning module, after the module's own state is written. In the `__init__.py` that `modulith add module` wrote, put this above the `router` re-export, and leave `status()` until recipe 7 replaces its route:
+Publish it from the owning module, after the module's own state is written. In the `__init__.py` that `modulith add module` wrote, put the two imports at the top, under the docstring, and the rest above the `router` re-export. Leave `status()` until recipe 7 replaces its route:
 
 ```python
 # myapp/shipping/__init__.py
@@ -172,7 +172,7 @@ async def on_payment(event: PaymentReceived) -> None:
 Import it from the module's `__init__.py`, or it never registers and `modulith verify` fails with `listener-not-imported`:
 
 ```python
-# myapp/shipping/__init__.py, add at the end
+# myapp/shipping/__init__.py, add at the end, but above the `router` re-export and its comment
 # Importing handlers registers its @listener functions. It sits at the bottom
 # because handlers.py imports `ship` from this package.
 from myapp.shipping import handlers as handlers  # noqa: E402
