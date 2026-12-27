@@ -185,6 +185,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - modupy refuses a `pyproject.toml` above the working directory that somebody else could have put there: one that belongs to, or can be written by, a user who has no such right on the working directory. It decides which package is imported. The working directory's own file is always trusted
 - modupy refuses a state directory for the `shm` broker when another user owns a directory above it or may write there through an ACL
 - A stored event or a broker message can no longer make a worker build a class that is neither a dataclass nor marked `@event`, whatever type name it carries, with or without `allowed_event_types`
+- Errors and warnings about a stored event or a broker message quote at most 200 characters of a name or value in it. One message could write a log line as long as the largest payload, 16 MiB
 - User names, passwords and the whole query of a database or broker URL are masked in every message, `postgresql+psycopg://***@db.example.com:5432/app?***`. 0.13.2 showed the user name, most query values, and the end of a password that holds an `@`
 
 ### Upgrade checklist
