@@ -452,7 +452,9 @@ async def test_shutdown_cancels_a_delivery_that_hangs_and_leaves_its_row_uncharg
         _runtime.event_bus.register(ItemImported, index_item)
         _runtime.bind_configured_outbox()
         await asyncio.sleep(0)
-        await _until(lambda: not outbox._sweeping)  # the row is the commit's to deliver
+        # The row is the commit's to deliver. The set can also hold a sweep that
+        # another test left on a stopped loop, so only this one is asked about.
+        await _until(lambda: outbox._retry_task not in outbox._sweeping)
     started = _hang(monkeypatch)
     async with transaction(async_sessionmaker(engine)):
         await publish(ItemImported(1))

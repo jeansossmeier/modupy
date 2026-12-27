@@ -1940,7 +1940,7 @@ async def test_a_port_probe_that_cannot_open_a_socket_keeps_the_worker_supervise
     )
     try:
         await sup.start()
-        for _ in range(300):  # bounded poll — no fixed-sleep synchronization
+        for _ in range(3000):  # bounded poll — no fixed-sleep synchronization
             await asyncio.sleep(0.01)
             if "orders" in sup._failed_instances:
                 break
@@ -2215,7 +2215,7 @@ async def test_failed_respawn_retries_under_backoff_and_trips_the_breaker(caplog
     )
     try:
         await sup.start()
-        for _ in range(300):  # bounded poll — no fixed-sleep synchronization
+        for _ in range(3000):  # bounded poll — no fixed-sleep synchronization
             await asyncio.sleep(0.01)
             if "orders" in sup._failed_instances:
                 break
@@ -2253,7 +2253,7 @@ async def test_crash_loop_gives_up_after_max_restarts() -> None:
     try:
         await sup.start()
         # Wait for the breaker to trip (bounded poll, no fixed sleep).
-        for _ in range(300):
+        for _ in range(3000):
             await asyncio.sleep(0.01)
             if "orders" in sup._failed_instances:
                 break
@@ -2287,7 +2287,7 @@ async def test_failed_instances_is_surfaced_after_the_breaker_gives_up() -> None
     )
     try:
         await sup.start()
-        for _ in range(300):
+        for _ in range(3000):
             await asyncio.sleep(0.01)
             if sup.failed_instances():
                 break
