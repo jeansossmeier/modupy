@@ -1263,7 +1263,9 @@ def _quoted(value: Any) -> str:
     """The start of ``repr(value)``, for a name or a value from the input."""
     if type(value) is str:  # no repr of megabytes
         value = value[: _MAX_QUOTED_CHARS + 1]
-    return _cut(repr(value), _MAX_QUOTED_CHARS + 2)
+    text = repr(value)
+    # The quotes around a str do not count.
+    return text if len(text) <= _MAX_QUOTED_CHARS + 2 else f"{text[: _MAX_QUOTED_CHARS + 1]}..."
 
 
 def _path(steps: Iterable[Any], *, exact: bool = True) -> str:

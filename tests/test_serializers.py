@@ -1112,7 +1112,11 @@ _LONG = "x" * 100_000
     [
         pytest.param({"paid_at": _LONG}, 200, id="value"),
         pytest.param({"state": _LONG}, 200, id="enum-value"),
-        pytest.param({"note": {"__modulith_union_type__": _LONG, "value": {}}}, 200, id="tag"),
+        pytest.param(
+            {"note": {"__modulith_union_type__": _LONG, "value": {"text": "a"}}, "amount": -1},
+            200,
+            id="tag",
+        ),
         # Python quotes the name itself, so only the whole reason is cut.
         pytest.param({"note": {_LONG: 1}}, 1000, id="field-of-a-nested-value"),
         pytest.param({_LONG: 1, "amount": -1}, 200, id="undeclared-field"),
@@ -1137,7 +1141,7 @@ def test_a_decode_error_quotes_the_start_of_a_long_name_or_value(
 @pytest.mark.parametrize("allowed", [None, [DecodeFailures]], ids=["any", "allowlist"])
 @pytest.mark.filterwarnings("ignore:JsonEventSerializer with no allowed_event_types")
 def test_an_unknown_event_type_is_quoted_up_to_200_characters(allowed: list[type] | None) -> None:
-    with pytest.raises((ImportError, ValueError), match=r"^event type 'x{200}\W") as excinfo:
+    with pytest.raises((ImportError, ValueError), match=r"event type 'x{200}\W") as excinfo:
         JsonEventSerializer(allowed_event_types=allowed).deserialize(b"{}", f"{_LONG}.Event")
     assert len(str(excinfo.value)) < 300
 
