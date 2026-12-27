@@ -22,12 +22,12 @@ from modulith.adapters import redis_broker
 from modulith.cli import app
 from modulith.config import (
     _BROKER_OPTION_KEYS,
+    _MAX_PAYLOAD_BYTES_ENV,
     Configuration,
     ConfigurationError,
     load_configuration,
 )
 from modulith.k8s import k8s_name, render_manifests, settings_left_to_the_image
-from modulith.serializers import _MAX_PAYLOAD_BYTES_ENV
 from modulith.supervisor import WorkerSpec
 
 runner = CliRunner()
