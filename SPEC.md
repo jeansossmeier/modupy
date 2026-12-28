@@ -728,7 +728,7 @@ Exposed via the CLI and as plugin-callable APIs:
 - `modulith outbox log [TEXT]` — what happened to the publications of the last 24 hours (`--since`), one line each, the archived ones included: state, listener, attempts and last error. `TEXT` keeps those whose payload, event type or listener contains it, or whose id it is; the database does the search. The payload itself is printed only with `--payload`
 - `modulith outbox retry <id>` — force retry of a specific publication, ignoring its backoff, under the same claim or advisory lock the sweep takes; a dead-lettered row gets a fresh attempt budget, and a row a live peer holds is left to it. A lapsed lease holds nothing, so the row of a process that died is delivered. Exit code 1 when the listener failed again, the SHM broker's store was still full, or the row was left to its holder
 - `modulith outbox purge --older-than=30d` — clean up completed records; `--dry-run` counts them
-- `modulith outbox dead-letter` — list dead-lettered events for manual inspection; `--retry-all` resubmits them, prints each one's outcome (delivered, failed again with its error, or not attempted because a peer holds it or retried it first) and exits 1 when any failed again. `--event` and `--listener` narrow both to a class or dotted name; a module's name selects all its listeners
+- `modulith outbox dead-letter` — list dead-lettered events for manual inspection; `--retry-all` resubmits them, prints each one's outcome (delivered, failed again with its error, or not attempted because a peer holds it or retried it first) and exits 1 when any failed again. `--event` and `--listener` narrow both to a class or dotted name; a module's name selects all its listeners. When nothing matches them, stderr names the events and listeners that have dead letters, and the exit code stays 0
 - `modulith outbox failing` — list publications that are failing but not yet dead-lettered, with attempts, last error and next retry time
 
 A list prints one line per publication whatever its error holds. `status`, `log`, `dead-letter` and `failing` take `--json`: the counts as one object, with `no_listener` as a count per listener id (`null` where the store or the configuration cannot tell), the others as `{"publications": [...]}`, whose objects hold `id`, `event_type`, `listener`, `state`, `attempt_count`, `last_error`, `published_at`, `last_attempt_at`, `next_retry_at` and `completed_at`, plus `outcome` for `--retry-all` and `payload` for `log --payload`. `retry`, `purge` and `--retry-all` first name the database they change. A database that cannot be used, or that lacks the tables, ends any of them with one `error:` line and exit code 1.
@@ -826,7 +826,7 @@ It records nothing, so it runs in a read-only directory and reports the same thi
 
 ### 8.6 Event Schemas
 
-An event outlives the code that published it: rows wait in the outbox, messages wait in a broker, and during a rolling deploy two versions of the application read each other's events. `modulith events --update-schemas` records the fields of every event class the application defines in `.modulith-event-schemas.json`, in the working directory or beside `pyproject.toml`. Commit the file. From then on `verify` and `doctor` compare the event classes with it, nested dataclasses and their subclasses, lists, unions, enums and typed dicts included:
+An event outlives the code that published it: rows wait in the outbox, messages wait in a broker, and during a rolling deploy two versions of the application read each other's events. `modulith events --update-schemas` records the fields of every event class the application defines, one without `@event` that something publishes or listens to included, in `.modulith-event-schemas.json`, in the working directory or beside `pyproject.toml`. Commit the file. From then on `verify` and `doctor` compare the event classes with it, nested dataclasses and their subclasses, lists, unions, enums and typed dicts included:
 
 | Change | Result |
 |---|---|
@@ -1141,7 +1141,8 @@ but before the fenced acknowledgement commits can cause a duplicate.
 
 Canonical `state_dir`, `sqlite_path`, and `hint_path` resolve to absolute,
 package-namespaced paths under a private per-user directory (`0700` directories
-and `0600` files on POSIX, owned by the effective user). A directory above them
+and `0600` files on POSIX, owned by the effective user). `shm_name` is the older
+name of `hint_path`, read when that is not set. A directory above them
 that another user could use to replace them is rejected: one that neither the
 effective user nor root owns, or that others may write to, through its mode or an
 ACL, without the sticky bit. Group write access passes for the effective user's

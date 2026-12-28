@@ -37,6 +37,8 @@ import unicodedata
 
 from ._uvicorn import CONTAINER_ENV
 from .config import (
+    _BROKER_OPTION_KEYS,
+    _REDIS_PYPROJECT_ONLY,
     Configuration,
     ConfigurationError,
     _configured_broker_url,
@@ -52,46 +54,6 @@ _BROKER_SECRET_KEY = "url"
 _URL_LIKE_OPTION_KEYS = frozenset({"url", "dsn"})
 
 _SINGLE_HOST_BROKERS = frozenset({"memory", "shm"})
-
-# Forward only documented database option env vars; credentials stay in a Secret.
-_DATABASE_BROKER_OPTION_KEYS = frozenset(
-    {
-        "batch_size",
-        "busy_timeout_ms",
-        "completion_mode",
-        "dispatch_concurrency",
-        "expected_consumer_groups",
-        "max_delivery_attempts",
-        "max_overflow",
-        "max_payload_bytes",
-        "no_subscriber_policy",
-        "no_subscriber_wait_poll_interval_ms",
-        "no_subscriber_wait_timeout_seconds",
-        "orphan_replay_policy",
-        "orphan_retention_seconds",
-        "poll_interval_ms",
-        "pool_pre_ping",
-        "pool_size",
-        "prune_interval_seconds",
-        "reclaim_stale_seconds",
-        "retention_age_seconds",
-        "retention_count",
-        "retry_backoff_base_seconds",
-        "retry_backoff_cap_seconds",
-        "schema",
-        "sqlite_synchronous",
-        "state_dir",
-    }
-)
-
-# Redis accepts these established names; its other options lack an environment contract.
-_REDIS_OPTION_ENV_NAMES = {
-    "max_stream_len": _REDIS_BROKER_ENV_ALIASES["MODULITH_BROKER_MAX_STREAM_LEN"],
-    "stream_prefix": _REDIS_BROKER_ENV_ALIASES["MODULITH_BROKER_STREAM_PREFIX"],
-    "retry_backoff_base_seconds": "MODULITH_BROKER_RETRY_BACKOFF_BASE_SECONDS",
-    "retry_backoff_cap_seconds": "MODULITH_BROKER_RETRY_BACKOFF_CAP_SECONDS",
-    "dispatch_concurrency": "MODULITH_BROKER_DISPATCH_CONCURRENCY",
-}
 
 # Read by a worker and settable from the environment. The others are the
 # supervisor's, or are already in every pod's environment.
@@ -199,19 +161,29 @@ def require_shared_broker(cfg: Configuration) -> None:
         )
 
 
+def _option_variables(broker: str) -> dict[str, str]:
+    """The variable a pod reads each option of a built-in broker from.
+
+    Without the connection URL, a credential that belongs in the Secret.
+    """
+    keys = _BROKER_OPTION_KEYS.get(broker, frozenset()) - _URL_LIKE_OPTION_KEYS
+    names = {key: f"MODULITH_BROKER_{key.upper()}" for key in keys}
+    if broker == "redis-streams":
+        names = {
+            key: _REDIS_BROKER_ENV_ALIASES.get(name, name)
+            for key, name in names.items()
+            if key not in _REDIS_PYPROJECT_ONLY
+        }
+    return names
+
+
 def _broker_option_env(cfg: Configuration) -> dict[str, str]:
     """The broker options in effect here, by the environment variable a pod reads them from.
 
     The environment wins over the configuration file, as in the broker itself.
     """
-    if cfg.broker == "database":
-        names = {key: f"MODULITH_BROKER_{key.upper()}" for key in _DATABASE_BROKER_OPTION_KEYS}
-    elif cfg.broker == "redis-streams":
-        names = _REDIS_OPTION_ENV_NAMES
-    else:
-        return {}
     env: dict[str, str] = {}
-    for key, name in sorted(names.items()):
+    for key, name in sorted(_option_variables(cfg.broker).items()):
         value: object = _env_str(name) or _env_str(f"MODULITH_BROKER_{key.upper()}")
         if value is None and key == "schema":
             value = _env_str("MODULITH_DB_SCHEMA")
@@ -260,14 +232,8 @@ def settings_left_to_the_image(cfg: Configuration) -> list[str]:
 
     They come from pyproject.toml, so the image has to hold that file.
     """
-    carried = {*_DATABASE_BROKER_OPTION_KEYS} if cfg.broker == "database" else set()
-    if cfg.broker == "redis-streams":
-        carried = {*_REDIS_OPTION_ENV_NAMES}
-    left = [
-        f"broker_options.{key}"
-        for key in cfg.broker_options
-        if key not in carried | _URL_LIKE_OPTION_KEYS
-    ]
+    carried = _option_variables(cfg.broker).keys() | _URL_LIKE_OPTION_KEYS
+    left = [f"broker_options.{key}" for key in cfg.broker_options if key not in carried]
     if cfg.outbox != "memory":
         left += [f"outbox_options.{key}" for key in cfg.outbox_options]
     if cfg.subscription_source == "config" and cfg.subscriptions:

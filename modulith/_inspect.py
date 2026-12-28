@@ -47,10 +47,15 @@ module, the child exits without waiting for threads an import started.
 
 from __future__ import annotations
 
+import ast
+import functools
+import inspect
 import json
 import logging
+import math
 import os
 import sys
+import textwrap
 import threading
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
@@ -214,6 +219,67 @@ def _load_app(app_module: str) -> Any:
     return app
 
 
+def _origin(obj: Any) -> str:
+    """The module that defines ``obj``, or the class of ``obj``."""
+    return str(obj.__name__ if inspect.ismodule(obj) else getattr(obj, "__module__", None) or "")
+
+
+def _startup_functions(app: Any) -> list[Any]:
+    """What ``app`` runs when it starts, looking through the function that FastAPI wraps
+    around the lifespan for each router the app includes."""
+    found: list[Any] = []
+    pending = [app.router.lifespan_context, *getattr(app.router, "on_startup", ())]
+    while pending:
+        function = inspect.unwrap(pending.pop())
+        if isinstance(function, functools.partial):
+            function = inspect.unwrap(function.func)
+        if _origin(function).partition(".")[0] in ("fastapi", "starlette"):
+            cells = getattr(function, "__closure__", None) or ()
+            pending += [cell.cell_contents for cell in cells if callable(cell.cell_contents)]
+        else:
+            found.append(function)
+    return found
+
+
+def _startup_calls(function: Any, application: set[str]) -> list[str]:
+    """What ``function`` calls before its ``yield``, in the order of the source.
+
+    Leaves out modupy's own functions, which a worker calls itself, the standard
+    library's, such as a log line, and the methods of a local variable, whose value
+    came from a call that is listed. A function that a library defines is listed itself.
+    """
+    if _origin(function).partition(".")[0] not in application:
+        return [_named(function if hasattr(function, "__qualname__") else type(function))]
+    try:
+        [definition] = ast.parse(textwrap.dedent(inspect.getsource(function))).body
+        body: list[ast.stmt] = definition.body  # type: ignore[attr-defined]
+        names = {**function.__globals__, **inspect.getclosurevars(function).nonlocals}
+    except (AttributeError, OSError, SyntaxError, TypeError, ValueError):
+        return []  # a lambda or a callable object
+    nodes = [node for statement in body for node in ast.walk(statement)]
+    imported: dict[str, str] = {}
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            imported |= {a.asname or a.name.partition(".")[0]: a.name for a in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            module = "." * node.level + (node.module or "")
+            imported |= {a.asname or a.name: module for a in node.names}
+    yields = [(node.lineno, node.col_offset) for node in nodes if isinstance(node, ast.Yield)]
+    end = min(yields, default=(math.inf, 0))
+    calls = []
+    for node in nodes:
+        if not isinstance(node, ast.Call) or (node.lineno, node.col_offset) > end:
+            continue
+        root = node.func
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if isinstance(root, ast.Name) and (root.id in imported or root.id in names):
+            origin = imported[root.id] if root.id in imported else _origin(names[root.id])
+            if origin.partition(".")[0] not in {"modulith", *sys.stdlib_module_names}:
+                calls.append((node.lineno, node.col_offset, ast.unparse(node.func)))
+    return [name for _, _, name in sorted(calls)]
+
+
 def _warn_about_app_differences(
     app_module: str,
     package: str,
@@ -228,8 +294,8 @@ def _warn_about_app_differences(
     ``router`` (``modulith._worker.create_app``), so the app's middleware, its
     dependencies, its exception handlers and its ``configure()`` calls never
     take effect under the process topology, and the URLs are the routers' own.
-    Its lifespan goes unreported: the one every example has only bootstraps and
-    starts the outbox, which a worker does itself. ``watchdog`` starts when the
+    Neither does its lifespan, reported for what it does besides the bootstrap and
+    the start of the outbox, which a worker does itself. ``watchdog`` starts when the
     app is imported; loading FastAPI, which every worker does, is not on its clock.
     """
     from fastapi import FastAPI
@@ -239,6 +305,7 @@ def _warn_about_app_differences(
     from .runtime import _runtime
 
     workers: dict[str, _Surface] = {}
+    worker_startup: list[Any] = []
     for name in names:
         router = module_router(sys.modules.get(f"{package}.{name}"))
         if router is not None:
@@ -247,6 +314,7 @@ def _warn_about_app_differences(
             worker.include_router(router, prefix=f"/{name}")
             workers[name] = _Surface()
             workers[name].add(worker)
+            worker_startup += _startup_functions(worker)
     sockets = {
         name: [r.path for r in workers[name].routes if r.method == "WebSocket"]
         for name in started
@@ -287,6 +355,7 @@ def _warn_about_app_differences(
 
     shared = [d.dependency for part in app.apps for d in getattr(part.router, "dependencies", ())]
     defaults = FastAPI().exception_handlers
+    application = {main.partition(".")[0], package.partition(".")[0]}
     found = [
         (
             "middleware",
@@ -321,6 +390,15 @@ def _warn_about_app_differences(
             ],
         ),
         (
+            "calls at startup",
+            [
+                call
+                for function in _startup_functions(app.apps[0])
+                if function not in worker_startup
+                for call in _startup_calls(function, application)
+            ],
+        ),
+        (
             f"configure() options, which a worker takes from [tool.modulith], a MODULITH_* "
             f"variable or a configure() call in {package}/__init__.py only",
             [
@@ -339,7 +417,8 @@ def _warn_about_app_differences(
             "and %s never runs there.\n%s\n"
             "Put a check a module's routes need on that module's own router, "
             "APIRouter(dependencies=[Depends(...)]), raise HTTPException in the module "
-            "instead of relying on an app exception handler, and put app-wide middleware "
+            "instead of relying on an app exception handler, create tables before the "
+            "workers start, and put app-wide middleware "
             "such as CORS in a proxy in front of modupy. See the README's layout rules: "
             "%s",
             app_module,

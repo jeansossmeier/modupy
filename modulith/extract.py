@@ -15,13 +15,14 @@ import importlib.metadata
 import json
 import keyword
 import re
+import shlex
 import shutil
 import site
 import subprocess
 import sys
 import tempfile
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from ._uvicorn import CONTAINER_ENV
@@ -651,14 +652,38 @@ def _render_pyproject(
     return "\n".join(lines) + "\n"
 
 
-def _render_dockerfile(*, module: str, package: str, requires_python: str | None = None) -> str:
+def _broker_directories(cfg: Configuration) -> list[str]:
+    """Absolute directories the copied broker options name. Below one that root
+    owns, only root can create them; any other lies in the home or in ``/app``."""
+    found = []
+    for key in ("state_dir", "sqlite_path", "hint_path", "shm_name"):
+        path = PurePosixPath(str(cfg.broker_options.get(key) or ""))
+        if path.is_absolute():
+            found.append(str(path if key == "state_dir" else path.parent))
+    return list(dict.fromkeys(found))
+
+
+def _render_dockerfile(
+    *,
+    module: str,
+    package: str,
+    requires_python: str | None = None,
+    directories: Sequence[str] = (),
+) -> str:
     root_package = package.split(".", 1)[0]
+    # Mode 0700: modupy refuses a state directory that others can open.
+    create = "".join(
+        f" \\\n && {{ [ -e {name} ] || install -d -o app -g app -m 700 {name}; }}"
+        for name in map(shlex.quote, directories)
+    )
     return (
         f"FROM python:{_image_python(requires_python)}-slim\n"
         "WORKDIR /app\n"
         "COPY pyproject.toml ./\n"
         f"COPY {root_package}/ ./{root_package}/\n"
         "RUN pip install --no-cache-dir .\n"
+        f"RUN useradd --create-home --uid 10001 app \\\n && chown -R app:app /app{create}\n"
+        "USER 10001\n"
         f"ENV MODULITH_MODULE={module}\n"
         f"ENV MODULITH_APP_PACKAGE={package}\n"
         + "".join(f"ENV {name}={value}\n" for name, value in CONTAINER_ENV.items())
@@ -801,6 +826,9 @@ def _render_readme(
         f"docker build -t {module}-service .",
         f"docker run --env-file .env -p 8000:8000 {module}-service",
         "```",
+        "",
+        "The service runs as the user `app` (uid 10001), not as root. A directory you mount for "
+        "it to write to, such as one with a SQLite file, must belong to that uid.",
         "",
         "## Environment variables",
         "",
@@ -983,7 +1011,10 @@ def _write_generated_files(
             cfg=cfg, module=module, source_deps=source_deps, requires_python=requires_python
         ),
         "Dockerfile": _render_dockerfile(
-            module=module, package=cfg.package, requires_python=requires_python
+            module=module,
+            package=cfg.package,
+            requires_python=requires_python,
+            directories=_broker_directories(cfg),
         ),
         ".env.example": _render_env_example(cfg=cfg, module=module, package=cfg.package),
         "README.md": _render_readme(

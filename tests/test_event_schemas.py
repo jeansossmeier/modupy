@@ -425,6 +425,71 @@ def test_a_moved_event_that_keeps_its_name_on_the_wire_is_no_change(shop, tmp_pa
 
 
 # ---------------------------------------------------------------------------
+# Events without @event, which are delivered and stored like the others
+# ---------------------------------------------------------------------------
+
+UNMARKED = "".join(
+    _dataclass(name, "order_id: str\n") for name in ("Heard", "Sent", "Both", "Unused")
+)
+CONNECT = """\
+from fakeapp.contracts import Both, Heard, Sent
+from modulith import listener, publish
+
+
+@listener
+async def on_heard(event: Heard) -> None: ...
+
+
+@listener
+async def on_both(event: Both) -> None: ...
+
+
+async def send() -> None:
+    await publish(Sent(order_id="o-1"))
+    both = Both(order_id="o-1")
+    await publish(both)
+"""
+
+
+def test_an_event_without_its_mark_is_recorded_and_compared(shop) -> None:
+    placed = _placed("order_id: str\n")
+    shop.release(placed + UNMARKED, orders=CONNECT)
+    listed = json.loads(shop.run("events", "--json").stdout)["events"]
+
+    assert shop.run("events", "--update-schemas").exit_code == 0
+
+    assert sorted(_recorded()) == sorted(event["type"] for event in listed)
+    assert [name.rpartition(".")[2] for name in sorted(_recorded())] == [
+        "Both",
+        "Heard",
+        "Placed",
+        "Sent",
+    ]
+    assert shop.run("verify").exit_code == 0
+    for name in ("Heard", "Sent", "Both"):
+        head = f"class {name}:\n    order_id: "
+        shop.release(placed + UNMARKED.replace(f"{head}str", f"{head}UUID"))
+        assert f"{name}: `order_id` changed from str to UUID" in _breaking(shop.run("verify"))
+
+
+def test_a_record_without_the_unmarked_events_only_asks_to_be_updated(shop) -> None:
+    placed = _placed("order_id: str\n")
+    shop.record(placed)
+    shop.release(placed + UNMARKED, orders=CONNECT)
+
+    result = shop.run("verify")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.count("[WARNING] event-schema:") == 3
+    assert (
+        "Heard is not in the record yet. Run `modulith events --update-schemas` and commit "
+        ".modulith-event-schemas.json."
+    ) in " ".join(result.stdout.split())
+    assert shop.run("events", "--update-schemas").exit_code == 0
+    assert "event-schema" not in shop.run("verify").stdout
+
+
+# ---------------------------------------------------------------------------
 # Events in files that startup does not import
 # ---------------------------------------------------------------------------
 
@@ -558,6 +623,18 @@ def test_reading_an_event_does_not_make_its_files_listeners_run(shop, with_jobs)
 
     assert "✓ schema drift — 2 event schema(s) as recorded" in checked
     assert "nothing imports fakeapp/orders/jobs.py, so its listener never runs" in checked
+
+
+def test_an_unmarked_event_in_a_file_startup_does_not_import_is_recorded(shop, with_jobs) -> None:
+    listener = (
+        "from modulith import listener\n\n\n@listener\nasync def refund(event: Refunded) -> None:\n"
+        "    pass\n"
+    )
+    with_jobs(_refunded("order_id: str\n", decorator="") + listener)
+
+    assert shop.run("events", "--update-schemas").exit_code == 0
+
+    assert sorted(_recorded()) == [PLACED, REFUNDED]
 
 
 def test_a_starting_application_imports_no_file_to_read_its_events(shop, with_jobs, caplog) -> None:

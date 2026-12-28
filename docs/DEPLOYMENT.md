@@ -107,7 +107,8 @@ middleware and this outbox wiring are absent from every worker. A login check ke
 `main.py` therefore stops guarding the module's routes. `modulith run` and
 `modulith dev` import `main.py` once, in a short-lived process before any worker
 starts, and log a startup warning naming the middleware, dependencies and
-exception handlers the app adds (not its lifespan); an import still going after
+exception handlers the app adds, and what its lifespan calls before the `yield`
+besides modupy and the standard library; an import still going after
 5 seconds skips the warning. Put the login check on the module's own
 `router`, as the README's layout rules show. Set `outbox_url` (below)
 so each worker binds the store itself. A worker whose `outbox` is not
@@ -428,7 +429,8 @@ without charging the attempt that was cut off.
 
 `dead-letter --retry-all` does the same for every dead letter, or for those
 `--event OrderCreated` and `--listener myapp.payments.charge` select (a module's
-name selects all its listeners). It prints one line per event, `delivered`,
+name selects all its listeners). When nothing matches them, it exits 0 and
+stderr names what is dead-lettered. It prints one line per event, `delivered`,
 `failed again` with the error, or `not attempted` for a row another process
 holds or was faster to retry, and exits 1 when any failed again. Run both where the listeners have
 their credentials and network: they run inside the command. Both, and `purge`,
@@ -913,7 +915,7 @@ too; they look for the app in `myapp/main.py`, `myapp/app.py`, `main.py` and
 
 | Startup warning | What it means | What to do |
 |---|---|---|
-| `sets up what no worker runs` | middleware, `dependencies=`, exception handlers and `configure()` options of `main.py` have no effect in a worker | put checks on the module's `router`, middleware in a proxy in front of modupy, options in `[tool.modulith]` or `MODULITH_*` variables |
+| `sets up what no worker runs` | middleware, `dependencies=`, exception handlers and `configure()` options of `main.py` have no effect in a worker, and `calls at startup` names what its lifespan calls and a worker does not | put checks on the module's `router`, middleware in a proxy in front of modupy, options in `[tool.modulith]` or `MODULITH_*` variables; create tables before the start |
 | `does not serve these routes, but workers do` | a module's `router` that `main.py` leaves out, or API docs it turns off, become public | take the routes off that `router` or guard them there; block the docs URLs in the ingress |
 | `serves URLs that answer 404 under the process topology` | routes on the app itself, mounts, and a router mounted under another prefix | mount each router at `/<module>`; move the app's own routes onto a module's `router` |
 | `WebSocket routes answer 403` | the proxy forwards HTTP only | use server-sent events, or `--topology single` |
@@ -1286,8 +1288,8 @@ dependency (`dependencies = ["modupy[fastapi,cli,postgres]"]`, or
 modupy, not to your project, so `pip install '.[fastapi,cli,postgres]'` finds
 none. Copy the source before installing, because `pip install .` builds
 your package. The Dockerfile `modulith extract` generates follows the same
-order. These images run as root, and so does the generated one.
-[Running as a Non-Root User](#running-as-a-non-root-user) adds the lines that
+order, and runs as a user of its own. The images below run as root:
+[Running as a Non-Root User](#running-as-a-non-root-user) has the lines that
 drop privileges.
 
 Run `modulith` commands in the directory that holds `pyproject.toml`, the
@@ -1373,16 +1375,23 @@ The Postgres credentials are throwaway demo values, and this file publishes no P
 
 ### Running as a Non-Root User
 
-To run as a non-root user, add these lines to any of the three Dockerfiles
-after `RUN pip install`. `COPY` leaves its files owned by root whatever `USER`
-says, so the `chown` follows it and gives the application directory to the new
-user:
+To run as a non-root user, add these lines to either Dockerfile after
+`RUN pip install`. `COPY` leaves its files owned by root whatever `USER` says,
+so the `chown` follows it and gives the application directory to the new user:
 
 ```dockerfile
 RUN useradd --create-home --uid 10001 app \
  && chown -R app:app /app
-USER app
+USER 10001
 ```
+
+`USER` takes the uid and not the name, because Kubernetes' `runAsNonRoot`
+refuses an image whose user is a name.
+
+The Dockerfile that `modulith extract` writes has these lines, and creates the
+directories that `state_dir`, `sqlite_path` and `hint_path` in your
+`broker_options` name, owned by that user. A directory you mount, such as one
+for a SQLite file, must be writable by uid 10001.
 
 **SHM broker state directory.** The default `shm` broker keeps its SQLite store
 in a state directory, and the new user must own that directory. modupy creates
@@ -1404,7 +1413,7 @@ RUN useradd --create-home --uid 10001 app \
  && mkdir -p /var/lib/myapp/modulith \
  && chown -R app:app /app /var/lib/myapp/modulith \
  && chmod 700 /var/lib/myapp/modulith
-USER app
+USER 10001
 ENV MODULITH_BROKER_STATE_DIR=/var/lib/myapp/modulith
 ```
 
@@ -1531,11 +1540,12 @@ The manifest sets module, package, topology, broker, and
 `MODULITH_VERIFY_MANIFESTS` and `MODULITH_STRICT_BOUNDARIES` when
 `pyproject.toml` sets them to something other than their default. One that only
 the environment you run the generator in sets is left out, and the command says
-so. It emits only database broker options
-with a supported `MODULITH_BROKER_*` contract and Redis options with their
-established `MODULITH_STREAM_PREFIX` and `MODULITH_STREAM_MAXLEN` names, from
-`pyproject.toml` or that environment. A setting with no environment variable (`outbox_options`,
-`subscriptions`, any other broker option) cannot be carried: the command names it
+so. It emits every option of the configured broker that has a variable, from
+`pyproject.toml` or that environment: `MODULITH_BROKER_<OPTION>`, but
+`MODULITH_STREAM_PREFIX` and `MODULITH_STREAM_MAXLEN` for Redis. A setting with
+no environment variable (`outbox_options`, `subscriptions`, and
+`max_delivery_attempts`, `poll_block_ms` and `reclaim_min_idle_ms` of
+`redis-streams`) cannot be carried: the command names it
 on stderr and in the manifest's first comment, without its value, and the image
 must hold the `pyproject.toml` that sets it.
 The broker URL is never embedded: `MODULITH_BROKER_URL` (and `REDIS_URL` for
@@ -1590,8 +1600,15 @@ Readiness uses
 `httpGet /health`; liveness uses `tcpSocket` so a temporary broker outage does
 not crash-loop a healthy pod. No `resources` or Secret objects are emitted,
 and no `securityContext`: pods run as the image's user. Once the image runs as
-a non-root user ([Running as a Non-Root User](#running-as-a-non-root-user)),
-add `runAsNonRoot` and related fields with a patch or overlay.
+a non-root user, as the one of `modulith extract` does
+([Running as a Non-Root User](#running-as-a-non-root-user)), have Kubernetes
+refuse any other with a patch or overlay that adds this to each Deployment under
+`spec.template.spec`:
+
+```yaml
+securityContext:
+  runAsNonRoot: true
+```
 
 `modulith k8s-manifest` refuses to generate manifests for a broker that cannot be shared across pods: `memory`, `shm`, or `database` pointed at a `sqlite://` URL. Configure `database` with a networked URL (`postgresql://`, `mysql://`) or `redis-streams` first.
 

@@ -63,6 +63,7 @@ from ._uvicorn import KEEP_ALIVE_S
 from ._worker import (
     LIVENESS_PROBE_TARGET,
     install_access_log_filter,
+    install_filter_once,
     module_router,
     quiet_httpx,
     quiet_uvicorn_lifecycle,
@@ -1320,7 +1321,10 @@ def _trusting_forwarded_headers(app: Any, allowed: str) -> Any:
 
 
 class Restart(asyncio.Event):
-    """The ``restart`` of ``run_supervised`` that leaves the proxy's port open.
+    """The ``restart`` of ``run_supervised``: set to end one run and start the next.
+
+    A shutdown signal is final. ``shut_down()`` clears the event, and setting it
+    does nothing from then on, however long the workers take to stop.
 
     ``sockets`` are the listening sockets an earlier ``Restart`` left. A client
     that connects between two runs then waits for the next proxy instead of
@@ -1331,6 +1335,15 @@ class Restart(asyncio.Event):
     def __init__(self, sockets: Iterable[socket.socket] = ()) -> None:
         super().__init__()
         self.sockets = list(sockets)
+        self.shutting_down = False
+
+    def set(self) -> None:
+        if not self.shutting_down:
+            super().set()
+
+    def shut_down(self) -> None:
+        self.shutting_down = True
+        self.clear()
 
 
 def _url(host: str, port: int) -> str:
@@ -1346,7 +1359,7 @@ async def _serve_uvicorn(
     *,
     on_signal: Callable[[int], None] | None = None,
     on_listening: Callable[[int], None] | None = None,
-    restart: asyncio.Event | None = None,
+    restart: Restart | None = None,
 ) -> None:
     """Default proxy server: run uvicorn until a shutdown signal arrives.
 
@@ -1374,8 +1387,9 @@ async def _serve_uvicorn(
 
     After a shutdown signal, requests still in flight get ``_SHUTDOWN_TIMEOUT``
     seconds to finish, the time ``stop()`` then gives the workers, before
-    uvicorn cancels them; one waiting on a worker that never answers would
-    otherwise hold the proxy, and every worker behind it, up for good.
+    uvicorn cancels them, each with one WARNING that names it; one waiting on a
+    worker that never answers would otherwise hold the proxy, and every worker
+    behind it, up for good.
 
     The proxy trusts ``X-Forwarded-For`` and ``X-Forwarded-Proto`` only from
     the addresses in ``FORWARDED_ALLOW_IPS``, and from no one when it is unset:
@@ -1388,7 +1402,7 @@ async def _serve_uvicorn(
     from uvicorn.config import LOGGING_CONFIG
     from uvicorn.logging import AccessFormatter
 
-    from .proxy import answered_by
+    from .proxy import InterruptedRequestFilter, answered_by
 
     class ProxyAccessFormatter(AccessFormatter):
         def formatMessage(self, record: logging.LogRecord) -> str:
@@ -1408,6 +1422,7 @@ async def _serve_uvicorn(
         proxy_headers=False,
     )
     install_access_log_filter()
+    install_filter_once("uvicorn.error", InterruptedRequestFilter())
     quiet_uvicorn_lifecycle()
     quiet_httpx()
 
@@ -1423,14 +1438,14 @@ async def _serve_uvicorn(
             super().handle_exit(sig, frame)
 
     server = Server(config)
-    inherited = restart.sockets if isinstance(restart, Restart) else []
+    inherited = restart.sockets if restart is not None else []
 
-    async def exit_on(restart: asyncio.Event) -> None:
+    async def exit_on(restart: Restart) -> None:
         await restart.wait()
         while not server.started:  # older uvicorn leaks its sockets if told to exit sooner
             await asyncio.sleep(_EXIT_POLL_INTERVAL)
         config.timeout_graceful_shutdown = _RESTART_TIMEOUT
-        if isinstance(restart, Restart) and os.name == "posix":
+        if os.name == "posix":
             restart.sockets = [sock.dup() for s in server.servers for sock in s.sockets]
         server.should_exit = True
 
@@ -1615,7 +1630,7 @@ async def run_supervised(
     actuator_mode: str | None = None,
     production: bool | None = None,
     liveness_timeout: float | None = None,
-    restart: asyncio.Event | None = None,
+    restart: Restart | None = None,
 ) -> None:
     """Run the supervisor + reverse proxy together.
 
@@ -1664,8 +1679,8 @@ async def run_supervised(
 
     ``restart`` is for a caller that starts the deployment again (``modulith
     dev`` on a source change): setting it stops the proxy and the workers as a
-    shutdown signal does, only sooner. A shutdown signal clears it, so it is
-    still set on return exactly when the caller should start again. A ``Restart``
+    shutdown signal does, only sooner. A shutdown signal clears it for good, so
+    it is still set on return exactly when the caller should start again. It
     also keeps the proxy's port open until then.
 
     ``supervisor`` and ``serve`` are injection seams for testing; production
@@ -1690,7 +1705,7 @@ async def run_supervised(
     # busy port would otherwise surface as uvicorn's exit 3 with workers running.
     # An injected ``serve`` binds nothing of ours, so there is nothing to probe.
     # The sockets a ``Restart`` brings along are the port's holder.
-    kept_open = isinstance(restart, Restart) and restart.sockets
+    kept_open = restart is not None and restart.sockets
     if serve is None and not kept_open and _proxy_port_in_use(proxy_host, proxy_port):
         raise _port_in_use_error(proxy_port)
     # Likewise an injected supervisor, which need not bind the specs' ports.
@@ -1737,7 +1752,7 @@ async def run_supervised(
         """Act on a shutdown signal as it arrives; the second Ctrl-C kills the workers."""
         nonlocal interrupts
         if restart is not None:
-            restart.clear()
+            restart.shut_down()
         sup.hold_restarts()
         interrupts += sig == signal.SIGINT
         if interrupts > 1:
@@ -1840,6 +1855,8 @@ async def run_supervised(
         for sig in installed_signals:
             loop.remove_signal_handler(sig)
             previous[sig] = signal.signal(sig, note_signal)
+        if unseen and restart is not None:  # taken since the server gave its handlers back
+            restart.shut_down()
         if announcing is not None:
             announcing.cancel()
         restarting = restart is not None and restart.is_set()

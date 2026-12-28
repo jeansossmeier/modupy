@@ -12,13 +12,21 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from pathlib import Path
 
 import pytest
 import yaml
 from typer.testing import CliRunner
 
+from modulith.adapters import redis_broker
 from modulith.cli import app
-from modulith.config import Configuration, ConfigurationError, load_configuration
+from modulith.config import (
+    _BROKER_OPTION_KEYS,
+    _MAX_PAYLOAD_BYTES_ENV,
+    Configuration,
+    ConfigurationError,
+    load_configuration,
+)
 from modulith.k8s import k8s_name, render_manifests, settings_left_to_the_image
 from modulith.supervisor import WorkerSpec
 
@@ -485,6 +493,25 @@ def test_render_manifests_redis_options_use_consumable_aliases() -> None:
     assert "MODULITH_BROKER_STREAM_PREFIX" not in env_by_name
     assert "MODULITH_BROKER_CONSUMER_GROUP" not in env_by_name
     assert "MODULITH_BROKER_MAX_STREAM_LEN" not in env_by_name
+
+
+def test_render_manifests_carries_every_redis_option_that_has_a_variable() -> None:
+    """Read from the adapter's own source, so an option added there is not forgotten here."""
+    source = (Path(redis_broker.__file__)).read_text(encoding="utf-8")
+    generic = {*re.findall(r'"(MODULITH_BROKER_\w+)"', source), _MAX_PAYLOAD_BYTES_ENV}
+    options = _BROKER_OPTION_KEYS["redis-streams"] - {"url"}
+    with_variable = {key for key in options if f"MODULITH_BROKER_{key.upper()}" in generic}
+    cfg = _cfg(broker="redis-streams", broker_options=dict.fromkeys(options, 7))
+
+    env = _container_env(render_manifests(cfg, _two_module_specs(), image="shop:dev"))
+
+    assert {"dlq_max_stream_len", "max_payload_bytes"} < with_variable < options
+    assert settings_left_to_the_image(cfg) == sorted(
+        f"broker_options.{key}" for key in options - with_variable
+    )
+    carried = {name for name, value in env.items() if value == "7"}
+    assert len(carried) == len(with_variable)
+    assert all(f'"{name}"' in source for name in carried - {_MAX_PAYLOAD_BYTES_ENV})
 
 
 def test_render_manifests_broker_options_json_encodes_structured_values() -> None:

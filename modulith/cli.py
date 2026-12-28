@@ -1659,11 +1659,12 @@ def _run_process_topology(
             await _warn_about_retired_groups(rt, cfg.broker, derived)
         changed = Restart(listening) if sources is not None else None
 
-        async def watch(sources: _SourceFiles, changed: asyncio.Event) -> None:
+        async def watch(sources: _SourceFiles, changed: Restart) -> None:
             while not await asyncio.to_thread(sources.changed):
                 await asyncio.sleep(_RELOAD_POLL_SECONDS)
-            typer.echo(f"modulith dev: {sources.last_change}; restarting the workers")
-            changed.set()
+            if not changed.shutting_down:
+                typer.echo(f"modulith dev: {sources.last_change}; restarting the workers")
+                changed.set()
 
         watching = asyncio.create_task(watch(sources, changed)) if sources and changed else None
         try:
@@ -3673,7 +3674,8 @@ def outbox_dead_letter(
     """List dead-lettered events for manual inspection, or resubmit them.
 
     Listing is the default; `--list` makes it explicit and is refused with
-    `--retry-all`. `--event` and `--listener` narrow both. A resubmitted
+    `--retry-all`. `--event` and `--listener` narrow both, and when nothing
+    matches them, stderr names what is dead-lettered. A resubmitted
     event is delivered by this command, and its line says how that went;
     exit code 1 when any delivery failed again. Run it where the listeners
     have what they need: credentials, network, environment.

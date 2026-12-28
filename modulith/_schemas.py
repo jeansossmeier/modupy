@@ -30,6 +30,7 @@ from ._events import (
     application_files,
     application_scans,
     defined_events,
+    event_flows,
     late_modules,
     type_name,
 )
@@ -90,12 +91,17 @@ class EventClasses(NamedTuple):
 def event_classes(modules: list[ModuleInfo], recorded: Collection[str] = ()) -> EventClasses:
     """The event classes the source defines, and those of *recorded* that no longer are events.
 
+    A class without ``@event`` that something publishes or listens to is an event too:
+    it is stored and delivered like the others.
+
     Startup does not import every file. Under a reader with ``import_errors``
     the others that define one of these classes are imported here.
     """
     with shared_scan() as reader:
         files = application_files(modules, reader)
-        wanted = {*defined_events(files), *recorded}
+        # The contracts module matters only for who the publishers are.
+        used = {*recorded, *(flow.type for flow in event_flows(modules, contracts_module=""))}
+        wanted = {*defined_events(files), *used}
         not_imported = []
         for file in files:
             events = [
@@ -120,7 +126,7 @@ def event_classes(modules: list[ModuleInfo], recorded: Collection[str] = ()) -> 
                 cls = _loaded(name)
                 if cls is None:
                     unloaded.add(name)
-                elif isinstance(cls, type) and (_is_event(cls) or type_name(cls) in recorded):
+                elif isinstance(cls, type) and (_is_event(cls) or type_name(cls) in used):
                     loaded[type_name(cls)] = EventClass(cls, f"{file.location}:{definition.line}")
     return EventClasses(loaded, unloaded, not_imported)
 

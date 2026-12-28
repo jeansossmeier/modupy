@@ -1096,7 +1096,7 @@ default; workers log it only when the application configures INFO logging. Confi
 [tool.modulith.broker_options]
 state_dir = "/private/app-state"
 sqlite_path = "broker.db"       # relative to state_dir
-hint_path = "broker.hints"      # advisory notifier, never payload storage
+hint_path = "broker.hints"      # advisory notifier, never payload storage; formerly shm_name
 sqlite_synchronous = "NORMAL"   # set "FULL" for power-loss durability
 max_payload_bytes = 16777216    # default 16 MiB; maximum 1,000,000,000 bytes
 max_store_bytes = 1073741824    # default 1 GiB; maximum 1 TiB
@@ -1416,7 +1416,7 @@ def test_an_order_is_fulfilled(database):
 - The app's own engine has to read `MODULITH_OUTBOX_URL` as well, or the test
   writes to your development database.
 - `migrate` creates only modupy's tables. Create your own in the lifespan, as the
-  README does, or in the fixture, with your migrations.
+  README does for one process, or in the fixture, with your migrations.
 - For a test of what a listener does, not of its delivery, mark it
   `@pytest.mark.modulith_no_outbox`: `publish()` then delivers in memory, before
   it returns.

@@ -37,10 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 #### Never lose an event
 
 - `transaction()` from `modulith.builtin.outbox` opens a session, binds it to the outbox, commits and unbinds in one block: `async with transaction(sessionmaker) as session:`, or `with` for sync SQLAlchemy. `bind_session` and `unbind_session` keep working
-- `modulith events --update-schemas` records the fields of every event in `.modulith-event-schemas.json`. Commit it, and `modulith verify` fails on a change that events already stored cannot survive, and names the safe way (`event-schema`)
+- `modulith events --update-schemas` records the fields of every event, a published or received class without `@event` included, in `.modulith-event-schemas.json`. Commit it, and `modulith verify` fails on a change that events already stored cannot survive, and names the safe way (`event-schema`)
 - `renamed_listeners` under `[tool.modulith.outbox_options]` delivers the events saved for a listener you have since renamed or moved: `"myapp.payments.charge" = "myapp.payments.charge_card"`
 - `modulith outbox status` counts the waiting events whose listener no module registers any more (`no listener:`)
-- `modulith outbox dead-letter --event OrderCreated` and `--listener payments` narrow the list and `--retry-all`, and `modulith outbox purge --dry-run` counts what a purge would delete
+- `modulith outbox dead-letter --event OrderCreated` and `--listener payments` narrow the list and `--retry-all`, and name what is dead-lettered when nothing matches. `modulith outbox purge --dry-run` counts what a purge would delete
 - `pool_size`, `max_overflow` and `pool_pre_ping` under `[tool.modulith.outbox_options]` set up the outbox's connection pool. `pool_pre_ping` also works in `broker_options` of the `database` broker
 - `EventPublication.is_dead_lettered`, and optional methods and keywords that a store of your own can add. [STABILITY.md](docs/STABILITY.md) lists them
 
@@ -59,7 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `--json` on `verify`, `doctor`, `info`, `events`, `broker dead-letter` and `outbox status`, `log`, `failing` and `dead-letter` prints one JSON document on stdout, with the same exit code
 - `modulith doctor` also connects to the configured broker, and exits 1 when it does not answer within five seconds or when a worker could not start. It exited 0 with a broker that was down
 - A misspelled `broker_options` key, an option of another broker, an unknown `[tool.modulith.verify]` key, a near miss of a `MODULITH_*` variable and a `[tool.modulith.subscriptions]` key that names no module are logged as a WARNING that says which one you meant. They were ignored without a word
-- `modulith run`, `dev`, `k8s-manifest` and `extract` warn about what one process per module changes: a login check, middleware or exception handler in `main.py` that no worker runs, routes that become public, URLs that answer 404 there, and WebSocket routes, which the proxy does not forward
+- `modulith run`, `dev`, `k8s-manifest` and `extract` warn about what one process per module changes: a login check, middleware, exception handler or startup call, such as `create_tables()`, in `main.py` that no worker runs, routes that become public, URLs that answer 404 there, and WebSocket routes, which the proxy does not forward
 - `modulith openapi --output -` and `modulith audit --output -` write to stdout, and `modulith docs` takes `--output`
 
 #### Tests and editors
@@ -111,7 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Ctrl-C and SIGTERM end `modulith run` after at most 30 seconds and `modulith dev` after at most 3 while a stream or another request is still open. On Linux and macOS, a process that a worker started ends with it
 - The `database` broker runs its transactions in READ COMMITTED on PostgreSQL and MySQL. On a MySQL server with `binlog_format=STATEMENT`, which refuses that level, it logs a WARNING and stays on REPEATABLE READ
 - `retention_age_seconds` on the `database` broker counts from when a delivery was handled or dead-lettered, not from when its event was published
-- `modulith k8s-manifest` writes the outbox, observability and strictness settings that your `pyproject.toml` changes from their default, and names each setting that only the image's `pyproject.toml` can carry
+- `modulith k8s-manifest` writes the outbox, observability and strictness settings that your `pyproject.toml` changes from their default, every option of the broker that has a variable, and names each setting that only the image's `pyproject.toml` can carry
 - The engines that modupy builds for the outbox and the `database` broker test a pooled connection before each use, one more round trip, so the first call after a database restart no longer fails. `pool_pre_ping = false` turns it off
 
 #### Dependencies
@@ -159,6 +159,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Requests no longer fail now and then with a 502 from a healthy worker: after a few seconds without traffic, when another request to the module raised, or while the proxy was under heavy load
 - `modulith run` and `dev` with one process per module refuse a configuration that no worker can start with, with the message and the fix `modulith doctor` gives. Every worker crashed six times instead, behind a proxy that answered 502
+- A request that is cut off in the middle, because its worker died or because a reload or a shutdown did not wait any longer, is one WARNING that names the request and the module, instead of up to 120 lines of traceback. The client's connection still breaks off, so it cannot take the part it has for the whole
+- A WebSocket request to the process topology gets `403`, as the startup warning says, also when no WebSocket library is installed. It got `404` there
 - `WEB_CONCURRENCY` no longer multiplies the servers inside each worker, and the proxy forwards every HTTP method, where it answered some with 405
 - `modulith run` and `dev` no longer wait for ever at startup when importing the application starts a process or thread that keeps running, or when a signal arrives during the import
 - `modulith run` and `dev` with one process per module print what an application printed before its import took over 5 s, which often says what it was waiting for. Loading FastAPI no longer counts towards the 5 s
@@ -184,6 +186,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A worker's redirect to `//evil.example/` no longer leaves your host: the proxy sent it to the client as it was
 - modupy refuses a `pyproject.toml` above the working directory that somebody else could have put there: one that belongs to, or can be written by, a user who has no such right on the working directory. It decides which package is imported. The working directory's own file is always trusted
 - modupy refuses a state directory for the `shm` broker when another user owns a directory above it or may write there through an ACL
+- The image that `modulith extract` describes runs as a user of its own, uid 10001, where it ran as root. A directory you mount for the service to write to must belong to that uid
 - A stored event or a broker message can no longer make a worker build a class that is neither a dataclass nor marked `@event`, whatever type name it carries, with or without `allowed_event_types`
 - Errors and warnings about a stored event or a broker message quote at most 200 characters of a name or value in it. One message could write a log line as long as the largest payload, 16 MiB
 - User names, passwords and the whole query of a database or broker URL are masked in every message, `postgresql+psycopg://***@db.example.com:5432/app?***`. 0.13.2 showed the user name, most query values, and the end of a password that holds an `@`
@@ -209,6 +212,7 @@ modulith doctor
 - a connection URL that its driver would misread. Write `@` as `%40`, `/` as `%2F`, `?` as `%3F`, `#` as `%23` and `[` as `%5B` in user names and passwords, and a `%` in a database or file name as `%25`
 - a `@listener` that could never run
 - a `pyproject.toml` or state directory that another user controls
+- `dispatch_concurrency` with `redis-streams` that is not a whole number of 1 or more, such as `0` or `"3"`. 0.13.2 did not read it there
 
 A WARNING about an unknown option or variable means that it never did anything. Correct the name, or delete it. An option of the broker shows up only with that broker configured, so run this with the settings of production, not of your laptop.
 
@@ -239,6 +243,8 @@ pytest
 ```bash
 modulith migrate
 ```
+
+If your 0.13.2 processes run `modulith migrate` themselves when they start, as in a container's start command, take that out of their start before you migrate. One that restarts afterwards ends with `Can't locate revision identified by '0010_outbox_sqlite_pending'` and does not come back.
 
 Then update the processes that listen to events, and after them the ones that publish. Until all of them run this release, add no field to an event: 0.13.2 cannot read an event with a field it does not know.
 
@@ -287,7 +293,7 @@ Processes and brokers
 - If you build links from `request.base_url`, let only your own host names through your ingress
 - A process that must outlive the worker that started it needs `subprocess.Popen(..., start_new_session=True)`
 - Two modupy apps on one machine need their own `--worker-port-base`
-- Kubernetes and extracted services: run `modulith k8s-manifest --force` and `modulith extract` again. The new files carry the timeouts that stop occasional 502s behind a load balancer, and the outbox settings of your `pyproject.toml`. In a pod they win over the same variable in the Secret, so change them in `pyproject.toml` and generate again
+- Kubernetes and extracted services: run `modulith k8s-manifest --force` and `modulith extract` again. The new files carry the timeouts that stop occasional 502s behind a load balancer, and the outbox settings of your `pyproject.toml`. The extracted image no longer runs as root, so `chown -R 10001` what a volume of the old one holds. In a pod the settings win over the same variable in the Secret, so change them in `pyproject.toml` and generate again
 - Kubernetes pods, extracted services and workers you start by hand send every event they publish to the broker, also one that only their own module listens to, because somebody else may listen to it. While the broker is down, such a `publish()` outside a transaction raises after the module's own listeners have run. Set `MODULITH_REMOTE_EVENT_TYPES` on them to the events that others listen to, or to an empty string, and every other event stays in the process
 
 Tests

@@ -269,7 +269,7 @@ extracted 'payments' to payments-service (8 file(s)):
 
 - the module, the contracts package, and every package-level helper file they import (listed in the generated README under "Copied helper modules");
 - `pyproject.toml`: `modupy` pinned to the installed version with the needed extras, plus the source project's `[project].dependencies` and `requires-python`, and a `[tool.modulith]` table carrying the package name, the explicitly set `outbox`, `broker`, `production` and similar app-level options (not `topology` or `outbox_url`), and the broker options without the URL;
-- `Dockerfile`: starts from the oldest Python that `requires-python` accepts, installs the service and runs `uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE` and `MODULITH_APP_PACKAGE` set, and the same two uvicorn timeouts as a generated pod;
+- `Dockerfile`: starts from the oldest Python that `requires-python` accepts, installs the service and runs `uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE` and `MODULITH_APP_PACKAGE` set, the same two uvicorn timeouts as a generated pod, and a user of its own (uid 10001, not root), to whom a directory you mount for the service must belong;
 - `.env.example`: `MODULITH_BROKER`, `MODULITH_BROKER_URL`, `MODULITH_OUTBOX`, `MODULITH_OUTBOX_URL` and the other variables to fill in;
 - `README.md`: how to run it, how to create its tables (`MODULITH_OUTBOX_URL=... modulith migrate`), and "Extraction notes" for anything you must finish by hand.
 

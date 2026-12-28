@@ -667,9 +667,11 @@ Retries are tuned under `[tool.modulith.outbox_options]`.
 
 ### 3. Give busy modules their own processes
 
-One flag runs every module in its own process, behind one public port:
+One flag runs every module in its own process, behind one public port.
+These processes do not run `main.py`, so nothing in its lifespan happens there: on a new database, create your tables first.
 
 ```bash
+python -c 'import asyncio; from myapp.orders import create_tables; asyncio.run(create_tables())'
 modulith run myapp.main:app --topology processes
 ```
 

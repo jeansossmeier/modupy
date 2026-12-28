@@ -15,7 +15,8 @@ OpenAPI schema and no docs UI, so ``/openapi.json``, ``/docs`` and ``/redoc``
 are proxied or 404 like any other path (see ``create_proxy_app``).
 
 Uses ``httpx.AsyncClient`` for streaming proxying. Hop-by-hop headers are
-stripped per RFC 7230. WebSocket requests are not proxied: the proxy speaks HTTP only.
+stripped per RFC 7230. WebSocket requests are not proxied: the proxy speaks HTTP only,
+and a handshake is answered 403.
 """
 
 from __future__ import annotations
@@ -454,6 +455,7 @@ def create_proxy_app(
     app = FastAPI(title="modulith-proxy", lifespan=lifespan, openapi_url=None)
     app.add_middleware(_RejectUnsafeTargets)
     app.add_middleware(_RejectMalformedHost)
+    app.add_middleware(_NameInterruptedRequests)
 
     def _actuator_auth_response(request: Request) -> JSONResponse | None:
         if actuator_token is None:
@@ -710,6 +712,10 @@ def create_proxy_app(
             # A tunnel the proxy cannot open: a worker route's 2xx would leave
             # the client an empty response.
             return JSONResponse({"detail": "Method Not Allowed"}, status_code=405)
+        if _is_websocket_handshake(request.headers):
+            # Without a WebSocket library the server passes a handshake on as a
+            # plain request; with one it answers this status itself.
+            return JSONResponse({"detail": "WebSockets are not proxied"}, status_code=403)
         # scope["raw_path"]/["query_string"] carry the exact bytes the client
         # sent, still percent-encoded. request.url.path/.query are built from
         # scope["path"] — already percent-*decoded* per the ASGI spec — so an
@@ -958,7 +964,7 @@ def create_proxy_app(
                 )
                 answered_by.set(f" ({module}{replica})")
                 response = StreamingResponse(
-                    _safe_stream(upstream_resp, upstream),
+                    _safe_stream(upstream_resp),
                     status_code=upstream_resp.status_code,
                 )
                 # Passing headers= to StreamingResponse builds a plain dict internally
@@ -1177,6 +1183,58 @@ class _RejectMalformedHost:
         await self.app(scope, receive, send)
 
 
+class _NameInterruptedRequests:
+    """Log one line for a request that ends early with its worker or with the proxy.
+
+    The exception goes on to the server, which answers 500 or, once a response
+    has begun, closes the connection without ending it, so that the client sees
+    what is missing. ``InterruptedRequestFilter`` drops the traceback the server
+    logs with that.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await self.app(scope, receive, send)
+        except _INTERRUPTIONS as exc:
+            if scope["type"] == "http":
+                stopped = isinstance(exc, asyncio.CancelledError)
+                logger.warning(
+                    "%s: %s %s%s%s",
+                    "cut off by the proxy's shutdown" if stopped else "backend stream interrupted",
+                    scope["method"],
+                    _raw_path(scope).decode("latin-1"),
+                    answered_by.get(),
+                    "" if stopped else f": {exc!r}",
+                )
+            raise
+
+
+# What reaches the server when a request is cut short: the server's cancel at the
+# end of a shutdown's grace period, and the end of a worker's connection within a
+# response. Before the response, the latter is a 502.
+_INTERRUPTIONS = (asyncio.CancelledError, httpx.TransportError)
+
+
+class InterruptedRequestFilter(logging.Filter):
+    """Drop what uvicorn logs about a request ``_NameInterruptedRequests`` has named."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.exc_info and isinstance(record.exc_info[1], _INTERRUPTIONS):
+            return False
+        return not str(record.msg).startswith("Cancel %s running task(s)")
+
+
+def _is_websocket_handshake(headers: Headers) -> bool:
+    connection = ",".join(headers.getlist("connection")).lower().split(",")
+    return (
+        "upgrade" in [token.strip() for token in connection]
+        and headers.get("upgrade", "").lower() == "websocket"
+    )
+
+
 def _host_is_well_formed(host: str) -> bool:
     """Whether ``host`` is a host name or address with an optional port in 0-65535."""
     try:
@@ -1317,26 +1375,23 @@ def _has_instance_in(worker: str, instances: frozenset[str]) -> bool:
     return any(name == worker or name.startswith(f"{worker}-") for name in instances)
 
 
-async def _safe_stream(resp: Any, upstream: str) -> AsyncIterator[bytes]:
+async def _safe_stream(resp: Any) -> AsyncIterator[bytes]:
     """Stream the upstream body; abort rather than fake a complete response.
 
     Once headers are sent the status code can't change, so a worker dying
     mid-stream can't become a 502 — but ending the stream "cleanly" here
     would let the client believe it received a complete, successful 200 when
-    bytes are silently missing. Re-raising aborts the ASGI response instead
+    bytes are silently missing. The error aborts the ASGI response instead
     (the connection drops without a valid terminator), which is the only way
     an HTTP client can detect the truncation.
 
-    Closes ``resp`` itself (not via a background task) — a re-raised
+    Closes ``resp`` itself (not via a background task) — the
     exception unwinds straight out of StreamingResponse.__call__, which only
     runs its background task after the body iterator finishes normally.
     """
     try:
         async for chunk in resp.aiter_raw():
             yield chunk
-    except httpx.TransportError as exc:
-        logger.warning("backend stream interrupted for %s: %r", upstream, exc)
-        raise
     finally:
         await resp.aclose()
 

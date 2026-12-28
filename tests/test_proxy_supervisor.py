@@ -14,6 +14,7 @@ import contextlib
 import gzip
 import json
 import os
+import re
 import signal
 import sys
 import textwrap
@@ -31,6 +32,7 @@ from fastapi.testclient import TestClient
 from modulith._worker import NONCE_HEADER, identity_proof
 from modulith.proxy import RoutingRule, create_proxy_app
 from modulith.supervisor import (
+    Restart,
     Supervisor,
     WorkerSpec,
     _build_worker_env,
@@ -1802,6 +1804,154 @@ async def test_a_request_stops_waiting_once_the_worker_is_not_expected_any_more(
 
 
 # ---------------------------------------------------------------------------
+# What a request the proxy cannot finish looks like, in the log and to the client
+# ---------------------------------------------------------------------------
+
+
+class _RawWorker(_NoopSupervisor):
+    """One worker on a plain socket, which can stop in the middle of a response."""
+
+    def __init__(self, spec: WorkerSpec) -> None:
+        super().__init__([])
+        self.spec = spec
+        self.asked: list[str] = []
+        self.connections: list[asyncio.StreamWriter] = []  # a forgotten one would close itself
+
+    async def start(self) -> None:
+        self.server = await asyncio.start_server(self.answer, "127.0.0.1", self.spec.port)
+
+    async def stop(self) -> None:
+        self.server.close()
+        for writer in self.connections:
+            writer.close()
+
+    async def answer(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head = (await reader.readuntil(b"\r\n\r\n")).decode()
+        path = head.split(" ")[1]
+        if path == "/health":
+            [nonce] = re.findall(rf"(?i){NONCE_HEADER}: (\S+)", head)
+            token = (self.spec.env or {})["MODULITH_DEPLOYMENT_TOKEN"]
+            proof = identity_proof(token, nonce, "orders", self.spec.port)
+            body = json.dumps({"module": "orders", "proof": proof})
+            writer.write(
+                f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {len(body)}"
+                f"\r\n\r\n{body}".encode()
+            )
+            await writer.drain()
+            writer.close()
+            return
+        self.connections.append(writer)
+        self.asked.append(path)
+        if "chunked" in path:
+            writer.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npart\r\n")
+        elif "sized" in path:
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart")
+        await writer.drain()
+        if "dies" in path:
+            await asyncio.sleep(0.2)
+            writer.transport.abort()
+
+
+async def _exchange(port: int, path: str, *headers: str, answered: asyncio.Event) -> bytes:
+    """Everything the client of one request receives, until the connection closes."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write("\r\n".join([f"GET {path} HTTP/1.1", "Host: x", *headers, "", ""]).encode())
+    received = b""
+    while data := await reader.read(65536):
+        received += data
+        if b"part" in received:
+            answered.set()
+    writer.close()
+    return received
+
+
+@pytest.mark.real_process
+@pytest.mark.parametrize(
+    ("path", "logged"),
+    [
+        ("/orders/chunked/dies", "backend stream interrupted: GET /orders/chunked/dies (orders): "),
+        ("/orders/sized/dies", "backend stream interrupted: GET /orders/sized/dies (orders): "),
+        ("/orders/chunked", "cut off by the proxy's shutdown: GET /orders/chunked (orders)"),
+        (
+            "/orders/silent",
+            "cut off by the proxy's shutdown: GET /orders/silent (orders did not answer)",
+        ),
+    ],
+)
+async def test_a_request_cut_short_is_one_line_and_never_looks_complete(
+    path: str,
+    logged: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr("modulith.supervisor._RESTART_TIMEOUT", 0.5)
+    port, answered, restart = _free_port(), asyncio.Event(), Restart()
+    worker = _RawWorker(WorkerSpec("orders", "app", _free_port()))
+    serving = asyncio.create_task(
+        run_supervised([worker.spec], "127.0.0.1", port, supervisor=worker, restart=restart)
+    )
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as c:
+        await _reachable(c)
+    asking = asyncio.create_task(_exchange(port, f"{path}?token=hunter2", answered=answered))
+    if "silent" in path:
+        await _wait_for(lambda: bool(worker.asked), 15.0)
+    else:
+        await asyncio.wait_for(answered.wait(), 15.0)
+    if "dies" in path:
+        received = await asyncio.wait_for(asking, 15.0)
+    restart.set()
+    received = await asyncio.wait_for(asking, 15.0)
+    await serving
+
+    if "silent" in path:
+        assert received.startswith(b"HTTP/1.1 500 ")
+    else:
+        assert received.startswith(b"HTTP/1.1 200 ")
+        assert received.endswith(b"4\r\npart\r\n" if "chunked" in path else b"\r\n\r\npart")
+    [line] = [r.getMessage() for r in caplog.records if r.name == "modulith.proxy"]
+    assert line.startswith(logged)
+    assert "hunter2" not in line
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.real_process
+@pytest.mark.parametrize("library", [True, False], ids=["with a library", "without one"])
+async def test_a_websocket_handshake_is_refused_with_or_without_a_websocket_library(
+    library: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uvicorn.protocols.websockets import auto
+
+    if not library:  # what uvicorn finds then
+        monkeypatch.setattr(auto, "AutoWebSocketsProtocol", None)
+    elif auto.AutoWebSocketsProtocol is None:
+        pytest.skip("no WebSocket library is installed")
+    port, restart = _free_port(), Restart()
+    worker = _RawWorker(WorkerSpec("orders", "app", _free_port()))
+    serving = asyncio.create_task(
+        run_supervised([worker.spec], "127.0.0.1", port, supervisor=worker, restart=restart)
+    )
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as c:
+        await _reachable(c)
+    handshake = (
+        "Connection: keep-alive, Upgrade",
+        "Upgrade: websocket",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+    )
+    asking = asyncio.create_task(
+        _exchange(port, "/orders/ws", *handshake, answered=asyncio.Event())
+    )
+    await asyncio.wait({asking}, timeout=2.0)
+    restart.set()
+    received = await asyncio.wait_for(asking, 15.0)
+    await serving
+
+    assert received.startswith(b"HTTP/1.1 403 ")
+    assert worker.asked == []
+
+
+# ---------------------------------------------------------------------------
 # One access line per request, naming the module that answered
 # ---------------------------------------------------------------------------
 
@@ -1823,7 +1973,7 @@ async def test_the_access_line_names_the_worker_that_answered(
                 app = _held_backend(asyncio.Event(), [0], token)
                 backends.append(await _serve(app, workers + i, "h11"))
 
-    restart = asyncio.Event()
+    restart = Restart()
     serving = asyncio.create_task(
         run_supervised(
             [orders, stock], "127.0.0.1", port, supervisor=_OrdersOnly([]), restart=restart

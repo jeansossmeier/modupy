@@ -311,6 +311,31 @@ def test_retry_all_touches_only_the_named_events_and_listeners(
         assert listed.stdout == "no matching dead-lettered publications\n"
 
 
+def test_a_filter_that_matches_nothing_says_what_is_dead_lettered(shop: Shop) -> None:
+    """``resubmitted 0`` after a misspelled name read as "nothing left to do"."""
+    shop.seed("o-0", completed_at=datetime.now(UTC))
+    none_dead = shop.outbox("dead-letter", "--retry-all", "--event", "OrderPlacd")
+    for number in range(2):
+        shop.dead(f"o-{number}")
+    shop.dead("o-1", listener="payments.refund", event="OrderCancelled")
+    retried = shop.outbox("dead-letter", "--retry-all", "--event", "OrderPlacd")
+    listed = shop.outbox("dead-letter", "--listener", "paymnts", "--event", "OrderPlaced")
+    as_json = shop.outbox("dead-letter", "--retry-all", "--json", "--listener", "paymnts")
+
+    there = (
+        "Dead-lettered: shop.contracts.events.OrderPlaced for shop.payments.charge (2), "
+        "shop.contracts.events.OrderCancelled for shop.payments.refund (1)\n"
+    )
+    assert "nothing matches --event OrderPlacd. No publication is dead-lettered\n" in (
+        none_dead.stderr
+    )
+    assert f"nothing matches --event OrderPlacd. {there}" in retried.stderr
+    assert f"nothing matches --event OrderPlaced --listener paymnts. {there}" in listed.stderr
+    assert f"nothing matches --listener paymnts. {there}" in as_json.stderr
+    assert json.loads(as_json.stdout) == {"publications": []}
+    assert {r.exit_code for r in (none_dead, retried, listed, as_json)} == {0}
+
+
 def test_commands_that_change_the_outbox_name_its_database(shop: Shop) -> None:
     publication = shop.dead("o-1")
     database = f"outbox database: {shop.url.replace('+aiosqlite', '')}"

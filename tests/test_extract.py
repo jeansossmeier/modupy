@@ -380,6 +380,39 @@ def test_the_service_runs_on_the_python_the_source_project_requires(
     assert dockerfile.startswith(f"FROM python:{image or running}-slim\n")
 
 
+def test_the_image_does_not_run_as_root_and_owns_what_the_service_writes(
+    tmp_path, monkeypatch, make_fake_app
+):
+    """A SQLite file with a relative path lies in ``/app``, the default state
+    directory in the home. Kubernetes' ``runAsNonRoot`` accepts a uid only, no name."""
+    make_fake_app({"orders": ""})
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "fakeapp"\nversion = "1"\n[tool.modulith]\npackage = "fakeapp"\n'
+        f'broker = "shm"\n[tool.modulith.broker_options]\nstate_dir = "{tmp_path}/state"\n'
+        f'sqlite_path = "{tmp_path}/my data/events.db"\nhint_path = "hint"\n'
+    )
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["extract", "orders", "--output", str(tmp_path / "out")])
+
+    assert result.exit_code == 0, result.output
+    lines = (tmp_path / "out" / "Dockerfile").read_text().replace("\\\n", "").splitlines()
+    [setup] = [line for line in lines if "useradd" in line]
+    assert setup.split(" && ", 2) == [
+        "RUN useradd --create-home --uid 10001 app ",
+        "chown -R app:app /app ",
+        f"{{ [ -e {tmp_path}/state ] || install -d -o app -g app -m 700 {tmp_path}/state; }} "
+        f" && {{ [ -e '{tmp_path}/my data' ] "
+        f"|| install -d -o app -g app -m 700 '{tmp_path}/my data'; }}",
+    ]
+    later = [line.split(" ", 1) for line in lines[lines.index(setup) + 1 :]]
+    assert later[0] == ["USER", "10001"]
+    assert "USER" not in [instruction for instruction, _ in later[1:]]
+    assert "uid 10001" in _readme_section(
+        (tmp_path / "out" / "README.md").read_text(), "Run with Docker"
+    )
+
+
 def test_extract_readme_lists_the_outbox_variables():
     readme = _extracted_readme()
     table = _readme_section(readme, "Environment variables")

@@ -175,7 +175,7 @@ Environment overrides:
 | `max_payload_bytes` | `16777216` | largest serialized event; `shm` at most `1000000000` |
 | `sqlite_synchronous` | `"NORMAL"` | `"FULL"` keeps the last commits through a power loss |
 
-**`shm` only:** `sqlite_path` (default `.modulith-shm-broker.db`, relative to `state_dir`), `hint_path` (`.modulith-shm-broker.hints`), `max_store_bytes` (`1073741824`, the size cap of the store, where every publication holds space for `orphan_retention_seconds`; at most 1 TiB), `shm_capacity` (`8192`). A database URL here is refused: `broker='shm' accepts only filesystem paths, not SQLAlchemy or network URLs.`
+**`shm` only:** `sqlite_path` (default `.modulith-shm-broker.db`, relative to `state_dir`), `hint_path` (`.modulith-shm-broker.hints`; `shm_name` is its older name, read when `hint_path` is not set), `max_store_bytes` (`1073741824`, the size cap of the store, where every publication holds space for `orphan_retention_seconds`; at most 1 TiB), `shm_capacity` (`8192`). A database URL here is refused: `broker='shm' accepts only filesystem paths, not SQLAlchemy or network URLs.`
 
 **`database` only:**
 
