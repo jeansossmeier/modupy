@@ -360,9 +360,9 @@ def _connect(
     options: dict[str, Any] = {
         "socket_timeout": max(poll_block_ms, 1) / 1000 + _SOCKET_TIMEOUT_MARGIN_S
     }
-    if urlsplit(url).scheme != "unix":  # which redis-py refuses keepalive for
-        options["socket_keepalive"] = True
     try:
+        if urlsplit(url).scheme != "unix":  # which redis-py refuses keepalive for
+            options["socket_keepalive"] = True
         pool = _waiting_pool().from_url(
             url, max_connections=max_connections, timeout=_CONNECTION_WAIT_S, **options
         )
