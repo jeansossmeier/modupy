@@ -1066,9 +1066,9 @@ retry_backoff_base_seconds = 0.05  # extra wait past the threshold after one del
 retry_backoff_cap_seconds = 5      # longest extra wait
 ```
 
-The Redis client gets `socket_timeout = poll_block_ms / 1000 + 5` seconds (6 s by default) and `socket_keepalive = true`. `XREADGROUP BLOCK` is only a server-side timeout, so without these a hung server or a half-open connection would stall reads forever. Query options in `REDIS_URL` win over these defaults, for example `redis://cache:6379?socket_timeout=30&socket_keepalive=false`. Keep any `socket_timeout` you set above the block time, or every idle poll times out. With the timeout, a slow direct `publish()` raises `TimeoutError` instead of hanging.
+The Redis client gets `socket_timeout = poll_block_ms / 1000 + 5` seconds (6 s by default) and, except for a `unix://` URL, `socket_keepalive = true`. `XREADGROUP BLOCK` is only a server-side timeout, so without these a hung server or a half-open connection would stall reads forever. Query options in `REDIS_URL` win over these defaults, for example `redis://cache:6379?socket_timeout=30&socket_keepalive=false`. Keep any `socket_timeout` you set above the block time, or every idle poll times out. With the timeout, a slow direct `publish()` raises `TimeoutError` instead of hanging.
 
-Each process opens up to 100 connections for publishes, acknowledgements and claims, and each worker one more per event type it consumes, for its blocking read. Past 100 calls in flight, a call waits up to 20 s for a free connection and then fails with `No connection available.` To change the 100, add `max_connections` to the URL (`redis://cache:6379?max_connections=300`; it then also caps the blocking reads, so keep it above the number of event types a worker consumes). Keep Redis's own `maxclients` above the sum over all processes.
+Each process opens up to 100 connections for publishes, acknowledgements and claims, and each worker one more per event type it consumes, for its blocking read. `publish_sync()` runs on an event loop of its own, and each event loop opens its own connections, so a process that also publishes that way can open twice as many. Those of a loop that has ended, such as an earlier `asyncio.run()` of a script, are closed when the next one publishes. Past 100 calls in flight, a call waits up to 20 s for a free connection and then fails with `No connection available.` To change the 100, add `max_connections` to the URL (`redis://cache:6379?max_connections=300`; it then also caps the blocking reads, so keep it above the number of event types a worker consumes). Keep Redis's own `maxclients` above the sum over all processes.
 
 A worker runs up to `dispatch_concurrency` listeners at once and reads no more events while all its slots are taken, which leaves them to the module's other workers. Set it to 1 for listeners that must not overlap within one worker. To handle more events, raise it for listeners that wait on I/O, and add workers (`[tool.modulith.workers]`) for listeners that use the CPU. The read batch size is not tunable.
 
@@ -1685,12 +1685,19 @@ max_overflow = 2
 
 With the same numbers on the application's engine that is 8 × 12 = 96.
 
-The outbox's `pool_size` is also how many events of one commit are delivered at
-a time (5 by default, also with an engine of your own that has no queue pool),
-less one when `max_overflow` is 0, so that a connection is left for your
-application. A small one slows a burst down and loses nothing. Raise it when one commit
-publishes many events whose listeners mostly wait, on an HTTP call say. The alternatives are a higher `max_connections` or
-PgBouncer in front of the database.
+The alternatives are a higher `max_connections` or PgBouncer in front of the
+database.
+
+**How many deliveries run at once.** The outbox's pool also sets how many events
+an event loop delivers at a time after commits: two thirds of `pool_size` +
+`max_overflow`, and at least one. That is 10 by default, and also with an engine
+of your own whose pool sets no limit. The rest wait their turn, so a commit with
+hundreds of events, or a burst of requests that publish one each, leaves
+connections for your application. A delivery keeps its place until its listener
+returns, so slow listeners hold the others up, and a listener must not wait for
+the delivery of an event it published itself. Raise `pool_size` when many
+listeners mostly wait, on an HTTP call say. A small pool slows a burst down and
+loses nothing.
 
 ### Vertical Scaling (Increase Worker Resources)
 
@@ -2252,11 +2259,19 @@ naming the message, event type, target and group. The ERROR ends with the last
 error and the command that resubmits the message: `... dead-lettered after 5
 attempt(s): RuntimeError: warehouse offline. Fix the cause, then run `modulith
 broker dead-letter --retry-all`.`
-A crash charges what every module in that worker was running, so when several
-modules share a worker, a message charged twice, or on its last attempt, runs
-alone in the whole process and cannot use up the attempts of another module's
-messages. `own_process` keeps such a crash away from the other modules'
-requests too. Several event types can
+A crash charges what every module in that worker was running. So when several
+modules share a worker, a message charged twice, or on its last attempt, also
+holds the other modules back: it runs with nothing beside it, and cannot use up
+the attempts of their messages. This costs the other modules a pause of at most
+`reclaim_stale_seconds` (`reclaim_min_idle_ms` on Redis) or 10 s, whichever is
+shorter, and as long again passes before the next one. After the pause they
+start listeners again, and the message starts beside a listener that is still
+running, but never beside another charged one. A WARNING names the message, its
+listener and the length of the pause: `message ... was running when its worker
+died, 2 time(s) so far: to run ... beside nothing else, the other modules of
+this worker start no listener for up to 10s`. A message that waits for a slot in
+its own module holds back no other module. `own_process` keeps such a crash
+away from the other modules' requests too. Several event types can
 share one target (an explicit `@externalized(target=...)`), so a module can
 receive messages for types it has no listener for. Its consumer compares the
 message's `event_type` header with the types the module listens to before
@@ -2312,7 +2327,7 @@ up.
 - A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again
 - A consumer logs an outage of its broker once in full: an ERROR with the traceback when the first call fails, one WARNING line when another call starts failing for a different reason, then one line a minute with the error and the number of failures, and one line at the end (`the broker answers again after 42s (17 calls failed)`)
 - A worker that cannot reach its broker when it starts exits with one line naming the broker's address, and the supervisor restarts it as after a crash. Set `--log-level debug` to see the traceback
-- A message that a stopped or crashed consumer left claimed or pending is delivered again once it has sat idle for `reclaim_stale_seconds` (database and SHM) or `reclaim_min_idle_ms` plus the failure backoff (Redis). Consumers reclaim it themselves: the supervisor takes no part, and nothing rebalances
+- A message that a stopped or crashed consumer left claimed or pending is delivered again once it has sat idle for `reclaim_stale_seconds` (database and SHM) or `reclaim_min_idle_ms` plus the failure backoff (Redis). Consumers reclaim it themselves: the supervisor takes no part, and nothing rebalances. Do not set either far below 60 seconds: two messages that each kill the worker then crash it more than five times without a healthy run of 60 s in between, and the supervisor gives up on the module ([Worker Crash Loop](#worker-crash-loop))
 - A consumer that stops gracefully hands back the messages it claimed but never started delivering, uncharged, so a peer takes them on its next poll. If a listener is still running when the stop's 1 s grace ends, the stop cancels it (except a plain `def` listener; see [Graceful Shutdown](#graceful-shutdown)) and still hands back the messages queued behind it. It hands back the message whose listener the stop cancelled at once as well, without charging a delivery attempt, so restarts of a healthy worker never dead-letter it. That holds while the listener has run for less than `reclaim_stale_seconds * 10` (`reclaim_min_idle_ms * 10` on Redis; 600 s by default), the point where `/health` reports it stuck. A listener past that keeps its message claimed, and the reclaim charges the message one attempt, so a listener that hangs on every delivery still ends dead-lettered after `max_delivery_attempts`
 
 **Redis broker:**

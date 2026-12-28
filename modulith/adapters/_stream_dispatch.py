@@ -49,7 +49,7 @@ class StreamDispatch(DeliveryDispatch):
         self._reclaim_stale_seconds = max(reclaim_min_idle_ms / 1000, _MIN_LEASE_S)
         self._logger = logger
         self._outages = consumer._outages
-        self._gate = _DispatchGate(concurrency, self._renew_deadline_s())
+        self._gate = _DispatchGate(concurrency, self._renew_deadline_s(), self._log_hold)
         self._batches = set()
         self._rows: dict[str, dict[str, Any]] = {}
         # Entries whose listener was cancelled past the renew deadline.

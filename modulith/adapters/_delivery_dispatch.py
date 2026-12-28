@@ -9,11 +9,11 @@ import math
 import time
 import weakref
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Protocol, cast, runtime_checkable
 
-from .._consumer import is_foreign_event_type, listened_event_type_name
+from .._consumer import is_foreign_event_type, listened_event_type_name, listener_names
 from .._error_text import error_text, storable_text
 from ..runtime import _PUBLISHER_MODULE_HEADER, _runtime
 from ._consumer_protocol import (
@@ -27,6 +27,7 @@ _MAX_LEASE_EXTENSION_FACTOR = 10.0
 _MAX_MALFORMED_ROW_LOGS = 10
 _MAX_STUCK_ROWS_NAMED = 5
 _EXCLUSIVE_AFTER_ATTEMPTS = 2
+_MAX_HOLD_S = 10.0
 
 
 def _describe_rows(rows: list[dict[str, Any]]) -> str:
@@ -47,7 +48,7 @@ class _Admission:
     claimed_at: float
     started_at: float | None = None
     dispatch_started: bool = False
-    # A suspect that no listener of any other consumer in the process may run beside.
+    # A suspect that runs beside no suspect of another consumer in the process.
     exclusive: bool = False
     live_until: float = -math.inf
 
@@ -61,15 +62,26 @@ class _Process:
     ends the listeners of all its consumers."""
 
     def __init__(self) -> None:
+        self.gates: weakref.WeakSet[_DispatchGate] = weakref.WeakSet()
         self.running: set[_Admission] = set()
-        # Waiting or running, in the order they start.
-        self.exclusive: list[_Admission] = []
+        # The exclusive row that starts as soon as no other listener is live.
+        self.next: _Admission | None = None
+        # Until when an exclusive row, waiting or running, holds the other modules back.
+        self.held_until = -math.inf
         self.waiters: set[asyncio.Future[None]] = set()
 
 
 _processes: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _Process] = (
     weakref.WeakKeyDictionary()
 )
+
+
+def _live_s(admissions: Iterable[_Admission]) -> float:
+    """How long until the first of these running listeners that is live turns
+    stuck; 0.0 when none is live."""
+    now = time.monotonic()
+    live = [admission.live_until for admission in admissions if admission.live_until > now]
+    return min(live) - now if live else 0.0
 
 
 class _DispatchGate:
@@ -88,13 +100,25 @@ class _DispatchGate:
     charges the rows of all of them. After it, each module runs its suspects
     alone while the others go on, so one slow suspect does not hold up the
     whole worker. A suspect charged twice, or on its last attempt, is
-    ``exclusive``: it runs alone in the process, so the row of another module
-    that keeps killing the process cannot use up its attempts.
+    ``exclusive``: it runs beside no suspect of any module, so the row that
+    keeps killing the process cannot use up its attempts. Once its own module
+    has room for it, it also holds the other modules back, to run beside
+    nothing at all, but only for ``hold_s``: then they start rows again, and it
+    starts beside those. The next hold begins ``hold_s`` after that at the
+    earliest. A suspect that waits for one of another module lets the rows
+    behind it pass, so no module waits longer than a hold for another.
     """
 
-    def __init__(self, limit: int, stuck_after_s: float) -> None:
+    def __init__(
+        self,
+        limit: int,
+        stuck_after_s: float,
+        on_hold: Callable[[_Admission, float], None] | None = None,
+    ) -> None:
         self._limit = limit
         self._stuck_after_s = stuck_after_s
+        self._hold_s = min(stuck_after_s / _MAX_LEASE_EXTENSION_FACTOR, _MAX_HOLD_S)
+        self._on_hold = on_hold
         self._queue: deque[_Admission] = deque()
         self.running: set[_Admission] = set()
         self.last_start = -math.inf
@@ -105,15 +129,24 @@ class _DispatchGate:
 
     @property
     def _process(self) -> _Process:
-        return _processes.setdefault(asyncio.get_running_loop(), _Process())
+        loop = asyncio.get_running_loop()
+        process = _processes.get(loop)
+        if process is None:
+            process = _processes[loop] = _Process()
+        process.gates.add(self)
+        return process
+
+    def row_ids(self) -> list[str]:
+        """The rows waiting here or running."""
+        return [admission.row["id"] for admission in (*self._queue, *self.running)]
 
     def has_room(self) -> bool:
         """Whether a row claimed now would start at once."""
-        return not self._queue and self._wait_s(None) == 0.0
+        return self.room_wait_s() == 0.0
 
     def room_wait_s(self) -> float:
-        """How long until time alone makes room: a live suspect turning stuck."""
-        return math.inf if self._queue else self._wait_s(None)
+        """How long until time alone makes room: a live suspect turning stuck or a hold ending."""
+        return self._wait_s(None) if self._first() is None else math.inf
 
     async def enter(self, admission: _Admission) -> None:
         """Wait for ``admission``'s turn, then count its listener as running."""
@@ -121,24 +154,19 @@ class _DispatchGate:
         if admission not in self._queue:
             self._queue.append(admission)
         try:
-            while True:
-                wait_s = math.inf
-                if self._queue[0] is admission:
-                    if admission.exclusive and admission not in process.exclusive:
-                        process.exclusive.append(admission)
-                    wait_s = self._wait_s(admission)
-                if wait_s == 0.0:
-                    break
+            while (wait_s := self._turn_wait_s(admission)) > 0.0:
                 await self.changed(wait_s)
         except BaseException:
             self.leave(admission)
             raise
-        self._queue.popleft()
+        self._queue.remove(admission)
         admission.started_at = self.last_start = time.monotonic()
         admission.live_until = admission.started_at + self._stuck_after_s
         self.running.add(admission)
         process.running.add(admission)
-        self._notify()
+        self._notify(admission)
+        if process.next is admission:
+            process.next = None
 
     def leave(self, admission: _Admission) -> None:
         """Forget ``admission``, started or not."""
@@ -147,10 +175,9 @@ class _DispatchGate:
         process.running.discard(admission)
         if admission in self._queue:
             self._queue.remove(admission)
-        self._notify()
-        if admission in process.exclusive:
-            process.exclusive.remove(admission)
-            self._wake(process.waiters)
+        self._notify(admission)
+        if process.next is admission:
+            process.next = None
 
     async def changed(self, timeout_s: float) -> None:
         """Return once a row starts or leaves, or after ``timeout_s``."""
@@ -164,33 +191,67 @@ class _DispatchGate:
             self._waiters.discard(waiter)
             process.waiters.discard(waiter)
 
-    def _wait_s(self, admission: _Admission | None) -> float:
-        """0.0 when ``admission``, or a fresh row for None, may start now, else how
+    def _first(self) -> _Admission | None:
+        """The queued row whose turn it is."""
+        return next((queued for queued in self._queue if self._aside_s(queued) == 0.0), None)
+
+    def _aside_s(self, admission: _Admission) -> float:
+        """0.0 unless ``admission`` waits for a suspect of another module, else how
         long until time alone can change that."""
+        if not admission.suspect:
+            return 0.0
+        process = self._process
+        if process.next is admission:
+            return 0.0
+        if process.next is not None:
+            return math.inf
+        return _live_s(
+            other
+            for other in process.running - self.running
+            if other.suspect and (other.exclusive or admission.exclusive)
+        )
+
+    def _turn_wait_s(self, admission: _Admission) -> float:
+        """0.0 when the queued ``admission`` may start now, else how long until time
+        alone can change that. Its turn makes an exclusive row the process's next."""
+        aside_s = self._aside_s(admission)
+        if aside_s > 0.0:
+            return aside_s
+        if self._first() is not admission:
+            return math.inf
+        wait_s = self._wait_s(admission)
+        if wait_s > 0.0 or not admission.exclusive:
+            return wait_s
+        process = self._process
+        now = time.monotonic()
+        if process.next is None:
+            process.next = admission
+            if now >= process.held_until + self._hold_s:
+                process.held_until = now + self._hold_s
+            if self._on_hold is not None and process.held_until > now and len(process.gates) > 1:
+                self._on_hold(admission, process.held_until - now)
+            self._notify(admission)
+        return max(0.0, min(_live_s(process.running), process.held_until - now))
+
+    def _wait_s(self, admission: _Admission | None) -> float:
+        """0.0 when this module has room for ``admission``, or for a fresh row (None)
+        which no other module holds back, else how long until time alone can change that."""
         if len(self.running) >= self._limit:
             return math.inf
-        process = self._process
         suspect = admission is not None and admission.suspect
-        beside = [other for other in self.running if suspect or other.suspect]
-        if admission is not None and admission.exclusive:
-            beside += process.running
-        for exclusive in process.exclusive:
-            if exclusive is admission:
-                break
-            if exclusive.started_at is None:
-                return math.inf
-            beside.append(exclusive)
-        now = time.monotonic()
-        live = [other.live_until for other in beside if other.live_until > now]
-        return min(live) - now if live else 0.0
-
-    def _notify(self) -> None:
+        wait_s = _live_s(other for other in self.running if suspect or other.suspect)
         process = self._process
-        self._wake(process.waiters if process.exclusive else self._waiters)
+        if wait_s > 0.0 or suspect:
+            return wait_s
+        if process.next is None and not any(other.exclusive for other in process.running):
+            return 0.0
+        return max(0.0, process.held_until - time.monotonic())
 
-    @staticmethod
-    def _wake(waiters: set[asyncio.Future[None]]) -> None:
-        for waiter in waiters:
+    def _notify(self, admission: _Admission) -> None:
+        """Wake the rows that ``admission``'s start or end can let start."""
+        process = self._process
+        everyone = admission.suspect or process.next is not None
+        for waiter in process.waiters if everyone else self._waiters:
             if not waiter.done():
                 waiter.set_result(None)
 
@@ -252,6 +313,22 @@ class DeliveryDispatch:
             f"listener has not returned after {self._renew_deadline_s():g}s for "
             f"{_describe_rows([a.row for a in stuck])}; its claim is no longer renewed "
             "and it holds a dispatch slot until it returns"
+        )
+
+    def _log_hold(self, admission: _Admission, hold_s: float) -> None:
+        row = admission.row
+        target = str(row.get("target") or "<unknown>")
+        event_type = row.get("event_type")
+        self._logger.warning(
+            "message %s of %s for group %s was running when its worker died, %s time(s) so far: "
+            "to run %s beside nothing else, the other modules of this worker start no listener "
+            "for up to %.3gs",
+            row["id"],
+            event_type or target,
+            self._group,
+            row.get("attempts"),
+            listener_names(self._bus, event_type, target) or "its listener",
+            hold_s,
         )
 
     def _should_stop(self) -> bool:

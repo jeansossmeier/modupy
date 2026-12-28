@@ -4587,15 +4587,67 @@ def test_a_missing_store_warning_asks_for_the_url_that_binds_one(
     assert "auto_discover" not in message
 
 
-def test_publish_without_a_bound_session_does_not_warn_about_a_missing_store(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    ("name", "advised"),
+    [("postgres", None), ("postgre", "Did you mean 'postgres'?"), ("Memory", "mean 'memory'?")],
+)
+def test_the_first_publish_without_a_store_warns_once_with_no_session_bound(
+    name: str, advised: str | None, caplog: pytest.LogCaptureFixture
 ) -> None:
-    _bootstrap_postgres_outbox_url_without_discovery(tmp_path)
+    """The banner says ``outbox=postgres``, so nothing showed that no event was saved."""
+    _runtime.configure(package="outboxtest", auto_discover=False, outbox=name)
 
+    async def scenario() -> None:
+        await publish(OutboxEvent(1))
+        await publish(OutboxEvent(2))
+
+    with caplog.at_level(logging.WARNING, logger="modulith"):
+        asyncio.run(scenario())
+
+    (message,) = _modulith_warnings(caplog)
+    assert f"outbox is {name!r} but no outbox store is bound" in message
+    assert "none are saved" in message
+    assert "set [tool.modulith].outbox_url (or MODULITH_OUTBOX_URL)" in message
+    assert advised is None or advised in message
+    assert ("modupy's outboxes are" in message) == (advised is not None)
+
+
+@pytest.mark.parametrize("configured", ["before bootstrap", "after bootstrap"])
+def test_a_store_configured_in_code_under_any_outbox_name_does_not_warn(
+    configured: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    def configure_store() -> None:
+        serializer = JsonEventSerializer(allowed_event_types=[OutboxEvent])
+        outbox.configure(StubStore(), serializer, start_loop=False)
+
+    _runtime.configure(
+        package="outboxtest",
+        auto_discover=False,
+        outbox="mongo",
+        outbox_url=_sqlite_outbox_url(tmp_path),
+    )
+    with caplog.at_level(logging.WARNING, logger="modulith"):
+        if configured == "before bootstrap":
+            configure_store()
+        _runtime.ensure_bootstrapped()
+        if configured == "after bootstrap":
+            configure_store()
+        else:
+            _runtime.bind_configured_outbox()
+        asyncio.run(publish(OutboxEvent(1)))
+
+    assert _modulith_warnings(caplog) == []
+
+
+@pytest.mark.modulith_no_outbox
+def test_a_test_without_an_outbox_does_not_warn_about_a_missing_store(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _runtime.configure(package="outboxtest", auto_discover=False, outbox="postgres")
     with caplog.at_level(logging.WARNING, logger="modulith"):
         asyncio.run(publish(OutboxEvent(1)))
 
-    assert not [m for m in _modulith_warnings(caplog) if "no outbox store is bound" in m]
+    assert _modulith_warnings(caplog) == []
 
 
 @pytest.mark.parametrize("bound_by", ["outbox_url", "outbox.configure"])

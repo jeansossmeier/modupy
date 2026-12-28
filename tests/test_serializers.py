@@ -14,6 +14,7 @@ import logging
 import re
 import subprocess
 import sys
+import traceback
 import types
 import warnings
 from collections.abc import Callable, Sequence
@@ -1101,6 +1102,48 @@ def test_a_decode_error_names_the_event_type_and_the_field(
         serializer.deserialize(payload, _fqcn(DecodeFailures))
 
     assert type(excinfo.value.__cause__) is cause
+
+
+_LONG = "x" * 100_000
+
+
+@pytest.mark.parametrize(
+    ("payload", "longest"),
+    [
+        pytest.param({"paid_at": _LONG}, 200, id="value"),
+        pytest.param({"state": _LONG}, 200, id="enum-value"),
+        pytest.param(
+            {"note": {"__modulith_union_type__": _LONG, "value": {"text": "a"}}, "amount": -1},
+            200,
+            id="tag",
+        ),
+        # Python quotes the name itself, so only the whole reason is cut.
+        pytest.param({"note": {_LONG: 1}}, 1000, id="field-of-a-nested-value"),
+        pytest.param({_LONG: 1, "amount": -1}, 200, id="undeclared-field"),
+        pytest.param({**{f"{_LONG}{n}": 1 for n in range(50)}, "amount": -1}, 200, id="fields"),
+    ],
+)
+def test_a_decode_error_quotes_the_start_of_a_long_name_or_value(
+    payload: dict[str, Any], longest: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Whoever can publish could fill the log and the dead letter with 16 MiB lines."""
+    serializer = JsonEventSerializer(allowed_event_types=[DecodeFailures])
+
+    with pytest.raises((TypeError, ValueError)) as excinfo:
+        serializer.deserialize(json.dumps(payload).encode(), _fqcn(DecodeFailures))
+
+    logged = "".join(traceback.format_exception(excinfo.value)) + caplog.text
+    assert "x" * 150 in logged
+    assert "x" * (longest + 1) not in logged
+    assert len(logged) < 10_000
+
+
+@pytest.mark.parametrize("allowed", [None, [DecodeFailures]], ids=["any", "allowlist"])
+@pytest.mark.filterwarnings("ignore:JsonEventSerializer with no allowed_event_types")
+def test_an_unknown_event_type_is_quoted_up_to_200_characters(allowed: list[type] | None) -> None:
+    with pytest.raises((ImportError, ValueError), match=r"event type 'x{200}\W") as excinfo:
+        JsonEventSerializer(allowed_event_types=allowed).deserialize(b"{}", f"{_LONG}.Event")
+    assert len(str(excinfo.value)) < 300
 
 
 def _pep695_event(alias_source: str) -> type:

@@ -312,6 +312,116 @@ async def test_a_row_that_kills_its_process_spares_the_other_module_of_the_worke
     assert (billed, await dead_groups()) == (["a"], [GROUP])
 
 
+async def _charge_twice(broker: Any, name: str) -> None:
+    """Leave the row ``name`` as two crashes leave it, and claims of the group lapsed."""
+    while True:
+        rows = await broker.claim_batch(
+            GROUP, batch_size=10, consumer_name="dead", reclaim_stale_seconds=0.0
+        )
+        for row in rows:
+            if name.encode() in bytes(row["payload"]):
+                if row["attempts"] == 2:
+                    broker.lapsed = {GROUP}
+                    return
+                await broker.renew_claims([row["id"]], consumer_name="dead", start_dispatch=True)
+        await asyncio.sleep(0.02)
+
+
+async def test_a_row_charged_twice_behind_a_hung_listener_stops_no_other_module(
+    broker: Any,
+) -> None:
+    """It cannot start before that listener returns, which may be never."""
+    release = asyncio.Event()
+    hung = asyncio.Event()
+    mailed: list[str] = []
+    billed: list[str] = []
+
+    async def mail(ticket: Ticket) -> None:
+        if ticket.name == "hang":
+            hung.set()
+            await release.wait()
+        mailed.append(ticket.name)
+
+    async def bill(ticket: Ticket) -> None:
+        billed.append(ticket.name)
+
+    await broker.subscribe([TARGET], GROUP)
+    await _publish(broker, "hang", "killer")
+    await _charge_twice(broker, "killer")
+    await broker.subscribe([TARGET], "modulith-billing")
+    consumers = []
+    for group, listener in {GROUP: mail, "modulith-billing": bill}.items():
+        bus = InMemoryEventBus()
+        bus.register(Ticket, listener)
+        options = {"dispatch_concurrency": 1, "reclaim_stale_seconds": 60.0}
+        consumers.append(_consumer(broker, bus, "agent-1", group=group, **options))
+    await consumers[0].start()
+    try:
+        await asyncio.wait_for(hung.wait(), 60.0)
+        await consumers[1].start()
+        await _publish(broker, "paid")
+        # Shared memory also replays the two earlier messages to the new group.
+        await _until(lambda: "paid" in billed)
+        assert mailed == []
+        release.set()
+        await _until(lambda: len(mailed) == 3)
+    finally:
+        release.set()
+        await asyncio.gather(*(consumer.stop() for consumer in consumers))
+
+
+async def test_a_row_charged_twice_holds_the_other_modules_for_a_lease_at_most(
+    broker: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A listener of a third module outlasts the hold, so the row starts beside it."""
+    release = asyncio.Event()
+    started: set[str] = set()
+
+    async def report(ticket: Ticket) -> None:
+        started.add(f"report {ticket.name}")
+        await release.wait()
+
+    async def mail(ticket: Ticket) -> None:
+        started.add(f"mail {ticket.name}")
+
+    async def bill(ticket: Ticket) -> None:
+        started.add(f"bill {ticket.name}")
+
+    await broker.subscribe([TARGET], GROUP)
+    await _publish(broker, "killer")
+    await _charge_twice(broker, "killer")
+    listeners = {"modulith-reports": report, "modulith-billing": bill, GROUP: mail}
+    consumers = []
+    for group, listener in listeners.items():
+        await broker.subscribe([TARGET], group)
+        bus = InMemoryEventBus()
+        bus.register(Ticket, listener)
+        consumers.append(_consumer(broker, bus, "agent-1", group=group, reclaim_stale_seconds=1.0))
+    caplog.set_level(logging.WARNING, logger="modulith.adapters")
+
+    def holds() -> list[str]:
+        return [r.getMessage() for r in caplog.records if "beside nothing else" in r.getMessage()]
+
+    try:
+        await consumers[0].start()
+        await _publish(broker, "slow")
+        await _until(lambda: "report slow" in started)
+        await consumers[1].start()
+        await consumers[2].start()
+        await _until(lambda: bool(holds()))
+        await _publish(broker, "paid")
+        await _until(lambda: {"mail killer", "bill paid"} <= started)
+    finally:
+        release.set()
+        await asyncio.gather(*(consumer.stop() for consumer in consumers))
+
+    (line,) = holds()
+    assert EVENT_TYPE in line
+    assert f"{mail.__module__}.{mail.__qualname__}" in line
+    assert f"for group {GROUP}" in line
+    assert "for up to 1s" in line
+
+
 @pytest.mark.parametrize("max_attempts", [1, 2])
 async def test_a_dead_letter_is_reported_when_the_consumer_stops_before_the_store_answers(
     broker: Any,

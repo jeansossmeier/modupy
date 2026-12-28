@@ -483,17 +483,15 @@ def _missing_loop_pool_internal(pool: Any) -> str | None:
 
 
 def _deliveries_at_once(pool: Any) -> int:
-    """How many events of one commit are delivered at a time: as many as
-    ``pool`` keeps connections for, which leaves its overflow to the
-    application, and one less where it has no overflow. A pool that keeps no
-    set number of them counts as SQLAlchemy's default of 5."""
-    size = 0
+    """How many after-commit deliveries an event loop runs at a time: two thirds
+    of the connections ``pool`` can open, so that they leave the application the
+    rest. A pool that sets no limit counts as SQLAlchemy's default of 15."""
+    connections = 0
     if isinstance(pool, AsyncAdaptedQueuePool):
         with contextlib.suppress(AttributeError):  # a release that keeps it elsewhere
-            size = pool.size()
-            if size and pool._max_overflow == 0:
-                return max(1, size - 1)
-    return size or 5
+            if pool.size() and pool._max_overflow >= 0:
+                connections = pool.size() + pool._max_overflow
+    return max(1, (connections or 15) * 2 // 3)
 
 
 def _lock_engine_of(sync_engine: Engine) -> AsyncEngine:
@@ -702,8 +700,9 @@ def _schedule_after_commit_dispatch(session: Session) -> None:
     if a task is lost. The tasks run on the committing loop, or, for a sync
     session committing in a thread without one, on the retry loop's.
 
-    The limit counts one commit's own deliveries: a listener's commit starts
-    deliveries of its own instead of waiting for the place its listener holds.
+    The limit counts all deliveries of an event loop, because they share its
+    connections with the application. A listener's commit only schedules
+    deliveries, so it does not wait for the place its listener holds.
 
     SQLAlchemy also fires after_commit when a SAVEPOINT is released. Nothing
     is committed then, so the queue is left for the enclosing commit.
@@ -744,18 +743,18 @@ def _start_deliveries(
     store: PostgresPublicationStore, session: Session, pending: list[UUID]
 ) -> None:
     store._note_database(session, pending)
-    # One commit can publish thousands of events; without a limit their
-    # deliveries would queue for the pool until every one timed out.
-    slots = asyncio.Semaphore(store._deliveries_at_once)
 
-    async def deliver(publication_id: UUID) -> None:
+    async def deliver(publication_id: UUID, slots: asyncio.Semaphore) -> None:
         async with slots:
             await store._dispatch_after_commit(publication_id)
 
     def start() -> None:
         loop = asyncio.get_running_loop()
+        slots = store._delivery_slots.get(loop)
+        if slots is None:
+            slots = store._delivery_slots[loop] = asyncio.Semaphore(store._deliveries_at_once)
         for publication_id in pending:
-            task = loop.create_task(deliver(publication_id))
+            task = loop.create_task(deliver(publication_id, slots))
             store._inflight.add(task)
             task.add_done_callback(store._inflight.discard)
 
@@ -1339,7 +1338,13 @@ class PostgresPublicationStore:
             dead_letter_after_attempts if dead_letter_after_attempts is not None else 10
         )
         self._inflight: set[asyncio.Task[None]] = set()
+        # Without a limit, one commit's thousands of deliveries would queue for the
+        # pool until every one timed out.
         self._deliveries_at_once = _deliveries_at_once(engine.sync_engine.pool)
+        # Each loop's, alive while a delivery of the loop is.
+        self._delivery_slots: weakref.WeakValueDictionary[
+            asyncio.AbstractEventLoop, asyncio.Semaphore
+        ] = weakref.WeakValueDictionary()
         # Where a queued row was written, when its session names that database
         # differently than this store's engine does (see _report_missing_row).
         self._written_to: dict[UUID, str] = {}

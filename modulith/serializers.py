@@ -76,7 +76,7 @@ from functools import cached_property
 from typing import Any, Union
 from uuid import UUID
 
-from ._error_text import error_text
+from ._error_text import error_text, exception_text
 from .config import (
     _MAX_PAYLOAD_BYTES_ENV,
     DEFAULT_MAX_PAYLOAD_BYTES,
@@ -420,8 +420,8 @@ def _json_keys(wire: dict[Any, Any], source: dict[Any, Any]) -> dict[Any, Any]:
     if len(wire) < len(source):
         first, second, text = typing.cast(tuple[Any, Any, Any], _merged(source, _key_text))
         raise _Refused(
-            f"two of its keys have the same JSON text. {first!r} and {second!r} are both written "
-            f"as {text!r}, so one entry would be lost. Use keys of one type"
+            f"two of its keys have the same JSON text. {_quoted(first)} and {_quoted(second)} are "
+            f"both written as {_quoted(text)}, so one entry would be lost. Use keys of one type"
         )
     return wire
 
@@ -883,14 +883,14 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
         break
     if len(matches) > 1:
         raise ValueError(
-            f"nested type tag {tag!r} is carried by {len(matches)} subclasses of "
+            f"nested type tag {_quoted(tag)} is carried by {len(matches)} subclasses of "
             f"{_hint_tag(base)}: {', '.join(f'{m!r} at 0x{id(m):x}' for m in matches)}; "
             "a tag must name exactly one class"
         )
     found = matches[0] if matches else None
     if found is not None and not _builds_as_event(found):
         raise TypeError(
-            f"nested type tag {tag!r} names a subclass of {_hint_tag(base)} that is "
+            f"nested type tag {_quoted(tag)} names a subclass of {_hint_tag(base)} that is "
             "neither a dataclass nor marked @event, so it is not built from a payload; "
             "decorate it @dataclass or mark it @event"
         )
@@ -1096,10 +1096,13 @@ class _Reader:
             takes = _schema(cls, self.schemas).takes
             if takes is not None and not takes.issuperset(raw):
                 unknown = sorted(raw.keys() - takes)
+                named = ", ".join(map(_quoted, unknown[:_MAX_NAMES]))
+                if len(unknown) > _MAX_NAMES:
+                    named += f" and {len(unknown) - _MAX_NAMES} more"
                 _warn_once(
-                    (stored_as, *unknown),
+                    (stored_as, named),
                     f"{stored_as}: ignored stored field(s) this version of the class does not "
-                    f"declare: {', '.join(map(repr, unknown))}. A newer version of the "
+                    f"declare: {named}. A newer version of the "
                     "application wrote them, or they were removed from the class.",
                 )
                 raw = {name: wire for name, wire in raw.items() if name in takes}
@@ -1174,6 +1177,9 @@ class _Reader:
         """What to say of an error: the value it comes from, when that is one value."""
         text = error_text(exc)
         shape, wire = self.culprit or (None, None)
+        if type(wire) is str:  # as Python's own errors quote it, whole
+            text = text.replace(repr(wire), _quoted(wire))
+        text = _cut(text, _MAX_REASON_CHARS)
         if shape is not None and (
             shape.kind in ("scalar", "choice")
             or (shape.kind == "union" and type(wire) is not dict and type(wire) is not list)
@@ -1243,15 +1249,40 @@ def _short(value: Any) -> str:
         return "..."
 
 
+# Input that an error or a warning quotes can be as long as the largest payload.
+_MAX_QUOTED_CHARS = 200
+_MAX_REASON_CHARS = 1000
+_MAX_NAMES = 10
+
+
+def _cut(text: str, length: int) -> str:
+    return text if len(text) <= length else f"{text[:length]}..."
+
+
+def _quoted(value: Any) -> str:
+    """The start of ``repr(value)``, for a name or a value from the input."""
+    if type(value) is str:  # no repr of megabytes
+        value = value[: _MAX_QUOTED_CHARS + 1]
+    text = repr(value)
+    # The quotes around a str do not count.
+    return text if len(text) <= _MAX_QUOTED_CHARS + 2 else f"{text[: _MAX_QUOTED_CHARS + 1]}..."
+
+
 def _path(steps: Iterable[Any], *, exact: bool = True) -> str:
     """Steps from the event inwards as ``.lines[0].price``, or as ``.lines[...].price``.
 
     A step is a field name, or an index or dict key in a one-tuple.
     """
-    shown = [
-        f".{step}" if isinstance(step, str) else f"[{step[0]!r}]" if exact else "[...]"
-        for step in itertools.islice(steps, 21)
-    ]
+    shown = []
+    for step in itertools.islice(steps, 21):
+        if isinstance(step, str):
+            shown.append(f".{step}")
+        elif not exact:
+            shown.append("[...]")
+        elif type(step[0]) is int:
+            shown.append(f"[{step[0]}]")
+        else:
+            shown.append(f"[{_quoted(step[0])}]")
     return "".join(shown[:20]) + ("..." if len(shown) > 20 else "")
 
 
@@ -1454,7 +1485,8 @@ class _Shape:
         subclass = None if self.base is None else r.subclass(self.base, tag)
         if subclass is None or not dataclasses.is_dataclass(subclass):
             raise ValueError(
-                f"nested type tag {tag!r} names no imported dataclass subclass of {self.tag}; "
+                f"nested type tag {_quoted(tag)} names no imported dataclass subclass of "
+                f"{self.tag}; "
                 "import the module defining it in this process"
             )
         return r.build(subclass, value) if type(value) is dict else value
@@ -2026,8 +2058,8 @@ class _DictShape(_ContainerShape):
         if merged is not None and len(set(map(_key_text, value))) == len(value):
             first, second, one = merged
             raise _Refused(
-                f"two of its keys, {first!r} and {second!r}, are read as one: a consumer would "
-                f"decode both as {one!r} "
+                f"two of its keys, {_quoted(first)} and {_quoted(second)}, are read as one: a "
+                f"consumer would decode both as {_quoted(one)} "
                 + (
                     "and so deliver it undecoded, as parsed JSON"
                     if w.late
@@ -2068,8 +2100,8 @@ class _DictShape(_ContainerShape):
                 merged = _merged(wire, lambda text: key.read_key(text, r))
                 first, second, one = typing.cast(tuple[Any, Any, Any], merged)
                 raise _MergedKeys(
-                    f"dict keys {first!r} and {second!r} both decode as {one!r} under {key}; "
-                    "refusing to drop one entry"
+                    f"dict keys {_quoted(first)} and {_quoted(second)} both decode as "
+                    f"{_quoted(one)} under {key}; refusing to drop one entry"
                 )
             return entries if self.build is dict else self.build(entries)
         except Exception as exc:
@@ -2154,8 +2186,8 @@ class _DataclassShape(_RecordShape):
         if subclass is None and not r.dry:
             name = _hint_tag(self.cls)
             _warn_once(
-                (tag, name),
-                f"nested type tag {tag!r} names no imported subclass of {name}; decoded as "
+                (_quoted(tag), name),
+                f"nested type tag {_quoted(tag)} names no imported subclass of {name}; decoded as "
                 f"{name}. Import the module defining the subclass in this process to keep its "
                 "type.",
             )
@@ -2655,7 +2687,7 @@ class _UnionShape(_Shape):
         bases = [leaf for leaf in self.leaves if leaf.kind == "dataclass"]
         if len(bases) == 1:
             return bases[0]
-        raise ValueError(f"union type tag {tag!r} names no member of {self}")
+        raise ValueError(f"union type tag {_quoted(tag)} names no member of {self}")
 
 
 # ---------------------------------------------------------------------------
@@ -2941,9 +2973,9 @@ def _resolve_class(fqcn: str) -> type:
         except (AttributeError, KeyError):
             continue
         if not isinstance(obj, type):
-            raise TypeError(f"event type {fqcn!r} names a {type(obj).__name__}, not a class")
+            raise TypeError(f"event type {_quoted(fqcn)} names a {type(obj).__name__}, not a class")
         return obj
-    raise ImportError(f"could not resolve event type {fqcn!r}")
+    raise ImportError(f"could not resolve event type {_quoted(fqcn)}")
 
 
 def _resolve_unlisted_class(event_type: str) -> type:
@@ -2961,7 +2993,7 @@ def _resolve_unlisted_class(event_type: str) -> type:
     """
     if event_type.split(".", 1)[0] in sys.stdlib_module_names:
         raise TypeError(
-            f"event type {event_type!r} is in the standard library, which defines no "
+            f"event type {_quoted(event_type)} is in the standard library, which defines no "
             "event, or in an application package named like a standard-library module, "
             "which must be listed in allowed_event_types=[...]"
         )
@@ -2971,13 +3003,13 @@ def _resolve_unlisted_class(event_type: str) -> type:
     name = f"{_class_module(cls)}.{_class_qualname(cls)}"
     if name.split(".", 1)[0] in sys.stdlib_module_names:
         raise TypeError(
-            f"event type {event_type!r} names {name}, which "
+            f"event type {_quoted(event_type)} names {name}, which "
             "is in the standard library, which defines no event; pass "
             "allowed_event_types=[...] to name the events to decode"
         )
     if not _builds_as_event(cls):
         raise TypeError(
-            f"event type {event_type!r} names {name}, which "
+            f"event type {_quoted(event_type)} names {name}, which "
             "is neither a dataclass nor marked @event, so it is no event; mark it @event "
             "or pass allowed_event_types=[...] to name the events to decode"
         )
@@ -3230,7 +3262,7 @@ class JsonEventSerializer:
         """
         self.check_payload_size(data, "deserialize")
         if self._allowed_event_types is not None and event_type not in self._allowed_event_types:
-            raise ValueError(f"event type {event_type!r} is not in the allowed event types")
+            raise ValueError(f"event type {_quoted(event_type)} is not in the allowed event types")
         if self._allowed_event_types is None and not self._unrestricted_use_announced:
             # No allowlist: about to import-resolve an arbitrary class named
             # by the wire event_type (see the class docstring). Announced on
@@ -3262,7 +3294,11 @@ class JsonEventSerializer:
         except Exception as exc:
             kinds = (TypeError, ValueError, InvalidOperation, OverflowError, ArithmeticError)
             kind = next((kind for kind in kinds if isinstance(exc, kind)), ValueError)
-            raise kind(f"cannot decode {event_type}{reader.where()}: {reader.reason(exc)}") from exc
+            text, cause = exception_text(exc), exc
+            if len(text) > _MAX_REASON_CHARS:  # a logged traceback shows it whole
+                cause = kind(_cut(text, _MAX_QUOTED_CHARS)).with_traceback(exc.__traceback__)
+            message = f"cannot decode {event_type}{reader.where()}: {reader.reason(exc)}"
+            raise kind(message) from cause
         finally:
             reader.tried.clear()  # an error in there has a traceback that leads back to it
         if reader.kept:

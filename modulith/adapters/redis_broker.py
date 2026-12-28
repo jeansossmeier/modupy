@@ -86,16 +86,21 @@ Production hardening over the bare example (examples/redis_streams_broker.py):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import os
 import re
+import socket
 import sys
+import threading
 import time
+import weakref
 from collections import Counter
 from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 from modulith import (
     BrokerRegistry,
@@ -121,6 +126,9 @@ from ._dead_letter import DeadLetter, DeadLetterRetryRefused
 
 logger = logging.getLogger("modulith.adapters.redis")
 
+# One event loop's client for calls, and its client for blocking reads.
+_Clients = tuple[Any, Any]
+
 _REDIS_SCHEME = "redis-streams"
 _DEFAULT_URL = "redis://localhost:6379"
 _DEFAULT_PREFIX = "modulith.events"
@@ -140,6 +148,8 @@ _SOCKET_TIMEOUT_MARGIN_S = 5.0
 # earlier have no limit.
 _MAX_CONNECTIONS = 100
 _CONNECTION_WAIT_S = 20
+# How long close() waits for another running event loop to close its connections.
+_CLOSE_TIMEOUT_S = 3.0
 # Most of one consumer's pending entries examined per purge_trimmed_pending call.
 _PURGE_SCAN_LIMIT = 1000
 # Most backlog entries a dead-letter retry leaves.
@@ -347,13 +357,14 @@ def _connect(
             "The 'redis-streams' broker requires redis-py (async). "
             "Install the extra: pip install 'modupy[redis]'"
         ) from exc
+    options: dict[str, Any] = {
+        "socket_timeout": max(poll_block_ms, 1) / 1000 + _SOCKET_TIMEOUT_MARGIN_S
+    }
+    if urlsplit(url).scheme != "unix":  # which redis-py refuses keepalive for
+        options["socket_keepalive"] = True
     try:
         pool = _waiting_pool().from_url(
-            url,
-            max_connections=max_connections,
-            timeout=_CONNECTION_WAIT_S,
-            socket_timeout=max(poll_block_ms, 1) / 1000 + _SOCKET_TIMEOUT_MARGIN_S,
-            socket_keepalive=True,
+            url, max_connections=max_connections, timeout=_CONNECTION_WAIT_S, **options
         )
         # Opens nothing; an unknown option in the query string fails only here.
         pool.connection_class(**pool.connection_kwargs)
@@ -367,6 +378,82 @@ def _connect(
             "options redis-py knows after the '?'"
         ) from None
     return Redis.from_pool(pool)
+
+
+def _drop_connections(client: Any) -> None:
+    """Close the connections of ``client``, whose event loop runs no more.
+
+    redis-py and asyncio close a connection through its loop, and one left to the
+    garbage collector costs a ResourceWarning. So the sockets are closed here,
+    through attributes that redis-py and asyncio keep private.
+    """
+    pool = client.connection_pool
+    for connection in (*pool._available_connections, *pool._in_use_connections):
+        writer = getattr(connection, "_writer", None)
+        if writer is None:
+            continue
+        connection._reader = connection._writer = None
+        transport = writer.transport
+        sock = transport.get_extra_info("socket")
+        ready: Any = getattr(writer._loop, "_ready", ())
+        waiting = len(ready)
+        with contextlib.suppress(Exception):  # a closed loop refuses the last step
+            transport.abort()
+        while len(ready) > waiting:  # a stopped loop took it, and may never run it
+            ready.pop()._run()
+        if sock is not None:
+            with contextlib.suppress(OSError):  # such as one the server already closed
+                sock.shutdown(socket.SHUT_RDWR)
+        raw = getattr(getattr(transport, "_ssl_protocol", None), "_transport", None) or transport
+        if writer._loop.is_closed() and getattr(raw, "_sock", None) is not None:
+            raw._sock.close()
+            raw._sock = None
+
+
+async def _close_clients(loop: asyncio.AbstractEventLoop | None, clients: _Clients) -> None:
+    """Close the clients of ``loop``, on it while it runs."""
+
+    async def close() -> None:
+        for client in clients:
+            await client.aclose()
+
+    if loop is asyncio.get_running_loop():
+        await close()
+    elif loop is not None and loop.is_running():
+        closing = asyncio.run_coroutine_threadsafe(close(), loop)
+        done, _ = await asyncio.wait({asyncio.wrap_future(closing)}, timeout=_CLOSE_TIMEOUT_S)
+        if done:
+            closing.result()
+        else:
+            logger.warning(
+                "an event loop did not close its Redis connections within %gs; they end with "
+                "the process",
+                _CLOSE_TIMEOUT_S,
+            )
+    elif loop is not None:
+        for client in clients:
+            _drop_connections(client)
+
+
+# What a forked child copied of its parent's clients, kept unused while it runs:
+# closing or freeing one of their connections there would reach into the parent's
+# event loop and take the connection off it.
+_parents_clients: list[Any] = []
+_live_brokers: weakref.WeakSet[RedisStreamsBroker] = weakref.WeakSet()
+
+
+def _forget_clients_in_child() -> None:
+    """Give each live broker in a forked child a new lock and no clients, as in a
+    new process: a copied lock stays locked for good when another parent thread
+    held it at fork time."""
+    for broker in _live_brokers:
+        _parents_clients.append(broker._clients)
+        broker._clients = {}
+        broker._clients_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):  # absent on Windows
+    os.register_at_fork(after_in_child=_forget_clients_in_child)
 
 
 def _glob_escape(text: str) -> str:
@@ -388,8 +475,10 @@ class RedisStreamsBroker:
     what the process-per-module worker drives. Duck-typed — no inheritance.
 
     A pre-built ``client`` may be injected (tests, or callers that manage their
-    own connection pool); otherwise one is created lazily from ``url`` so redis
-    stays a soft dependency.
+    own connection pool); otherwise each event loop that calls the broker gets
+    its own from ``url``, because a Redis connection works only on the loop that
+    opened it and publish_sync() runs on a loop of its own. redis stays a soft
+    dependency.
     """
 
     def __init__(
@@ -404,18 +493,17 @@ class RedisStreamsBroker:
         client: Any | None = None,
         poll_block_ms: int = 1000,
     ) -> None:
-        if client is not None:
-            self._client = self._read_client = client
-        else:
+        self._injected_client = client
+        self._url = None if client is not None else url or _DEFAULT_URL
+        self._poll_block_ms = poll_block_ms
+        # Those of None wait for the first loop that calls.
+        self._clients: dict[asyncio.AbstractEventLoop | None, _Clients] = {}
+        self._clients_lock = threading.Lock()
+        if self._url is not None:
             # Configuration refuses such a URL at load; a broker built in code must too.
             _refuse_misread_url("RedisStreamsBroker url", url, redis=True)
-            self._client = _connect(url or _DEFAULT_URL, poll_block_ms)
-            # A blocking read holds its connection for the whole block, so reads
-            # have their own, one per stream, and never starve publishes and acks.
-            self._read_client = _connect(
-                url or _DEFAULT_URL, poll_block_ms, max_connections=sys.maxsize
-            )
-        self._url = None if client is not None else url or _DEFAULT_URL
+            self._clients[None] = self._connect_clients(self._url)
+            _live_brokers.add(self)
         # Set when no setting named a URL, for the error of a failed connection.
         self._url_is_default = False
         # (stream, group) -> entries trimmed unread and not yet logged / last log.
@@ -452,6 +540,51 @@ class RedisStreamsBroker:
         """The Redis URL this broker uses, with any secret masked; None for an
         injected client."""
         return None if self._url is None else _redact_broker_url(self._url)
+
+    # ----- connections -------------------------------------------------------
+
+    def _connect_clients(self, url: str) -> _Clients:
+        # A blocking read holds its connection for the whole block, so reads
+        # have their own, one per stream, and never starve publishes and acks.
+        return (
+            _connect(url, self._poll_block_ms),
+            _connect(url, self._poll_block_ms, max_connections=sys.maxsize),
+        )
+
+    def _clients_of_this_loop(self) -> _Clients:
+        """The running loop's clients: one for calls and one for blocking reads.
+
+        A loop's first call also closes what loops that ended meanwhile left open,
+        so a program that calls asyncio.run() again and again keeps one loop's.
+        """
+        if self._url is None:
+            return self._injected_client, self._injected_client
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        clients = self._clients.get(loop)
+        if clients is not None:
+            return clients
+        with self._clients_lock:
+            ended = [
+                self._clients.pop(other)
+                for other in list(self._clients)
+                if other is not None and other.is_closed()
+            ]
+            clients = self._clients.pop(None, None) or self._connect_clients(self._url)
+            self._clients[loop] = clients
+        for client in (client for left in ended for client in left):
+            _drop_connections(client)
+        return clients
+
+    @property
+    def _client(self) -> Any:
+        return self._clients_of_this_loop()[0]
+
+    @property
+    def _read_client(self) -> Any:
+        return self._clients_of_this_loop()[1]
 
     # ----- stream naming ----------------------------------------------------
 
@@ -1269,10 +1402,19 @@ class RedisStreamsBroker:
         return resubmitted
 
     async def close(self) -> None:
-        """Disconnect from Redis. Idempotent-friendly (close-after-close ok)."""
-        await self._client.aclose()
-        if self._read_client is not self._client:
-            await self._read_client.aclose()
+        """Disconnect from Redis, on every event loop that called this broker.
+        Idempotent-friendly (close-after-close ok)."""
+        if self._injected_client is not None:
+            await self._injected_client.aclose()
+            return
+        with self._clients_lock:
+            clients, self._clients = self._clients, {}
+        outcomes = await asyncio.gather(
+            *(_close_clients(loop, pair) for loop, pair in clients.items()), return_exceptions=True
+        )
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
 
 
 # ---------------------------------------------------------------------------

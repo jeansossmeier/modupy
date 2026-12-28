@@ -172,9 +172,9 @@ More rules that follow from this:
 - **Only the hop you bind is durable.** When the `payments` listener publishes `PaymentReceived` with no session bound, that second event is delivered directly. To make it durable, the listener opens its own `transaction()`, exactly as `create_order` does.
 - Commit before the route returns. FastAPI runs a `yield` dependency's teardown after the response is sent, so a commit there can fail after the client already got a 200.
 - With `publish_sync()`, call `outbox.start()` in the lifespan. Otherwise the first publish starts the retry loop, and one made in a thread of your own starts it on another event loop than the server's, so your listeners use your async engine from two loops, which fails.
-- One commit can publish many events: `pool_size` of them (5; one fewer with `max_overflow = 0`) are delivered at a time, the rest wait their turn.
+- A burst of events is delivered 10 at a time per process (two thirds of `pool_size` + `max_overflow`), however many commits it came from. A delivery keeps its place until its listener returns, so slow listeners hold the others up. A listener must not wait for the delivery of an event it published itself.
 - With `auto_discover = false`, bootstrap binds no store from `outbox_url`. Call `outbox.configure(store, serializer)` yourself, or a publish inside a session is delivered directly.
-- `outbox = "postgres"` with no store, for that reason or because `outbox_url` is missing, logs one WARNING per process, at `outbox.start()` or the first publish inside a session. It starts `outbox is 'postgres' but no outbox store is bound` and names the setting to add.
+- `outbox = "postgres"` with no store, for that reason or because `outbox_url` is missing, logs one WARNING per process, at `outbox.start()` or the first publish. It starts `outbox is 'postgres' but no outbox store is bound` and names the setting to add. No event is saved until you add it.
 
 ## Delivery, retries and dead letters
 

@@ -95,7 +95,7 @@ A detected package without a single listener is logged as `WARNING no @listener 
 |---|---|---|---|
 | `package` | string, detected | `MODULITH_PACKAGE` | the application package; see above |
 | `contracts_module` | string, `"contracts"` | `MODULITH_CONTRACTS_MODULE` | the subpackage of shared events and types; every module may import it and it gets no worker. Must be a dotted Python name |
-| `outbox` | string, `"memory"` | `MODULITH_OUTBOX` | `"memory"` stores nothing. `"postgres"` is the SQL outbox for PostgreSQL, MySQL and SQLite alike ([outbox.md](outbox.md)) |
+| `outbox` | string, `"memory"` | `MODULITH_OUTBOX` | `"memory"` stores nothing. `"postgres"` is the SQL outbox for PostgreSQL, MySQL and SQLite alike ([outbox.md](outbox.md)). Any other name, a misspelled `"memory"` included, turns that one on too, with a WARNING that names the nearest of the two |
 | `outbox_url` | string, unset | `MODULITH_OUTBOX_URL` | async SQLAlchemy URL of your business database (`postgresql+asyncpg://`, `mysql+aiomysql://`, `sqlite+aiosqlite:///`). With `outbox` not `"memory"`, every process binds the outbox store here |
 | `topology` | `"single"` or `"processes"`, `"single"` | `MODULITH_TOPOLOGY` | one process, or one worker per module behind a proxy ([processes-and-brokers.md](processes-and-brokers.md)). `"subinterpreters"` is refused: `not yet implemented` |
 | `broker` | string, `"memory"` | `MODULITH_BROKER` | `memory`, `shm`, `database`, `redis-streams`. Unset under `processes`: `database` when a broker URL is configured, else `shm`, with a WARNING naming the choice |

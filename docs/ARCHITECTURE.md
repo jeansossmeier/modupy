@@ -507,11 +507,11 @@ sequenceDiagram
   events).
 - Dispatch happens **after commit**. The Postgres adapter registers a single
   SQLAlchemy `after_commit` listener that schedules delivery of the rows queued
-  during that transaction, `pool_size` of them at a time (one less when the pool
-  has no overflow, so that a connection is left for the application). The
-  deliveries run on
-  the committing event loop; a sync session that commits in a thread without one
-  hands them to the retry loop's. The listener also notes a session whose
+  during that transaction. The deliveries run on the committing event loop; a
+  sync session that commits in a thread without one hands them to the retry
+  loop's. A loop runs two thirds as many at a time as the pool can open
+  connections (10 by default), whichever commits they come from, so that a
+  burst leaves the application the rest. The listener also notes a session whose
   database or schema is named differently from the store's: when a row is then
   not found where the store reads, one ERROR names both places. Broker routing is **commit-gated** for the same
   reason: inside a transaction `publish()` must not touch the broker, because a
@@ -718,7 +718,7 @@ is `"lease"`:
 | `claim_strategy` | How it coordinates | Cost |
 |---|---|---|
 | `"lease"` (default) | `claim_batch()` selects `FOR UPDATE SKIP LOCKED` on Postgres, writes `claim_owner`/`claim_token`/`claim_until` and **commits before dispatch**. On MySQL and SQLite it claims each selected row with a conditional `UPDATE` that re-checks `completed_at IS NULL AND (claim_until IS NULL OR claim_until <= now)`, and drops a row a concurrent sweeper claimed first. MySQL 8.0.1+ and MariaDB 10.6+ first pass over the rows another session holds locked (`FOR UPDATE SKIP LOCKED`); an older server waits for them. The lease renews at one third of `claim_lease_seconds` while dispatch is in flight, and completion/failure writes are fenced on `claim_token` so an expired claimant cannot clobber a newer one | Postgres: one extra write per claimed batch. MySQL/SQLite: one `UPDATE` statement per candidate row |
-| `"advisory_lock"` | a per-publication `pg_try_advisory_lock` held for the duration of the dispatch. Postgres-only — a non-Postgres store, a store without `find_by_id`, or an engine on `StaticPool` or `SingletonThreadPool` (one shared connection) is rejected at `configure()` | no extra write, but a held AUTOCOMMIT connection (no open transaction) per in-flight row. Lock connections come from a separate pool sized like the engine's, so held locks never starve the listener or the store's own reads of the engine pool. With a `QueuePool` (the async engine default) a process can therefore hold up to 2×(`pool_size` + `max_overflow`) Postgres connections during a burst, and keeps up to `pool_size` idle lock connections open after it. The after-commit path holds one lock connection for each row it is delivering, so as many per commit as §7.1 says. An after-commit dispatch that waits past `pool_timeout` for a lock connection logs a WARNING and leaves its row, untouched and uncharged, to the sweep, which delivers one row at a time. A sweep that itself waits past `pool_timeout` logs a WARNING and leaves the rest of its batch to the next sweep. A lock connection returns to its pool when the lock attempt found the row taken or the unlock confirmed the release; after a failed lock query or unlock it is invalidated, so a lock never outlives its dispatch |
+| `"advisory_lock"` | a per-publication `pg_try_advisory_lock` held for the duration of the dispatch. Postgres-only — a non-Postgres store, a store without `find_by_id`, or an engine on `StaticPool` or `SingletonThreadPool` (one shared connection) is rejected at `configure()` | no extra write, but a held AUTOCOMMIT connection (no open transaction) per in-flight row. Lock connections come from a separate pool sized like the engine's, so held locks never starve the listener or the store's own reads of the engine pool. With a `QueuePool` (the async engine default) a process can therefore hold up to 2×(`pool_size` + `max_overflow`) Postgres connections during a burst, and keeps up to `pool_size` idle lock connections open after it. The after-commit path holds one lock connection for each row it is delivering, so as many per event loop as §7.1 says. An after-commit dispatch that waits past `pool_timeout` for a lock connection logs a WARNING and leaves its row, untouched and uncharged, to the sweep, which delivers one row at a time. A sweep that itself waits past `pool_timeout` logs a WARNING and leaves the rest of its batch to the next sweep. A lock connection returns to its pool when the lock attempt found the row taken or the unlock confirmed the release; after a failed lock query or unlock it is invalidated, so a lock never outlives its dispatch |
 | `"none"` | no coordination; two sweepers CAN dispatch the same row. Logged as a warning at `configure()` so the tradeoff is visible | none |
 
 Tuning knobs: `claim_lease_seconds` (default 60 — the lease renews every
@@ -962,7 +962,7 @@ no worker reads as, so an idle entry with any other owner is one whose consumer
 died. Each charged claim of such an entry logs a WARNING and a dead letter by
 reclaim an ERROR, worded like the polling brokers' `log_charged_reclaim`. As
 there, in a worker that several modules share an entry charged twice, or on its
-last attempt, runs alone in the whole process. Messages lacking an `event_type`
+last attempt, holds the other modules back for a moment. Messages lacking an `event_type`
 header, or that exhaust handling, go to a bounded dead-letter stream. Exhaustion is counted on
 Redis's own delivery count for the entry (`XPENDING`'s times-delivered: 1 once
 the consumer starts the entry, raised by each `XAUTOCLAIM`). The consumer checks
@@ -1102,9 +1102,13 @@ caused it, so a crash loop dead-letters the killer alone. A listener counts as
 live for `reclaim_stale_seconds * 10` after it starts; a hung one past that no
 longer holds a suspect row back. A worker that several modules share has a gate
 per module, and one crash charges the rows running for all of them. A row
-charged twice, or on its last attempt, therefore runs alone in the whole
-process, so a row that keeps killing the worker cannot use up the attempts of
-another module's rows.
+charged twice, or on its last attempt, therefore never runs beside a charged
+row of another module, so a row that keeps killing the worker cannot use up the
+attempts of another module's rows. Once its own module has room for it, it also
+holds the other modules back, so that it runs beside nothing at all: they start
+no listener for one lease or 10 s, whichever is shorter, and then not for as
+long again. After that it starts beside what still runs, so a listener that is
+slow or never returns stops no other module.
 
 *Completions are owner-guarded.* `ack` / `fail` / `dead_letter` are each a
 compare-and-swap on `status='claimed' AND claimed_by=<this consumer>`: a late

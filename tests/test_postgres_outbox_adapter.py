@@ -5186,11 +5186,17 @@ async def _pooled_engine(tmp_path: Path, **pool: Any) -> Any:
     return eng
 
 
-async def test_a_burst_of_deliveries_leaves_the_application_a_connection(tmp_path: Path) -> None:
+_ONE_COMMIT_OR_ONE_EACH = pytest.mark.parametrize("commits", [1, 12], ids=["one", "one-each"])
+
+
+@_ONE_COMMIT_OR_ONE_EACH
+async def test_a_burst_of_deliveries_leaves_the_application_a_connection(
+    tmp_path: Path, commits: int
+) -> None:
     """Each committed event got a delivery task at once, so the deliveries of
-    one large transaction took every connection of the pool, and any other
-    query of the application waited for the whole burst, or failed after
-    ``pool_timeout``. Here every running listener holds a connection."""
+    one large transaction, or of as many requests, took every connection of the
+    pool, and any other query of the application waited for the whole burst, or
+    failed after ``pool_timeout``. Here every running listener holds a connection."""
     eng = await _pooled_engine(
         tmp_path, poolclass=AsyncAdaptedQueuePool, pool_size=3, max_overflow=0, pool_timeout=20
     )
@@ -5211,7 +5217,8 @@ async def test_a_burst_of_deliveries_leaves_the_application_a_connection(tmp_pat
 
     _bootstrap_with_listener(holds_a_connection)
     try:
-        await _publish_committed(eng, *range(12))
+        for first in range(commits):
+            await _publish_committed(eng, *range(first, 12, commits))
         async with asyncio.timeout(10):
             while running < 2:
                 await asyncio.sleep(0.01)
@@ -5258,7 +5265,8 @@ async def test_a_listener_that_publishes_does_not_wait_for_its_own_delivery_slot
     assert completed == 4
 
 
-async def test_a_cancelled_delivery_passes_its_slot_on(tmp_path: Path) -> None:
+@_ONE_COMMIT_OR_ONE_EACH
+async def test_a_cancelled_delivery_passes_its_slot_on(tmp_path: Path, commits: int) -> None:
     """Cancelling deliveries that wait for a slot, and the one that holds it,
     leaves the rest their turn: none waits for a wake-up that never comes."""
     eng = await _pooled_engine(tmp_path, poolclass=AsyncAdaptedQueuePool, pool_size=1)
@@ -5275,7 +5283,8 @@ async def test_a_cancelled_delivery_passes_its_slot_on(tmp_path: Path) -> None:
 
     _bootstrap_with_listener(first_blocks)
     try:
-        await _publish_committed(eng, *range(5))
+        for first in range(commits):
+            await _publish_committed(eng, *range(first, 12, commits))
         tasks = sorted(store._inflight, key=lambda task: int(task.get_name().rpartition("-")[2]))
         await asyncio.wait_for(started.wait(), timeout=10)
         for task in tasks[:3]:  # the one delivering and the two next in line
@@ -5285,7 +5294,7 @@ async def test_a_cancelled_delivery_passes_its_slot_on(tmp_path: Path) -> None:
         await store.dispose()
         await eng.dispose()
 
-    assert received == [3, 4]
+    assert received == list(range(3, 12))
 
 
 async def test_each_event_loop_has_delivery_slots_of_its_own(engine: Any) -> None:
@@ -5321,10 +5330,10 @@ async def test_each_event_loop_has_delivery_slots_of_its_own(engine: Any) -> Non
 @pytest.mark.parametrize(
     ("pool", "limit"),
     [
-        pytest.param({"poolclass": AsyncAdaptedQueuePool}, 5, id="default-queue-pool"),
+        pytest.param({"poolclass": AsyncAdaptedQueuePool}, 10, id="default-queue-pool"),
         pytest.param(
             {"poolclass": AsyncAdaptedQueuePool, "pool_size": 4, "max_overflow": 0},
-            3,
+            2,
             id="no-overflow",
         ),
         pytest.param(
@@ -5337,19 +5346,18 @@ async def test_each_event_loop_has_delivery_slots_of_its_own(engine: Any) -> Non
         ),
         pytest.param(
             {"poolclass": AsyncAdaptedQueuePool, "pool_size": 5, "max_overflow": -1},
-            5,
+            10,
             id="no-overflow-limit",
         ),
-        pytest.param({"poolclass": NullPool}, 5, id="null-pool"),
-        pytest.param({"poolclass": StaticPool}, 5, id="static-pool"),
+        pytest.param({"poolclass": NullPool}, 10, id="null-pool"),
+        pytest.param({"poolclass": StaticPool}, 10, id="static-pool"),
     ],
 )
 async def test_the_pool_decides_how_many_deliveries_run_at_once(
     tmp_path: Path, pool: dict[str, Any], limit: int
 ) -> None:
-    """As many as the pool keeps connections for, less one where it cannot
-    open more for the application; a pool that keeps no set number counts as
-    SQLAlchemy's default of 5. Every event is delivered."""
+    """Two thirds of the connections the pool can open; a pool that sets no
+    limit counts as SQLAlchemy's default of 15. Every event is delivered."""
     eng = await _pooled_engine(tmp_path, **pool)
     store = PostgresPublicationStore(engine=eng)
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
