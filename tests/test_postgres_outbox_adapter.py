@@ -1423,11 +1423,19 @@ async def _assert_a_connection_opened_after_a_call_starts_is_not_handed_to_it(ur
             await conn.run_sync(Base.metadata.create_all)
             opened.append((await conn.get_raw_connection()).driver_connection)
 
-    def in_between(orm_execute_state: Any) -> None:
-        if not opened:
-            _run_on_a_thread(other, connect())
+    pool: Any = engine.sync_engine.pool
+    real_connect = pool.connect
+    test_loop = asyncio.get_running_loop()
+    in_between_ran = False
 
-    sa_event.listen(Session, "do_orm_execute", in_between)
+    def connect_after_other() -> Any:
+        nonlocal in_between_ran
+        if not in_between_ran and asyncio.get_running_loop() is test_loop:
+            in_between_ran = True
+            _run_on_a_thread(other, connect())
+        return real_connect()
+
+    pool.connect = connect_after_other
     try:
         assert await store.count_open() == 0
         assert len(opened) == 1
@@ -1435,7 +1443,7 @@ async def _assert_a_connection_opened_after_a_call_starts_is_not_handed_to_it(ur
         _run_on_a_thread(other, asyncio.sleep(0))
         assert _is_closed(opened[0])
     finally:
-        sa_event.remove(Session, "do_orm_execute", in_between)
+        pool.connect = real_connect
         await store.dispose()
         await engine.dispose()
         other.close()
@@ -2612,13 +2620,15 @@ async def test_concurrent_sweepers_survive_mysql_deadlocks_at_serializable(
             await eng.dispose()
 
 
+@pytest.mark.parametrize("locked", [False, True], ids=["unlocked", "mysql-skip-locked"])
 @pytest.mark.parametrize(
     ("error_code", "attempts"), [(1213, 3), (1205, 1)], ids=["deadlock", "lock-wait-timeout"]
 )
 async def test_claim_retries_only_a_deadlock_and_gives_up_after_three_attempts(
-    engine: Any, monkeypatch: pytest.MonkeyPatch, error_code: int, attempts: int
+    engine: Any, monkeypatch: pytest.MonkeyPatch, error_code: int, attempts: int, locked: bool
 ) -> None:
     store = PostgresPublicationStore(engine=engine)
+    store._mysql_skip_locked = locked
     calls = 0
 
     async def fail(*args: Any, **kwargs: Any) -> None:
@@ -2626,7 +2636,7 @@ async def test_claim_retries_only_a_deadlock_and_gives_up_after_three_attempts(
         calls += 1
         raise OperationalError("UPDATE", {}, Exception(error_code, "mysql error"))
 
-    monkeypatch.setattr(store, "_claim_unlocked", fail)
+    monkeypatch.setattr(store, "_claim_locked" if locked else "_claim_unlocked", fail)
     try:
         with pytest.raises(OperationalError):
             await store.claim_batch(
@@ -2651,13 +2661,16 @@ async def test_a_server_too_old_for_skip_locked_is_asked_once_and_still_claimed_
     store._mysql_skip_locked = True
     asked = 0
 
-    def answer(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+    def answer(orm_execute_state: Any) -> None:
         nonlocal asked
-        if statement.startswith("SELECT event_publications.id \n"):
+        for_update = getattr(orm_execute_state.statement, "_for_update_arg", None)
+        if for_update is not None and for_update.skip_locked:
             asked += 1
-            raise OperationalError(statement, {}, Exception(error_code, "mysql error"))
+            raise OperationalError(
+                "SELECT ... FOR UPDATE SKIP LOCKED", {}, Exception(error_code, "mysql error")
+            )
 
-    sa_event.listen(engine.sync_engine, "before_cursor_execute", answer)
+    sa_event.listen(Session, "do_orm_execute", answer)
     publications = [_pub(1), _pub(2)]
     for publication in publications:
         await store.save(publication)
@@ -2676,6 +2689,7 @@ async def test_a_server_too_old_for_skip_locked_is_asked_once_and_still_claimed_
             with pytest.raises(OperationalError):
                 await claim()
     finally:
+        sa_event.remove(Session, "do_orm_execute", answer)
         await store.dispose()
     assert asked == 1
 
@@ -4090,7 +4104,7 @@ async def test_a_claimed_row_never_started_is_not_charged_on_postgres(pg_engine:
 
 
 async def _assert_an_unlocked_claim_returns_the_state_its_update_matched(
-    engine: Any, monkeypatch: pytest.MonkeyPatch
+    engine: Any, monkeypatch: pytest.MonkeyPatch, *, force_unlocked: bool = False
 ) -> None:
     """A peer can claim a candidate, fail it and release it between the
     sweeper's SELECT and its claiming UPDATE. The UPDATE still matches, since
@@ -4098,6 +4112,11 @@ async def _assert_an_unlocked_claim_returns_the_state_its_update_matched(
     the row holds now: the claimant's own failure write sets ``attempt_count``
     absolutely and would roll the peer's attempts back."""
     store = PostgresPublicationStore(engine=engine)
+    if force_unlocked:
+        # MySQL 8.0+ claims under FOR UPDATE SKIP LOCKED; force the unlocked
+        # fallback path (MySQL < 8.0.1 / MariaDB < 10.6) to test its refresh
+        # against a real MySQL server.
+        store._mysql_skip_locked = False
     pub = _pub(1, published_at=datetime.now(UTC) - timedelta(seconds=5))
     await store.save(pub)
     real_try_claim_row = postgres_outbox._try_claim_row
@@ -4139,7 +4158,9 @@ async def test_an_unlocked_claim_returns_the_state_its_update_matched_on_mysql(
     mysql_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with _mysql_engine(mysql_url) as engine:
-        await _assert_an_unlocked_claim_returns_the_state_its_update_matched(engine, monkeypatch)
+        await _assert_an_unlocked_claim_returns_the_state_its_update_matched(
+            engine, monkeypatch, force_unlocked=True
+        )
 
 
 async def test_a_released_claim_is_not_charged(engine: Any) -> None:

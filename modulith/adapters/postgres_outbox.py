@@ -1414,7 +1414,8 @@ class PostgresPublicationStore:
         # FOR UPDATE SKIP LOCKED is a Postgres row-claim optimization; SQLite
         # (tests) has no row locking and would reject the clause, so gate on it.
         self._supports_skip_locked = engine.dialect.name == "postgresql"
-        # Until the server refuses it, see _candidates.
+        # MySQL 8.0.1+ / MariaDB 10.6+ also support FOR UPDATE SKIP LOCKED in
+        # claim_batch; older servers refuse it once and fall back to _claim_unlocked.
         self._mysql_skip_locked = engine.dialect.name in ("mysql", "mariadb")
         # The advisory_lock claim mode needs pg_try_advisory_lock, which
         # only exists on Postgres. Public (no leading underscore) so
@@ -2326,34 +2327,74 @@ class PostgresPublicationStore:
         if backoff_seconds:
             dead_after = self.dead_letter_after_attempts
             stmt = stmt.where(_due_rows(backoff_seconds, dead_after, now, dialect))
-        if not self._supports_skip_locked:
-            return await self._claim_unlocked_retrying(stmt, owner=owner, now=now, until=until)
-        stmt = stmt.with_for_update(skip_locked=True)
-        async with self._open_sweep_session() as s:
-            rows = (await s.execute(stmt)).scalars().all()
-            claimed: list[EventPublication] = []
-            charged: list[EventPublication] = []
-            for row in rows:
-                if row.dispatch_started:
-                    for key, value in self._interrupted_delivery_charge(
-                        row.attempt_count, now
-                    ).items():
-                        setattr(row, key, value)
-                    charged.append(_row_to_pub(row))
-                    if row.is_dead_lettered:
-                        row.claim_owner = row.claim_token = row.claim_until = None
-                        continue
-                token = uuid4().hex
-                row.claim_owner = owner
-                row.claim_token = token
-                row.claim_until = until
-                row.dispatch_started = False
-                pub = _row_to_pub(row)
-                pub.claim_token = token
-                claimed.append(pub)
-            await s.commit()
-            _log_interrupted_deliveries(charged)
-            return claimed
+        if self._supports_skip_locked:
+            async with self._open_sweep_session() as s:
+                return await self._claim_locked(s, stmt, owner=owner, now=now, until=until)
+        if self._mysql_skip_locked:
+            locked = await self._claim_mysql_locked(stmt, owner=owner, now=now, until=until)
+            if locked is not None:
+                return locked
+        return await self._claim_unlocked_retrying(stmt, owner=owner, now=now, until=until)
+
+    async def _claim_locked(
+        self,
+        s: AsyncSession,
+        stmt: Any,
+        *,
+        owner: str,
+        now: datetime,
+        until: datetime,
+    ) -> list[EventPublication]:
+        """Claim candidates under ``FOR UPDATE SKIP LOCKED`` (Postgres, MySQL 8.0+,
+        MariaDB 10.6+): rows locked by another claim — including a dead connection
+        whose session has not expired yet — are skipped in the same query."""
+        rows = (await s.execute(stmt.with_for_update(skip_locked=True))).scalars().all()
+        claimed: list[EventPublication] = []
+        charged: list[EventPublication] = []
+        for row in rows:
+            if row.dispatch_started:
+                for key, value in self._interrupted_delivery_charge(row.attempt_count, now).items():
+                    setattr(row, key, value)
+                charged.append(_row_to_pub(row))
+                if row.is_dead_lettered:
+                    row.claim_owner = row.claim_token = row.claim_until = None
+                    continue
+            token = uuid4().hex
+            row.claim_owner = owner
+            row.claim_token = token
+            row.claim_until = until
+            row.dispatch_started = False
+            pub = _row_to_pub(row)
+            pub.claim_token = token
+            claimed.append(pub)
+        await s.commit()
+        _log_interrupted_deliveries(charged)
+        return claimed
+
+    async def _claim_mysql_locked(
+        self,
+        stmt: Any,
+        *,
+        owner: str,
+        now: datetime,
+        until: datetime,
+    ) -> list[EventPublication] | None:
+        """``_claim_locked`` on MySQL/MariaDB, retrying deadlocks (1213) and
+        falling back to ``_claim_unlocked_retrying`` (returning ``None``) if
+        the server is too old for ``FOR UPDATE SKIP LOCKED``."""
+        for attempt in range(1, _CLAIM_DEADLOCK_ATTEMPTS + 1):
+            try:
+                async with self._open_sweep_session() as s:
+                    return await self._claim_locked(s, stmt, owner=owner, now=now, until=until)
+            except DBAPIError as exc:
+                code = _mysql_error(exc)
+                if code in _MYSQL_NO_SKIP_LOCKED_ERRORS:
+                    self._mysql_skip_locked = False
+                    return None
+                if attempt == _CLAIM_DEADLOCK_ATTEMPTS or code != _MYSQL_DEADLOCK_ERROR:
+                    raise
+                logger.debug("claim_batch deadlocked (attempt %d); retrying", attempt)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def _interrupted_delivery_charge(self, attempt_count: int, now: datetime) -> dict[str, Any]:
         """The failure record of a delivery whose claim lapsed, as
@@ -2385,7 +2426,7 @@ class PostgresPublicationStore:
         for attempt in range(1, _CLAIM_DEADLOCK_ATTEMPTS + 1):
             try:
                 async with self._open_sweep_session() as s:
-                    rows = await self._candidates(s, stmt)
+                    rows = (await s.execute(stmt)).scalars().all()
                     return await self._claim_unlocked(s, rows, owner=owner, now=now, until=until)
             except DBAPIError as exc:
                 if attempt == _CLAIM_DEADLOCK_ATTEMPTS or (
@@ -2394,33 +2435,6 @@ class PostgresPublicationStore:
                     raise
                 logger.debug("claim_batch deadlocked (attempt %d); retrying", attempt)
         raise AssertionError("unreachable")  # pragma: no cover
-
-    async def _candidates(self, s: AsyncSession, stmt: Any) -> Sequence[EventPublicationRow]:
-        """The rows ``stmt`` finds that no other transaction has locked.
-
-        MySQL keeps the locks of a connection that died inside a claim until it
-        ends that session, hours later. The UPDATE of such a row waits out the
-        lock timeout and fails the sweep, and so would each sweep after it. The
-        dead claim may hold a whole batch, so the read goes on past it."""
-        locked: list[UUID] = []
-        while True:
-            page = stmt.where(EventPublicationRow.id.not_in(locked)) if locked else stmt
-            rows = (await s.execute(page)).scalars().all()
-            if not rows or not self._mysql_skip_locked:
-                return cast(Sequence[EventPublicationRow], rows)
-            ids = [row.id for row in rows]
-            free = select(EventPublicationRow.id).where(EventPublicationRow.id.in_(ids))
-            try:
-                found = await s.execute(free.with_for_update(skip_locked=True))
-            except DBAPIError as exc:
-                if _mysql_error(exc) not in _MYSQL_NO_SKIP_LOCKED_ERRORS:
-                    raise
-                self._mysql_skip_locked = False
-                return cast(Sequence[EventPublicationRow], rows)
-            unlocked = set(found.scalars())
-            if unlocked:
-                return [row for row in rows if row.id in unlocked]
-            locked += ids
 
     async def _claim_unlocked(
         self,
@@ -2431,7 +2445,8 @@ class PostgresPublicationStore:
         now: datetime,
         until: datetime,
     ) -> list[EventPublication]:
-        """Claim the rows ``_candidates`` read (MySQL, SQLite): each row
+        """Claim candidates read without row locks (SQLite, or MySQL/MariaDB
+        too old for ``SKIP LOCKED``): each row
         is taken by a conditional UPDATE that re-checks claimability, and only
         a rowcount of 1 counts as claimed. A peer that claimed the row after
         our SELECT leaves ``claim_until`` in the future, so our UPDATE matches
