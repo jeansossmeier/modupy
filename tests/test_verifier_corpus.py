@@ -25,6 +25,7 @@ SINK = "contracts-is-sink"
 DATA = "data-ownership"
 PARSE = "parse-error"
 MISSING_INIT = "missing-init"
+LOST = "publish-not-awaited"
 
 BASE = {
     "contracts/__init__.py": """
@@ -65,6 +66,12 @@ Case = tuple[Files, list[str]]
 
 def _pay(source: str, **extra: str) -> Files:
     return {"payments/service.py": source, **extra}
+
+
+def _publishing(statement: str, imports: str = "from modulith import publish") -> Files:
+    """A function of a module that is imported at startup, around *statement*."""
+    source = f"import asyncio\n{imports}\n\n\nasync def pay(order, client):\n    {statement}\n"
+    return {"payments/__init__.py": source}
 
 
 def _manifest(module: str, fields: str) -> Files:
@@ -299,6 +306,45 @@ CAUGHT: dict[str, Case] = {
         {"contracts/x.py": "from fakeapp.orders import get_order\n"},
         [SINK],
     ),
+    # -- events that are never published
+    "publish without await": (_publishing("publish(order)"), [LOST]),
+    "publish through the package": (
+        _publishing("modulith.publish(order)", "import modulith"),
+        [LOST],
+    ),
+    "publish under another name": (
+        _publishing("emit(order)", "from modulith import publish as emit"),
+        [LOST],
+    ),
+    "publish assigned to another name": (
+        _publishing("emit(order)", "import modulith\nemit = modulith.publish"),
+        [LOST],
+    ),
+    "publish re-exported by the application": (
+        {
+            "bus.py": "from modulith import publish as send\n",
+            **_publishing("bus.send(order)", "from fakeapp import bus"),
+        },
+        [LOST],
+    ),
+    "publish imported inside the function": (
+        _publishing("from modulith import publish\n    publish(order)", ""),
+        [LOST],
+    ),
+    "publish under a condition and in a block": (
+        _publishing(
+            "if order:\n        publish(order)\n    with client as c:\n        publish(c)\n"
+        ),
+        [LOST, LOST],
+    ),
+    "publish in a plain function": (
+        _pay("from modulith import publish\n\n\ndef pay(order):\n    publish(order)\n"),
+        [LOST],
+    ),
+    "publish in the application's own file": (
+        {"main.py": "import modulith\n\n\nasync def pay(order):\n    modulith.publish(order)\n"},
+        [LOST],
+    ),
     # -- source nobody can check
     "syntax error": (_pay("def f(:\n"), [PARSE]),
     "null byte": (_pay("x = 1\n\x00\n"), [PARSE]),
@@ -478,6 +524,39 @@ CLEAN: dict[str, Case] = {
             "inventory/db.py": "class Item:\n    __tablename__ = 'items'\n"
             "    __table_args__ = {'schema': 'inventory'}\n",
         },
+        # -- events that are published, or are not modulith's
+        "publish awaited": _publishing("await publish(order)"),
+        "publish kept for later": _publishing("sent = publish(order)\n    await sent"),
+        "publish returned": _publishing("return publish(order)"),
+        "publish in a task": _publishing(
+            "asyncio.create_task(publish(order))\n    await asyncio.gather(publish(order))"
+        ),
+        "publish handed on": _publishing("client.add_task(publish, order)"),
+        "publish_sync": _pay(
+            "from modulith import publish_sync\n\n\ndef pay(order):\n    publish_sync(order)\n"
+        ),
+        "publish of an object": _publishing("client.publish(order)"),
+        "publish of the application": _publishing(
+            "publish(order)", "def publish(order):\n    return order"
+        ),
+        "publish that replaces modulith's": _publishing(
+            "publish(order)", "from modulith import publish\n\n\ndef publish(order): ..."
+        ),
+        "publish of another library": {
+            "mqtt.py": "def publish(order): ...\n",
+            **_publishing("publish(order)", "from fakeapp.mqtt import publish"),
+        },
+        "publish given as a parameter": _pay(
+            "from modulith import publish\n\n\ndef pay(order, publish):\n    publish(order)\n"
+        ),
+        "publish in code that never runs": _pay(
+            "from typing import TYPE_CHECKING\nfrom modulith import publish\n"
+            "if TYPE_CHECKING:\n    publish(1)\n"
+        ),
+        "publish in a test beside the code": {
+            "payments/test_pay.py": "from modulith import publish\n\n\n"
+            "def test_pay():\n    publish(1)\n"
+        },
         # -- shapes the interpreter compiles without trouble
         "sum of 700 terms": _pay("x = " + " + ".join(["1"] * 700) + "\n"),
         "400 elif branches": _pay(
@@ -518,6 +597,7 @@ LIMITS: dict[str, Case] = {
             "orders/db.py": _TABLES + "t = Table('orders', metadata)\n",
             **_pay("from sqlalchemy import ForeignKey\nfk = ForeignKey('orders.id')\n"),
         },
+        "publish of a list nobody awaits": _publishing("[publish(o) for o in order]"),
         "relative import above the application": _pay(
             "def f():\n    from ....orders import _orders\n"
         ),

@@ -50,6 +50,7 @@ From the root of a monorepo, `pytest services/shop` works too: the tests read `[
 |---|---|---|
 | `modulith_app` | resets the runtime (no bootstrap, no `configure()` values, no outbox store, brokers closed), makes your app importable afresh, and installs a spy that records events; returns a `ModulithTestApp` | resets the runtime again and puts back the modules, listeners and settings it found |
 | `scenario` | requests `modulith_app`; returns a `Scenario` | as `modulith_app` |
+| `modulith_database` | requests `modulith_app`; copies a migrated SQLite file for this test and points `MODULITH_OUTBOX` and `MODULITH_OUTBOX_URL` at it; returns the URL | as `modulith_app`; no connection to the file stays open |
 | `modulith_module` | nothing; returns a context manager | the context manager puts back the modules of your project on exit |
 
 Where a test imports your app decides which copy of it the test gets:
@@ -229,47 +230,22 @@ def test_http_flow_reaches_orders_and_inventory(modulith_app: ModulithTestApp) -
 
 ## Apps with the outbox
 
-Point the outbox at a throwaway SQLite file, create its tables with `modulith migrate`, and run the app through its lifespan. Delivery happens after the commit, on the retry loop, so poll instead of asserting at once:
+The `modulith_database` fixture turns the outbox on in a migrated SQLite file of the test's own. Run the app through its lifespan. Delivery happens after the commit, so wait with `eventually` instead of asserting at once:
 
 ```python
-import time
-from pathlib import Path
-
 import pytest
 from fastapi.testclient import TestClient
-from modulith.cli import app as cli
-from typer.testing import CliRunner
+from modulith.testing import Scenario, eventually
 
 
-@pytest.fixture
-def database(
-    modulith_app: ModulithTestApp, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> Path:
-    path = tmp_path / "myapp.db"
-    monkeypatch.setenv("MODULITH_OUTBOX_URL", f"sqlite+aiosqlite:///{path}")
-    result = CliRunner().invoke(cli, ["migrate"])  # creates the outbox tables, not your own
-    assert result.exit_code == 0, result.output
-    return path
-
-
-def eventually(check, seconds: float = 5.0):
-    deadline = time.monotonic() + seconds
-    while not (value := check()) and time.monotonic() < deadline:
-        time.sleep(0.05)
-    return value
-
-
-def test_an_order_is_fulfilled_after_the_commit(
-    modulith_app: ModulithTestApp, database: Path
-) -> None:
+async def test_an_order_is_fulfilled_after_the_commit(modulith_database: str) -> None:
     from myapp.main import app
 
     with TestClient(app) as client:  # `with` runs the lifespan: bootstrap() and outbox.start()
         created = client.post("/orders", json={"customer_id": "alice"})
-        fulfilled = eventually(lambda: client.get("/orders/ord-1/fulfilment").status_code == 200)
+        await eventually(lambda: client.get("/orders/ord-1/fulfilment").status_code == 200)
 
     assert created.json() == {"order_id": "ord-1"}
-    assert fulfilled
 
 
 @pytest.mark.modulith_no_outbox
@@ -282,21 +258,28 @@ def test_payment_logic_without_the_outbox(scenario: Scenario) -> None:
     assert is_fulfilled("ord-1")
 ```
 
-- **Tables of your own**: `migrate` does not create them, so the test fails with `sqlite3.OperationalError: no such table: payments_payment`. Create them in the fixture, after `migrate`, with your migrations or like this:
+- **`await eventually(check, seconds=5)`** calls `check` until it returns something true, and returns that. A function (`def` or `async def`) that asserts and returns nothing works too. After `seconds` it raises the last `AssertionError` of the check, or `check still returned False after 5 s`; any other exception is raised at once. A `lambda` has to return something true: None from it means "not yet". In a plain `def` test: `asyncio.run(eventually(...))`.
+- **Tables of your own**: the fixture creates only modupy's, so the test fails with `sqlite3.OperationalError: no such table: payments_payment`. Create yours with a fixture of the same name in `conftest.py`, with your migrations or like this:
 
   ```python
-  from myapp.database import Base  # imported inside the fixture, for this test's fresh copy
-  from myapp.payments import models  # noqa: F401  (each file that defines tables)
+  import pytest
+  from sqlalchemy import create_engine
 
-  engine = create_engine(f"sqlite:///{path}")  # from sqlalchemy import create_engine
-  Base.metadata.create_all(engine)
-  engine.dispose()
+
+  @pytest.fixture
+  def modulith_database(modulith_database: str) -> str:
+      from myapp.database import Base  # imported inside the fixture, for this test's fresh copy
+      from myapp.payments import models  # noqa: F401  (each file that defines tables)
+
+      engine = create_engine(modulith_database.replace("+aiosqlite", ""))
+      Base.metadata.create_all(engine)
+      return modulith_database
   ```
 
-- The app's own engine must read the same variable at import (`os.environ.get("MODULITH_OUTBOX_URL", ...)`); the per-test re-import picks up the `monkeypatch` value.
-- `scenario.call(create_order, "alice")...within(seconds=5)` also works with the `database` fixture. It returns at the `publish()`, before that transaction commits, so poll with `eventually` for what the event leads to. A test that ends at `within()` can log `lost 1 outbox publication(s) ...`: it left the commit unfinished.
-- Pointed at a database that was never migrated, an outbox test fails with `sqlite3.OperationalError: no such table: event_publications`. Without the fixture, it uses `outbox_url` from `pyproject.toml`, which may be your development database.
-- `from modulith.cli import app` needs `modupy[cli]`.
+- The app's own engine must read `MODULITH_OUTBOX_URL` at import (`os.environ.get("MODULITH_OUTBOX_URL", ...)`); the per-test re-import picks up the fixture's value. For an app that reads another variable, such as `DATABASE_URL`, set that one to the value of `modulith_database` in the same fixture, before the import. An app that calls `configure(outbox_url=...)` with another database is refused with `ConfigurationError: the application sets outbox_url with configure(), ...`.
+- `scenario.call(create_order, "alice")...within(seconds=5)` also works with `modulith_database`. It returns at the `publish()`, before that transaction commits, so wait with `eventually` for what the event leads to. A test that ends at `within()` can log `lost 1 outbox publication(s) ...`: it left the commit unfinished.
+- Without the fixture, a test uses `outbox_url` from `pyproject.toml`, which may be your development database. One that was never migrated fails with `sqlite3.OperationalError: no such table: event_publications`.
+- The fixture needs `modupy[database]`.
 - In a `modulith_app` or `scenario` test, modupy closes each connection it opens to `outbox_url` after use, so none outlives the test. `pool_size` and `max_overflow` have no effect there.
 
 ## One module as a worker
@@ -359,9 +342,9 @@ Inside the block, the other modules of the package are unloaded, each name in `m
 | `pytest_plugins = ["modulith.testing"]` in `conftest.py` | the plugin is already registered; pytest refuses to start | nothing; it loads by itself |
 | `assert modulith_app.published_events == [OrderCreated(...), PaymentReceived(...)]` | nested events are recorded first in memory, last with the outbox | `published_events_of_type(...)` or `in` |
 | `TestClient(app)` for an app whose lifespan starts the outbox | the lifespan only runs inside `with` | `with TestClient(app) as client:` |
-| Asserting right after a request when the outbox is on | delivery happens after the commit, on the retry loop | poll with a deadline, or `scenario.call(...)` with `.within(seconds=5)` |
+| Asserting right after a request when the outbox is on | delivery happens after the commit, on the retry loop | `await eventually(...)`, or `scenario.call(...)` with `.within(seconds=5)` |
 | `scenario.publish(...)` inside an `async def` test | it calls `publish_sync`, which refuses to run on the loop's thread | `await` your code and assert on `modulith_app` |
 | Testing without `modulith_app` because the test "does not publish" | module state and listeners leak from earlier tests | request `modulith_app` in every test that imports `myapp` |
-| `time.sleep(1)` before asserting | slow and still flaky | `scenario...within(seconds=...)` or a polling helper |
+| `time.sleep(1)` before asserting | slow and still flaky | `scenario...within(seconds=...)` or `await eventually(...)` |
 
 Depth: [COOKBOOK.md section 9](https://github.com/jeansossmeier/modupy/blob/main/docs/COOKBOOK.md#9-test-an-event-flow-with-the-pytest-plugin) and [modulith/testing.py](https://github.com/jeansossmeier/modupy/blob/main/modulith/testing.py).

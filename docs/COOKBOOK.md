@@ -251,7 +251,10 @@ each delivery after the commit has a line of its own:
 `OrderPlaced from the outbox → payments.charge 14 ms (attempt 2)`. In separate
 processes it is `sent to the shm broker`, and the worker that receives it prints
 the rest. A delivery that fails prints a log line instead, which says which
-attempt it was and when the next one is. The `event:` lines name events,
+attempt it was and when the next one is. An `async def` listener that kept the
+event loop from running anything else, with `time.sleep` or a sync HTTP client,
+is marked `(blocked the event loop for 4.0 s)`: use an async library, or make it
+a plain `def`, which runs in a thread. The `event:` lines name events,
 listeners and exception types, never the content of an event. `--no-events` turns them off, and `modulith run` never prints them.
 
 ---
@@ -1380,43 +1383,50 @@ subprocesses: set `patch = subprocess` under `[run]` in its configuration.
 
 ### Test an app that uses the outbox
 
-With the outbox on, listeners run after the commit, in the background. Give each
-test a database of its own, start the app through its lifespan, and wait for the
-result:
+With the outbox on, listeners run after the commit, in the background. The
+`modulith_database` fixture gives each test an outbox in a SQLite file of its own,
+and `eventually` waits for the result:
 
 ```python
-import time
-
-import pytest
 from fastapi.testclient import TestClient
-from modulith.cli import app as cli
-from typer.testing import CliRunner
+from modulith.testing import eventually
 
 
-@pytest.fixture
-def database(modulith_app, monkeypatch, tmp_path):
-    monkeypatch.setenv("MODULITH_OUTBOX_URL", f"sqlite+aiosqlite:///{tmp_path / 'test.db'}")
-    migrated = CliRunner().invoke(cli, ["migrate"])  # the outbox tables
-    assert migrated.exit_code == 0, migrated.output
-
-
-def test_an_order_is_fulfilled(database):
+async def test_an_order_is_fulfilled(modulith_database):
     from myapp.main import app
 
     with TestClient(app) as client:  # `with` runs the lifespan, which starts the outbox
         order_id = client.post("/orders", json={"customer_id": "alice"}).json()["order_id"]
-        deadline = time.monotonic() + 5
-        while (answer := client.get(f"/orders/{order_id}/fulfilment")).status_code == 404:
-            assert time.monotonic() < deadline, "the order was not fulfilled within 5 s"
-            time.sleep(0.05)
-
-    assert answer.json() == {"order_id": order_id, "fulfilled": True}
+        await eventually(lambda: client.get(f"/orders/{order_id}/fulfilment").is_success)
 ```
 
-- The app's own engine has to read `MODULITH_OUTBOX_URL` as well, or the test
-  writes to your development database.
-- `migrate` creates only modupy's tables. Create your own in the lifespan, as the
-  README does for one process, or in the fixture, with your migrations.
+- `eventually(check, seconds=5)` calls `check` until it returns something true. A
+  function that asserts works too: the test fails with its last `AssertionError`.
+  In a plain `def` test, write `asyncio.run(eventually(...))`.
+- The fixture sets `MODULITH_OUTBOX` and `MODULITH_OUTBOX_URL`, and its value is the
+  URL. The app's own engine has to read `MODULITH_OUTBOX_URL` as well, or the test
+  writes to your development database. When it reads a variable of its own, such as
+  `DATABASE_URL`, set that one in the fixture below.
+- The file has only modupy's tables. Create your own in the lifespan, as the README
+  does for one process, or in `conftest.py`, in a fixture of the same name that adds
+  to modupy's:
+
+  ```python
+  import pytest
+  from sqlalchemy import create_engine
+
+
+  @pytest.fixture
+  def modulith_database(modulith_database, monkeypatch):
+      monkeypatch.setenv("DATABASE_URL", modulith_database)
+      from myapp.orders._storage import Base
+
+      engine = create_engine(modulith_database.replace("+aiosqlite", ""))
+      Base.metadata.create_all(engine)
+      return modulith_database
+  ```
+
+- It needs `pip install 'modupy[database]'`.
 - For a test of what a listener does, not of its delivery, mark it
   `@pytest.mark.modulith_no_outbox`: `publish()` then delivers in memory, before
   it returns.

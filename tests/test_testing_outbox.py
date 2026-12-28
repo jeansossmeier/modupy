@@ -1,8 +1,11 @@
 """What a user's test suite sees of the transactional outbox with the pytest plugin."""
 
+import re
 from textwrap import dedent
 
 import pytest
+
+from modulith.testing import eventually
 
 pytest_plugins = "pytester"
 
@@ -81,8 +84,8 @@ _FILES = {
 def suite(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("MODULITH_OUTBOX_URL", raising=False)
 
-    def run(tests: str, *args: str) -> pytest.RunResult:
-        for name, source in {**_FILES, "tests/test_outbox.py": tests}.items():
+    def run(tests: str, *args: str, files: dict[str, str] | None = None) -> pytest.RunResult:
+        for name, source in {**_FILES, **(files or {}), "tests/test_outbox.py": tests}.items():
             path = pytester.path / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(dedent(source), encoding="utf-8")
@@ -232,3 +235,216 @@ def test_a_test_that_ends_during_a_delivery_logs_no_error(suite) -> None:
     result.assert_outcomes(passed=2)
     result.stdout.no_fnmatch_line("*Error*")
     result.stdout.no_fnmatch_line("*could not release*")
+
+
+# ---------------------------------------------------------------------------
+# modulith_database and eventually
+# ---------------------------------------------------------------------------
+
+# The application of a user: its engine keeps connections, and nothing disposes of it.
+_POOLED = {
+    "shop/orders/__init__.py": _FILES["shop/orders/__init__.py"].replace(", poolclass=NullPool", "")
+}
+_NO_LEAK = ("-W", "error::ResourceWarning", "-W", "error::pytest.PytestUnraisableExceptionWarning")
+
+
+def test_the_database_fixture_gives_each_test_an_outbox_of_its_own(suite) -> None:
+    """Also to an application that has the outbox off, and with nothing left open."""
+    result = suite(
+        """
+        import gc
+
+        import pytest
+        from sqlalchemy import func, select
+
+        from modulith.adapters.postgres_outbox import EventPublicationRow
+        from modulith.testing import eventually
+
+
+        async def stored():
+            from shop.orders import engine
+
+            async with engine.connect() as connection:
+                query = select(func.count()).select_from(EventPublicationRow)
+                return (await connection.execute(query)).scalar_one()
+
+
+        @pytest.mark.parametrize("order_id", ["a", "b"])
+        async def test_an_order_is_shipped(modulith_database, modulith_app, order_id):
+            from shop.orders import place_order, shipped
+
+            assert await stored() == 0
+            await place_order(order_id)
+            assert await stored() == 1
+
+            await eventually(lambda: order_id in shipped, seconds=20)
+            assert shipped == [order_id]
+            assert len(modulith_app.published_events) == 1
+
+
+        async def test_that_ends_during_a_delivery(modulith_database):
+            from shop.orders import place_order, shipping
+
+            await place_order("slow")
+            await eventually(shipping.is_set, seconds=20)
+
+
+        def test_with_a_scenario(modulith_database, scenario):
+            from shop.orders import OrderPlaced, place_order
+
+            scenario.call(place_order, "c").expect_event(OrderPlaced).within(seconds=20)
+
+
+        @pytest.mark.modulith_isolated
+        async def test_isolated(modulith_database):
+            from shop.orders import place_order, shipped
+
+            await place_order("d")
+            await eventually(lambda: shipped == ["d"], seconds=20)
+
+
+        def test_without_it(modulith_app, monkeypatch):
+            monkeypatch.setenv("MODULITH_OUTBOX_URL", "sqlite+aiosqlite:///unused.db")
+            import shop.orders
+            from modulith.builtin import outbox
+            from modulith.runtime import _runtime
+
+            _runtime.ensure_bootstrapped()
+            assert outbox._store is None
+
+
+        def test_collects():
+            gc.collect()
+        """,
+        *_NO_LEAK,
+        files={
+            **_POOLED,
+            "pyproject.toml": _FILES["pyproject.toml"].replace('outbox = "postgres"', ""),
+        },
+    )
+
+    result.assert_outcomes(passed=7)
+
+
+def test_an_event_that_is_not_delivered_fails_the_test(suite) -> None:
+    result = suite(
+        """
+        from modulith.testing import eventually
+
+
+        async def test_shipped(modulith_database):
+            from shop.orders import place_order, shipped
+
+            def is_shipped():
+                assert shipped == ["a"], "the order was not shipped"
+
+            await place_order("a")
+            await eventually(is_shipped, seconds=1)
+        """,
+        files={
+            "shop/orders/__init__.py": _FILES["shop/orders/__init__.py"].replace(
+                "shipping.set()", "raise ConnectionError('no carrier')"
+            )
+        },
+    )
+
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(
+        ["E * AssertionError: the order was not shipped", "*WARNING*shop.orders.ship failed*"]
+    )
+
+
+def test_a_project_keeps_or_extends_its_own_database_fixture(suite) -> None:
+    own = """
+        import sqlite3
+
+        import pytest
+
+
+        @pytest.fixture
+        def modulith_database({requested}):
+            {body}
+    """
+    test = """
+        def test_it(modulith_database):
+            assert modulith_database == "{expected}"
+    """
+    keeps = {"tests/conftest.py": own.format(requested="", body="return 'mine'")}
+    extends = {
+        "tests/conftest.py": own.format(
+            requested="modulith_database",
+            body="return modulith_database.partition('///')[0]",
+        )
+    }
+
+    suite(test.format(expected="mine"), files=keeps).assert_outcomes(passed=1)
+    suite(test.format(expected="sqlite+aiosqlite:"), files=extends).assert_outcomes(passed=1)
+
+
+def test_an_application_that_names_another_database_does_not_start(suite) -> None:
+    """Its events would go to that one, such as the one it is developed with."""
+    result = suite(
+        """
+        async def test_an_order_is_shipped(modulith_database):
+            from shop.orders import place_order
+
+            await place_order("a")
+        """,
+        files={
+            "shop/__init__.py": """
+                import modulith
+
+                modulith.configure(outbox_url="sqlite+aiosqlite:///development.db")
+            """
+        },
+    )
+
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(["*ConfigurationError: the application sets outbox_url with*"])
+
+
+async def test_eventually_returns_what_the_check_returned_once_it_passes() -> None:
+    answers = iter([False, None, 0, "shipped"])
+
+    async def asks() -> object:
+        answer = next(answers)
+        assert answer is not None, "not yet"
+        return answer
+
+    assert await eventually(asks) == "shipped"
+    assert await eventually(lambda: "a", seconds=0) == "a"
+
+
+async def test_eventually_takes_a_check_that_only_asserts() -> None:
+    calls: list[int] = []
+
+    def three_calls() -> None:
+        calls.append(1)
+        assert len(calls) == 3
+
+    assert await eventually(three_calls) is None
+    assert len(calls) == 3
+
+
+async def test_eventually_fails_as_the_check_did() -> None:
+    calls: list[int] = []
+
+    def fails() -> None:
+        calls.append(1)
+        assert not calls, f"call {len(calls)}"
+
+    with pytest.raises(AssertionError) as failure:
+        await eventually(fails, seconds=0.1)
+    assert re.match(rf"call {len(calls)}\b", str(failure.value))
+    assert len(calls) > 1
+
+    with pytest.raises(AssertionError, match=r"check still returned \[\] after 0 s$"):
+        await eventually(lambda: [], seconds=0)
+    # Most likely a value that is not there yet, and no assertion that passed.
+    with pytest.raises(AssertionError, match=r"returned None .* \(a lambda has to return"):
+        await eventually(lambda: None, seconds=0)
+
+
+async def test_eventually_does_not_wait_out_another_exception() -> None:
+    with pytest.raises(ZeroDivisionError):
+        await eventually(lambda: 1 // 0, seconds=60)

@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 **Upgrading from 0.13.2?** This is what most projects need. The [upgrade checklist](#upgrade-checklist) at the end of this section has every step, and the way back.
 
 1. Install it in a branch and run `modulith doctor`. It exits 1 and names the fix when your app would not start.
-2. Run `modulith verify` without `--mode=ratchet`. It finds more than before, above all listeners that never run because nothing imports their file.
+2. Run `modulith verify` without `--mode=ratchet`. It finds more than before, above all listeners that never run because nothing imports their file, and events that are never published because an `await` is missing.
 3. Run your tests. A `@listener` that could never run, and a `publish()` of something that is no event, now raise.
 4. If you use the outbox or a broker, look for event fields annotated `Sequence`, `Mapping`, `Set` or `TypedDict`: listeners get `Line` objects where they got dicts.
 5. If you use the outbox, run `modulith migrate`. On SQLite it adds two indexes.
@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 #### See what your events do
 
 - `modulith events` shows, for every event, who publishes it and who receives it, with a `file:line` for each, and what is not connected. It needs no manifests, database or broker, and `modulith events OrderCreated` or `modulith events payments` shows only that
-- `modulith dev` prints one line per published event: who handled it, how long each listener took, and what failed at which line of your code. It never prints an event's content, and `--no-events` turns it off
+- `modulith dev` prints one line per published event: who handled it, how long each listener took, and what failed at which line of your code. It marks a listener that `blocked the event loop`, as `time.sleep` or a sync HTTP client in an `async def` does, with what to do about it. It never prints an event's content, and `--no-events` turns it off
 - `modulith outbox log [TEXT]` shows what happened to recent events, listener by listener, and `modulith outbox log o-123` follows one order through all of them, as long as the events carry its id
 - `modulith dev --topology processes` reloads: a changed file restarts every worker, and code that does not import prints its error and waits for the next change
 
@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - `# modulith: ignore[<rule>]` at the end of a line accepts one violation of that rule on that line, in `verify` and in the strict start. One that silences nothing is a warning (`unused-ignore`)
 - `modulith verify` fails on a file with listeners that nothing imports (`listener-not-imported`), whose events were dropped while every check passed, and names the import to add. It warns about a directory with Python files and no `__init__.py` (`missing-init`), which is no module, so its imports passed unseen
+- `modulith verify` fails on a `publish(...)` without `await` (`publish-not-awaited`), also in `main.py`, and says what to write. The event was never published, and only Python's `RuntimeWarning` showed it
 - `--json` on `verify`, `doctor`, `info`, `events`, `broker dead-letter` and `outbox status`, `log`, `failing` and `dead-letter` prints one JSON document on stdout, with the same exit code
 - `modulith doctor` also connects to the configured broker, and exits 1 when it does not answer within five seconds or when a worker could not start. It exited 0 with a broker that was down
 - A misspelled `broker_options` key, an option of another broker, an unknown `[tool.modulith.verify]` key, a near miss of a `MODULITH_*` variable and a `[tool.modulith.subscriptions]` key that names no module are logged as a WARNING that says which one you meant. They were ignored without a word
@@ -64,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 #### Tests and editors
 
+- The `modulith_database` fixture gives a test a real outbox in a SQLite file of its own, migrated and with no connection left open, and `await eventually(check)` from `modulith.testing` waits for what a listener does. They replace the fixture and the polling loop of the cookbook, which every project had to copy
 - A `scenario` that misses its event says why: the likely cause, then each published event, who received it and what became of it. One `scenario` can run several steps, each ending in `.within()`
 - `modulith_app`, `scenario` and `configure()` are typed: `expect_event(PaymentReceived).within(2)` is a `PaymentReceived` for a type checker. An `@externalized` class keeps its type, where Pyright saw `Any`
 
@@ -222,7 +224,7 @@ A WARNING about an unknown option or variable means that it never did anything. 
 modulith verify
 ```
 
-Read `listener-not-imported` first: those listeners never ran, and adding the import starts them. Do not leave this to `--mode=ratchet`. It stays green with a baseline that 0.13.2 wrote, and only a note says how many violations are new. For a line you want to keep, end it with `# modulith: ignore[<rule>]`. With `auto_discover = false`, or a package in which it found no module, 0.13.2 checked nothing and passed; both are checked now.
+Read `listener-not-imported` and `publish-not-awaited` first: those listeners never ran and those events were never published, and the fix starts them. Do not leave this to `--mode=ratchet`. It stays green with a baseline that 0.13.2 wrote, and only a note says how many violations are new. For a line you want to keep, end it with `# modulith: ignore[<rule>]`. With `auto_discover = false`, or a package in which it found no module, 0.13.2 checked nothing and passed; both are checked now.
 
 **4. Check your event fields**, if you use the outbox or a broker:
 

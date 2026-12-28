@@ -68,7 +68,7 @@ def is_fulfilled(order_id: str) -> bool:  # public: other modules may call it
     return order_id in _fulfilled
 ```
 
-`modulith verify` reads only the `.py` files inside module packages. Files at the package root (`main.py`) and `tests/` are not checked, so a test may import a private name, though testing through the public API survives refactors.
+`modulith verify` reads the `.py` files inside module packages. Of files at the package root (`main.py`) it checks only that each `publish()` is awaited, and `tests/` not at all, so a test may import a private name, though testing through the public API survives refactors.
 
 ## The contracts package
 
@@ -243,6 +243,7 @@ Exit code 1 when any `[ERROR]` is reported, else 0. Warnings pass unless you add
 | `own-process-import` | WARNING | imports, at runtime, a module named in `[tool.modulith] own_process` |
 | `listener-not-imported` | ERROR | has a file with `@listener` functions that nothing in the project imports; WARNING when a computed import, an entry point or a task autodiscovery may load it |
 | `event-schema` | ERROR | in a project with a `.modulith-event-schemas.json`, changed an event class in a way stored events cannot survive; WARNING for a safe change that is not recorded yet, or for a file with an event that cannot be imported |
+| `publish-not-awaited` | ERROR | calls `publish(...)` without `await` and does nothing with the result, so the event is never published; `main.py` and other files outside the modules count too |
 | `parse-error` | ERROR | contains a `.py` file or directory that cannot be read or parsed; cannot be disabled |
 | `missing-init` | WARNING | is no module: a directory in the package that holds Python files and no `__init__.py`, so nothing checks it |
 | `unused-ignore` | WARNING | has a `# modulith: ignore[...]` comment that silences nothing |
@@ -258,6 +259,7 @@ Messages and correct fixes:
 - **`own-process-import`**: `orders imports 'myapp.shipping', but shipping runs in a process of its own (own_process): the import loads shipping's code into orders's process too. Share the events through the contracts module instead.` Fix: replace the import with an event.
 - **`listener-not-imported`**: ``nothing imports myapp/shipping/handlers.py, so its listener never runs: ship (PaymentReceived). Add `from myapp.shipping import handlers as handlers  # noqa: E402` at the end of myapp/shipping/__init__.py. ...`` Fix: add that line. Imports by tests do not count. If a program outside the project loads the file, say so on the listener's `def` line: `# modulith: ignore[listener-not-imported]`.
 - **`event-schema`**: ``OrderCreated gained `currency` without a default: events stored before it cannot be read. Give `currency` a default. ...``, ``OrderCreated has `amount` instead of `total`: events stored before know only `total`. Keep `total`, give `amount` a default, and fill both until nothing stored or in flight has the old form.``, `` `total` changed from int to str. ...``, `OrderCreated (...) is gone: ...`, `OrderCreated moved from ... to ...: stored events and other processes know it by the old path, under which no listener receives it any more ...`. Fix: do what the message says. Run `modulith events --update-schemas` and commit the file when the change is safe (the `[WARNING]` form) or the user confirms that no old event is left.
+- **`publish-not-awaited`**: `` `publish(OrderCreated(...))` in create_order has no `await`, so the event is never published and no listener receives it. Write `await publish(OrderCreated(...))`.`` In a plain `def` it says to write `publish_sync(OrderCreated(...))`. Fix: do that. `publish_sync` raises on the event loop's own thread, so a plain function that an `async def` calls directly must become an `async def` itself.
 - **`parse-error`**: `myapp/payments/broken.py could not be parsed: invalid syntax (line 1) — no other rule saw its imports.` or `... could not be read: Permission denied ...`. Fix the syntax or the file.
 - **`missing-init`**: `billing holds Python files but no __init__.py, so it is not a module and no rule checks it. ...` Fix: add an empty `__init__.py`; `verify` then checks the module, and may find more.
 - **`unused-ignore`**: `` `# modulith: ignore[use-contracts]` suppresses nothing on this line. Remove it.`` The code was fixed, or the comment names another rule than the one reported on that line.

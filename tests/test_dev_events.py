@@ -15,7 +15,9 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
@@ -274,6 +276,184 @@ async def test_a_delivery_that_fails_is_left_to_the_consumer_that_logs_it(
 
     await _runtime.dispatch_local(OrderCreated("1"), _runtime.event_bus)
     assert _lines(capsys) == ["event:    OrderCreated from the broker → storage.store N ms"]
+
+
+_BLOCKED = " (blocked the event loop for N ms"
+_HINT = ": use an async library, or make it a plain def)"
+
+
+async def test_a_listener_that_blocks_the_event_loop_is_named(
+    make_fake_app: Callable[..., str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The others that ran meanwhile waited as long, one of them for its own reasons."""
+    slow = """
+import asyncio, threading, time
+from modulith import listener
+from fakeapp.contracts import OrderCreated
+
+threads = []
+
+@listener
+async def blocks(event: OrderCreated) -> None:
+    await asyncio.sleep(0)
+    time.sleep(0.2)
+
+@listener
+async def waits(event: OrderCreated) -> None:
+    await asyncio.sleep(0.3)
+
+@listener
+def plain(event: OrderCreated) -> None:
+    threads.append(threading.current_thread())
+    time.sleep(0.3)
+"""
+    make_fake_app({"contracts": _EVENTS, "orders": _ORDERS, "slow": slow})
+    configure(package="fakeapp")
+    from fakeapp.orders import create
+    from fakeapp.slow import threads  # type: ignore[import-not-found]
+
+    class SlowToStart(ThreadPoolExecutor):
+        def submit(self, *args: Any, **kwargs: Any) -> Future[Any]:
+            time.sleep(0.2)
+            return super().submit(*args, **kwargs)
+
+    asyncio.get_running_loop().set_default_executor(SlowToStart())
+    await create("1")
+    await create("2")
+
+    first, second = _lines(capsys)
+    assert f"slow.blocks N ms{_BLOCKED}{_HINT}" in first
+    assert f"slow.blocks N ms{_BLOCKED})" in second
+    for line in (first, second):
+        assert line.count("blocked") == 1
+        assert "slow.waits N ms" in line
+        assert "slow.plain N ms" in line
+    assert threading.current_thread() not in threads
+
+    from fakeapp.contracts import OrderCreated
+
+    assert _runtime.event_bus is not None
+    await _runtime.dispatch_local(OrderCreated("3"), _runtime.event_bus)
+
+    assert f"slow.blocks N ms{_BLOCKED})" in _lines(capsys)[0]
+
+
+async def test_a_blocking_listener_is_not_blamed_on_the_one_that_published(
+    make_fake_app: Callable[..., str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    blocking = _ORDERS.replace(
+        "PaymentReceived) -> None: ...",
+        "PaymentReceived) -> None:\n    __import__('time').sleep(0.2)\n    raise ValueError",
+    )
+    make_fake_app({**_SHOP, "orders": blocking})
+    configure(package="fakeapp")
+    from fakeapp.orders import create
+
+    with pytest.raises(ValueError):
+        await create("1")
+
+    charged, paid = _lines(capsys)
+    assert "blocked" not in charged
+    assert "orders.on_payment FAILED after N ms: ValueError at " in paid
+    assert paid.endswith(f"{_BLOCKED}{_HINT}")
+
+
+@pytest.mark.skipif(
+    not Path("/proc/thread-self/schedstat").exists(), reason="this system does not tell"
+)
+async def test_a_listener_that_waited_for_a_processor_is_not_blamed(
+    make_fake_app: Callable[..., str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The few milliseconds of its work take long on a machine that is busy with others."""
+    working = """
+import time
+from modulith import listener
+from fakeapp.contracts import OrderCreated
+
+took = []
+
+@listener
+async def work(event: OrderCreated) -> None:
+    started, until = time.perf_counter(), time.thread_time() + 0.05
+    while time.thread_time() < until:
+        pass
+    took.append(time.perf_counter() - started)
+"""
+    make_fake_app({"contracts": _EVENTS, "orders": _ORDERS, "working": working})
+    configure(package="fakeapp")
+    from fakeapp.orders import create
+    from fakeapp.working import took  # type: ignore[import-not-found]
+
+    processors = os.sched_getaffinity(0)
+    one = {min(processors)}
+    others = [
+        subprocess.Popen(
+            [sys.executable, "-S", "-c", "print(flush=True)\nwhile True: pass"],
+            stdout=subprocess.PIPE,
+        )
+        for _ in range(8)
+    ]
+    try:
+        for other in others:
+            assert other.stdout is not None
+            other.stdout.readline()
+            os.sched_setaffinity(other.pid, one)
+        os.sched_setaffinity(0, one)
+        await create("1")
+    finally:
+        os.sched_setaffinity(0, processors)
+        for other in others:
+            other.kill()
+            other.communicate()
+
+    assert took[0] > 0.2
+    assert _lines(capsys) == ["event:    OrderCreated from orders → working.work N ms"]
+
+
+async def test_measuring_a_listener_changes_nothing_for_it(
+    make_fake_app: Callable[..., str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """What it awaits still answers, fails and is cancelled as it does outside ``dev``."""
+    listeners = """
+import asyncio
+from modulith import listener
+from fakeapp.contracts import OrderCreated
+
+seen = []
+
+@listener
+async def store(event: OrderCreated) -> None:
+    future = asyncio.get_running_loop().create_future()
+    asyncio.get_running_loop().call_soon(future.set_result, "answer")
+    seen.append(await future)
+    failing = asyncio.get_running_loop().create_future()
+    asyncio.get_running_loop().call_soon(failing.set_exception, KeyError("k"))
+    try:
+        await failing
+    except KeyError:
+        seen.append("caught")
+    try:
+        async with asyncio.timeout(0.01):
+            await asyncio.sleep(30)
+    except TimeoutError:
+        seen.append("timed out")
+    try:
+        await asyncio.sleep(30)
+    finally:
+        seen.append("cleaned up")
+"""
+    make_fake_app({"contracts": _EVENTS, "orders": _ORDERS, "slow": listeners})
+    configure(package="fakeapp")
+    from fakeapp.orders import create
+    from fakeapp.slow import seen
+
+    task = asyncio.create_task(create("1"))
+    await _wait_for(lambda: "timed out" in seen, 20.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert seen == ["answer", "caught", "timed out", "cleaned up"]
 
 
 async def test_a_plugin_that_refuses_an_event_does_not_silence_the_next(

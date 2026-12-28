@@ -750,6 +750,7 @@ The built-in verifier in `modulith/builtin/verifier.py` ships these rules:
 7. **No import of an `own_process` module** (`own-process-import`, a warning) — a module that imports, outside `if TYPE_CHECKING:`, a module `[tool.modulith] own_process` names loads that module's code into its own process too, which is what `own_process` keeps apart
 8. **Every file with a listener is imported** (`listener-not-imported`) — a `@listener` in a file that nothing imports never registers, and its events are dropped in silence. The message names the file, its listeners with their events, and the import line to add. Only a file that nothing can load is reported. Any import of it in the project counts, inside a function, under a condition or in `main.py` too; so does its dotted name in a string, in a Python file, `pyproject.toml`, `setup.cfg` or `setup.py`, and so does a file that runs by itself: one with a `__main__` guard, or one that builds an application such as `FastAPI()`. The project is the Git repository or, outside one, the directory with those files. Imports by tests do not count. When something whose target only a run can tell may load it, it is a warning: `import_module(name)`, a module loader, installed entry points or the task autodiscovery of a queue such as Celery
 9. **Stored events stay readable** (`event-schema`) — in a project that keeps a record of its event schemas, a change to an event class that stored events or a process still running cannot survive ([§8.6](#86-event-schemas)). Without a record it reports nothing
+10. **Every `publish()` is awaited** (`publish-not-awaited`) — `publish(event)` as a statement of its own, without `await`, makes a coroutine and drops it: the event is never published, and Python only prints a `RuntimeWarning`. The message says what to write, `publish_sync(event)` outside an `async def`. The call counts under any name that is bound to modulith's `publish`, and only then. A result that something takes is no violation: awaited, assigned, returned, or passed on, as to `asyncio.create_task`. This rule also reads the application's files outside its modules, such as `main.py`
 
 Three more findings are about the check itself. `parse-error` (an error, never disabled) names a file or directory that could not be read, because no other rule saw it. `missing-init` (a warning) names a directory beside the modules that holds Python files and no `__init__.py`: Python imports it, but it is no module, so nothing checks it. `unused-ignore` (a warning) names an ignore comment that silences nothing ([§8.3](#83-ratcheting-mode)).
 
@@ -759,7 +760,7 @@ Three more findings are about the check itself. `parse-error` (an error, never d
 
 Implementation: one scan (`modulith/builtin/_source.py`), shared by `verify`, `doctor`, `events`, `docs`, `audit`, `extract` and the strict start, decides which files belong to a module, parses each with `ast.parse()` and records its imports, the uses of names read off a module object, the table names and the ignore comments, each with its line. The rules (`modulith/builtin/verifier.py`) compare those records and emit a `Violation` for each failure. The verifier hookspec is aggregating, so multiple plugins (built-in + custom) all contribute.
 
-The scan leaves out hidden files and directories, caches, virtualenvs and test suites (a `tests/` or `test/` directory that holds test files): reaching across boundaries is what tests may do. It follows a name only while it is certainly bound to an application module, so a local variable that shares a module's name is never taken for it. A use through a module object, `getattr(orders, "_rows")` with a literal name included, is reported once per name and file, at its first line. What only a run can tell stays unseen: a name computed for `getattr`, and a target computed for `importlib.import_module()`, which `verify` lists on stderr. Files directly under the application package, such as `main.py`, belong to no module and are not checked.
+The scan leaves out hidden files and directories, caches, virtualenvs and test suites (a `tests/` or `test/` directory that holds test files): reaching across boundaries is what tests may do. It follows a name only while it is certainly bound to an application module, so a local variable that shares a module's name is never taken for it. A use through a module object, `getattr(orders, "_rows")` with a literal name included, is reported once per name and file, at its first line. What only a run can tell stays unseen: a name computed for `getattr`, and a target computed for `importlib.import_module()`, which `verify` lists on stderr. Files directly under the application package, such as `main.py`, belong to no module: only `publish-not-awaited` reads them.
 
 `verify` prints how many modules and files it read, and what it left out: `✓ no boundary violations (4 modules, 12 files)`. A package in which it finds no module is an error, not a clean result.
 
@@ -789,7 +790,7 @@ An entry says what is coupled to what, by which rule, and in how many files: `pa
 
 A single justified exception needs no baseline: `# modulith: ignore[no-internal-imports]` at the end of a line drops that rule's violation on that line, and `ignore[rule-a, rule-b]` several. It works for every rule, plugin-contributed ones and `parse-error` included, wherever verification runs, the strict start too. On an import it also takes the import out of a cycle when it names `no-cyclic-dependency`. There is no form without a rule name and none for whole files.
 
-`strict_boundaries` ignores the baseline. It stops the start on any violation, warnings included, except for what 0.13.2 did not detect (such as uses through a module object, `missing-init`, `unused-ignore`, `listener-not-imported`, `event-schema` and a declared dependency that is no module), which it logs in one warning: upgrading must not stop an app that starts.
+`strict_boundaries` ignores the baseline. It stops the start on any violation, warnings included, except for what 0.13.2 did not detect (such as uses through a module object, `missing-init`, `unused-ignore`, `listener-not-imported`, `event-schema`, `publish-not-awaited` and a declared dependency that is no module), which it logs in one warning: upgrading must not stop an app that starts.
 
 Same pattern as `mypy --strict` rolling out gradually. The baseline diff in git review shows what got fixed and what got worse. This is the single biggest adoption lever — without it, modupy is "for new projects only."
 
@@ -1253,7 +1254,15 @@ def test_order_lifecycle(scenario):
     scenario.publish(OrderPlaced(...)) \
             .expect_event(OrderConfirmed) \
             .within(seconds=2)
+
+# A real outbox: a migrated SQLite file per test, and a wait for what a delivery leads to
+async def test_a_payment_is_booked(modulith_database):
+    from myapp.orders import create_order, is_fulfilled
+    order_id = await create_order("123")
+    await eventually(lambda: is_fulfilled(order_id))
 ```
+
+`modulith_database` requests `modulith_app`, copies a database that the session migrated once, and sets `MODULITH_OUTBOX` and `MODULITH_OUTBOX_URL` for the test. A connection to the file is closed when it is given back, whichever engine opened it: an engine of the application would otherwise keep it for an event loop that ends with the test. An application that names another database in `configure(outbox_url=...)` does not start. `eventually(check, seconds=5)` calls `check` until it returns something true, or returns None without having raised `AssertionError`, and then raises the last `AssertionError` as it is. None from a `lambda`, which cannot assert, means "not yet".
 
 ### 11.2 The Scenario API
 
@@ -1371,7 +1380,7 @@ With `--json`, stdout holds exactly one JSON document, or nothing when the comma
 `modulith dev` is *almost* `uvicorn --reload` with quality-of-life additions:
 - Runs the boundary verifier at startup and echoes violations as **non-fatal warnings** on stderr — the "warnings in dev, hard checks via `modulith verify` in CI" promise of [§3.2](#32-defaults-so-good-you-dont-change-them). A dev server must start even when the project is half-configured, so a failing check downgrades to a note; it never blocks the launch
 - Prints the banner of [§6.5](#65-the-friendly-banner) once at startup, and not again on a reload
-- Prints one line per published event once its last listener is done, with the events published meanwhile indented below it: the publishing module, each listener with its duration, and for a failed one the exception's type and the application's line that raised it. An event saved in the outbox or sent to a broker says so, and its delivery has a line of its own, unless it fails: the log line of the failed attempt says what the next one is. The lines hold names only, never an event's content or an exception's text. They need `--log-level` info or debug; `--no-events`, `production = true` and `modulith run` print none
+- Prints one line per published event once its last listener is done, with the events published meanwhile indented below it: the publishing module, each listener with its duration, how long it kept the event loop from running anything else when a single step took 100 ms or more, and for a failed one the exception's type and the application's line that raised it. An event saved in the outbox or sent to a broker says so, and its delivery has a line of its own, unless it fails: the log line of the failed attempt says what the next one is. The lines hold names only, never an event's content or an exception's text. They need `--log-level` info or debug; `--no-events`, `production = true` and `modulith run` print none
 - Under `--topology=processes`, restarts every worker when a Python file of the project changes (uvicorn's reloader watches one process only). Code that does not import stops the workers, prints the error, and waits for the next change
 
 **It is not a different way to run the app; it's a nicer way.** Users with muscle memory for `uvicorn` keep using `uvicorn`. The CLI is a progressive enhancement.
