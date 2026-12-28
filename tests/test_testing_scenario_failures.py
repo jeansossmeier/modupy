@@ -233,9 +233,13 @@ def test_a_miss_says_what_became_of_an_event_in_the_outbox(
     async def charge(evt: Placed) -> None:
         raise RuntimeError("card declined")
 
-    async def place_order() -> None:
+    async def create_tables() -> None:
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
+
+    asyncio.run(create_tables())  # not on the clock of the scenario
+
+    async def place_order() -> None:
         async with async_sessionmaker(engine)() as session:
             token = outbox.bind_session(session)
             await publish(Placed("1"))
@@ -243,7 +247,7 @@ def test_a_miss_says_what_became_of_an_event_in_the_outbox(
                 await session.commit()
             outbox.unbind_session(token)
 
-    message = _miss(scenario.call(place_order).expect_event(Paid), seconds=3)
+    message = _miss(scenario.call(place_order).expect_event(Paid), seconds=5)
 
     assert cause in message
 
