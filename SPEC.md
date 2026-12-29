@@ -429,6 +429,7 @@ The `decorators.py` module exposes both:
 async def create_order():
     await publish(OrderCreated(...))
 
+
 # Sync (for existing FastAPI sync views, scripts, sync DB code)
 def create_order():
     publish_sync(OrderCreated(...))
@@ -924,11 +925,13 @@ externalization signal:
 from dataclasses import dataclass
 from modulith import event, externalized
 
-@externalized                       # sent whoever listens
+
+@externalized  # sent whoever listens
 @event
 @dataclass(frozen=True)
 class OrderPlaced:
     order_id: str
+
 
 @externalized(target="redis-streams:orders.priority")  # explicit destination
 @event
@@ -1244,23 +1247,26 @@ Ships bundled in the main distribution as `modulith/testing.py`, installed via t
 def test_orders_publishes_correctly(modulith_app):
     # Fresh runtime singleton; an import in the test body gets a fresh copy of the module
     from myapp.orders import create_order
+
     asyncio.run(create_order("123"))
     assert modulith_app.published_events_of_type(OrderCreated) == [...]
+
 
 # Module-isolated tests
 def test_orders_in_isolation(modulith_module):
     with modulith_module("myapp.orders", mock_modules=["myapp.inventory", "myapp.payments"]):
         ...
 
+
 # Scenario API for event-driven flows
 def test_order_lifecycle(scenario):
-    scenario.publish(OrderPlaced(...)) \
-            .expect_event(OrderConfirmed) \
-            .within(seconds=2)
+    scenario.publish(OrderPlaced(...)).expect_event(OrderConfirmed).within(seconds=2)
+
 
 # A real outbox: a migrated SQLite file per test, and a wait for what a delivery leads to
 async def test_a_payment_is_booked(modulith_database):
     from myapp.orders import create_order, is_fulfilled
+
     order_id = await create_order("123")
     await eventually(lambda: is_fulfilled(order_id))
 ```
@@ -1275,10 +1281,11 @@ Spring's Scenario abstraction. Builder pattern:
 class Scenario:
     def publish(event) -> Self: ...
     def call(callable, *args, **kwargs) -> Self: ...
-    def expect_event(type) -> Self: ...     # typed: within() returns that type
+    def expect_event(type) -> Self: ...  # typed: within() returns that type
     def matching(predicate) -> Self: ...
-    def within(seconds: float) -> Any: ...  # terminal: returns the matched event;
-                                            # raises AssertionError when it never arrives
+    def within(seconds: float) -> Any:
+        ...  # terminal: returns the matched event;
+        # raises AssertionError when it never arrives
 ```
 
 `within()` is the terminal operation: it fires the trigger and polls for the expected event, with the trigger and the poll sharing one `seconds` budget, which does not run while modulith bootstraps. A call after `within()` begins a new step that takes nothing over from the last; without a trigger of its own it looks at the events published since the last trigger. The `AssertionError` of a miss names the likely cause, the events published and the outcome of each delivery. A test that sets up a step and never runs it with `within()` fails. Handles the eventual-consistency dance — async listeners need awaiting in tests. Internally polls the published events list with timeout, no `asyncio.sleep` in user code.

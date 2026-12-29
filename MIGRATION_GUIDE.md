@@ -202,6 +202,7 @@ Before, in `orders/_internal/service.py`:
 ```python
 from app.inventory._internal.service import reserve_stock  # cross-module call
 
+
 async def create_order(customer_id):
     order_id = await persist(...)
     await reserve_stock(order_id)  # tight coupling
@@ -232,6 +233,7 @@ not apply to it; `modulith verify` warns about such a folder (`missing-init`).
 from app.contracts.events import OrderCreated
 from modulith import publish
 
+
 async def create_order(customer_id):
     order_id = await persist(...)
     await publish(OrderCreated(order_id=order_id, customer_id=customer_id))
@@ -243,6 +245,7 @@ async def create_order(customer_id):
 from app.contracts.events import OrderCreated
 from app.inventory._internal.service import reserve_stock
 from modulith import listener
+
 
 @listener
 async def on_order_created(event: OrderCreated) -> None:
@@ -569,6 +572,7 @@ destination, or plain `@externalized` to send it whoever listens:
 ```python
 from modulith import event, externalized
 
+
 @externalized(target="redis-streams:orders.placed")
 @event
 @dataclass(frozen=True)
@@ -882,14 +886,20 @@ async def main(url: str) -> None:
     engine = create_async_engine(url)
     async with engine.connect() as connection:
         rows = await connection.execute(
-            text("SELECT id, event_type, payload FROM event_publications WHERE completed_at IS NULL")
+            text(
+                "SELECT id, event_type, payload FROM event_publications WHERE completed_at IS NULL"
+            )
         )
         waiting = rows.all()
     await engine.dispose()
     bad = 0
     for row_id, event_type, payload in waiting:
         try:
-            print(JsonEventSerializer(allowed_event_types={event_type}).deserialize(payload, event_type))
+            print(
+                JsonEventSerializer(allowed_event_types={event_type}).deserialize(
+                    payload, event_type
+                )
+            )
         except Exception as error:
             bad += 1
             print(f"CANNOT READ {row_id}: {error}")

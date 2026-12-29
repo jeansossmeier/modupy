@@ -364,6 +364,7 @@ no `--url`.
   ```python
   from modulith.builtin.outbox import transaction
 
+
   @listener
   async def on_order_placed(event: OrderPlaced) -> None:
       async with transaction(async_session_maker) as session:

@@ -67,12 +67,14 @@ function whose first parameter is annotated with the event type it consumes.
 from dataclasses import dataclass
 from modulith import event, listener
 
+
 @event
 @dataclass(frozen=True)
 class OrderPlaced:
     order_id: str
     customer_id: str
     total: float
+
 
 @listener
 async def reserve_stock(evt: OrderPlaced) -> None:
@@ -174,12 +176,14 @@ and no module. `modulith verify` warns about it (`missing-init`).
 from dataclasses import dataclass
 from modulith import event
 
+
 @event
 @dataclass(frozen=True)
 class OrderPlaced:
     order_id: str
     customer_id: str
     total: float
+
 
 @event
 @dataclass(frozen=True)
@@ -209,6 +213,7 @@ to an event class would make stored events unreadable
 from uuid import uuid4
 from modulith import publish
 from myapp.contracts.events import OrderPlaced
+
 
 async def place_order(customer_id: str, total: float) -> str:
     order_id = uuid4().hex[:8]
@@ -272,13 +277,15 @@ event loop's executor so it never blocks the loop.
 from modulith import publish_sync, listener
 from myapp.contracts.events import OrderPlaced
 
+
 def place_order_sync(customer_id: str, total: float) -> str:
-    order_id = save_order(customer_id, total)   # sync DB code
+    order_id = save_order(customer_id, total)  # sync DB code
     publish_sync(OrderPlaced(order_id=order_id, customer_id=customer_id, total=total))
     return order_id
 
+
 @listener
-def send_receipt(evt: OrderPlaced) -> None:   # sync listener, runs in a thread
+def send_receipt(evt: OrderPlaced) -> None:  # sync listener, runs in a thread
     mailer.send(evt.customer_id, evt.order_id)
 ```
 
@@ -370,7 +377,7 @@ function that is no longer registered:
 ```python
 # myapp/inventory/_manifest.py
 from modulith import declare_module
-from . import handlers            # ensures the listener is imported + registered
+from . import handlers  # ensures the listener is imported + registered
 
 declare_module(
     consumes=["OrderPlaced"],
@@ -475,7 +482,8 @@ exception rolls back:
 from modulith import publish
 from modulith.builtin.outbox import transaction
 from myapp.contracts.events import OrderPlaced
-from myapp.db import async_session_maker, Order   # your engine, sessionmaker and model
+from myapp.db import async_session_maker, Order  # your engine, sessionmaker and model
+
 
 async def place_order(order_id: str, customer_id: str, total: float) -> None:
     async with transaction(async_session_maker) as session:
@@ -509,7 +517,7 @@ from modulith.builtin.outbox import bind_session, unbind_session
 
 token = bind_session(session)
 try:
-    ...                      # publish(), then whatever commits the session
+    ...  # publish(), then whatever commits the session
 finally:
     unbind_session(token)
 ```
@@ -627,9 +635,9 @@ keys it did not apply, so set the same strategy on every process:
 outbox.configure(
     store=store,
     serializer=serializer,
-    claim_strategy="lease",     # default
-    claim_lease_seconds=60.0,   # must exceed the longest loop stall
-    claim_batch_size=100,       # rows one sweep takes, under every strategy
+    claim_strategy="lease",  # default
+    claim_lease_seconds=60.0,  # must exceed the longest loop stall
+    claim_batch_size=100,  # rows one sweep takes, under every strategy
 )
 ```
 
@@ -709,11 +717,13 @@ keepalive settings to shorten that; lock connections use the engine's
 ```python
 engine = create_async_engine(
     "postgresql+asyncpg://user:pass@db/app",
-    connect_args={"server_settings": {
-        "tcp_keepalives_idle": "60",
-        "tcp_keepalives_interval": "10",
-        "tcp_keepalives_count": "3",
-    }},  # psycopg: {"options": "-c tcp_keepalives_idle=60 -c ..."}
+    connect_args={
+        "server_settings": {
+            "tcp_keepalives_idle": "60",
+            "tcp_keepalives_interval": "10",
+            "tcp_keepalives_count": "3",
+        }
+    },  # psycopg: {"options": "-c tcp_keepalives_idle=60 -c ..."}
 )
 ```
 
@@ -758,9 +768,7 @@ To keep a module's outbox tables in a Postgres schema named after the module
 store just uses whatever engine it's given:
 
 ```python
-async_engine = create_async_engine(db_url).execution_options(
-    schema_translate_map={None: "orders"}
-)
+async_engine = create_async_engine(db_url).execution_options(schema_translate_map={None: "orders"})
 store = PostgresPublicationStore(engine=async_engine)
 ```
 
@@ -917,13 +925,15 @@ modules' workers run their listeners from it:
 from dataclasses import dataclass
 from modulith import event, externalized
 
-@externalized                                  # always sent; target {broker}:{event-fqn}
+
+@externalized  # always sent; target {broker}:{event-fqn}
 @event
 @dataclass(frozen=True)
 class OrderPlaced:
     order_id: str
 
-@externalized(target="shm:stock.reserved")            # explicitly pins local SHM
+
+@externalized(target="shm:stock.reserved")  # explicitly pins local SHM
 @event
 @dataclass(frozen=True)
 class StockReserved:
@@ -968,7 +978,7 @@ the package re-exports it: the worker still starts, `/health` still reports
 
 ```python
 # myapp/orders/__init__.py
-from myapp.orders.api import router as router   # the alias marks a deliberate re-export
+from myapp.orders.api import router as router  # the alias marks a deliberate re-export
 ```
 
 Put that import at the *bottom* of `__init__.py` if `api.py` imports back from
@@ -1331,8 +1341,7 @@ def test_order_flow(scenario):
     from myapp.contracts.events import OrderPlaced, StockReserved
 
     (
-        scenario
-        .publish(OrderPlaced(order_id="o-1", customer_id="c-1", total=9.99))
+        scenario.publish(OrderPlaced(order_id="o-1", customer_id="c-1", total=9.99))
         .expect_event(StockReserved)
         .matching(lambda e: e.order_id == "o-1")
         .within(seconds=2)
@@ -1529,6 +1538,7 @@ rule is
 # modulith_naming_rules/plugin.py
 from modulith import ModuleInfo, Violation, hookimpl
 
+
 @hookimpl
 def modulith_verify_module(
     module: ModuleInfo,
@@ -1552,12 +1562,13 @@ it against a URI scheme):
 ```python
 from modulith import Broker, hookimpl
 
-class MyBroker:                       # no need to subclass Broker
-    async def publish(self, target: str, payload: bytes,
-                      headers: dict[str, str] | None = None) -> None:
-        ...
-    async def close(self) -> None:
-        ...
+
+class MyBroker:  # no need to subclass Broker
+    async def publish(
+        self, target: str, payload: bytes, headers: dict[str, str] | None = None
+    ) -> None: ...
+    async def close(self) -> None: ...
+
 
 @hookimpl
 def modulith_register_brokers(registry) -> None:
@@ -1585,13 +1596,17 @@ elsewhere. For those to receive it, the plugin needs two more things:
 ```python
 import os
 
+
 class MyBroker:
     ...
+
     async def subscriber_groups(self, targets: list[str]) -> dict[str, set[str]]:
         """The consumer groups subscribed to each of these targets."""
 
+
 class MyConsumer:
     ...
+
     async def deliver(self, payload: bytes, headers: dict[str, str]) -> None:
         module = f"{os.environ['MODULITH_APP_PACKAGE']}.{self.spec.module_name}"
         if module not in headers.get("publisher_module", "").split(","):
