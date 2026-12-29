@@ -446,8 +446,8 @@ store from `outbox_url`: `claim_strategy`, `claim_lease_seconds`,
 alternatives) and `renamed_listeners`, which delivers the events saved for a
 listener you have since
 [renamed or moved](docs/DEPLOYMENT.md#renaming-or-moving-a-listener).
-`pool_size` and `max_overflow` size the connection pool of the engine it
-builds. `sqlite_wal = true` switches a SQLite `outbox_url` database to
+`pool_size`, `max_overflow`, and `pool_pre_ping` configure the connection pool
+of the engine it builds. `sqlite_wal = true` switches a SQLite `outbox_url` database to
 WAL journal mode, so readers no longer block a commit. It is off by default, is
 ignored for other databases, persists in the database file, and cannot be used
 on network filesystems. Any other key in the table is rejected at startup. An
@@ -890,7 +890,11 @@ python check_stored_events.py postgresql+asyncpg://user:pass@localhost/mydb
 ```
 
 If it reports a row, let 0.13.2 finish first: stop what publishes, wait until
-`modulith outbox status` shows `incomplete: 0`, then deploy.
+`modulith outbox status` shows `incomplete: 0`, then deploy. Note that passing
+`allowed_event_types={event_type}` allows every stored class here to check field
+decoding; if your application calls `JsonEventSerializer()` without
+`allowed_event_types`, stored classes must also be a `@dataclass` or marked
+`@event` (remove `allowed_event_types={event_type}` above to check that too).
 
 ### From a release before 0.11.0: sync bound-method listener ids
 

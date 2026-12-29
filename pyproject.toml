@@ -143,14 +143,19 @@ otel = [
 # this extra is just for the worker module's create_app() factory.
 fastapi = [
     "fastapi>=0.110,<1.0",
-    "uvicorn>=0.27,<1.0",
+    # 0.31 fixed ProxyHeadersMiddleware returning client=None when every
+    # X-Forwarded-For host is trusted (loopback proxy) and added CIDR support
+    # for FORWARDED_ALLOW_IPS.
+    "uvicorn>=0.31,<1.0",
     "httpx>=0.26,<1.0",
 ]
 
 # The CLI requires typer. Pulled out so users who run modulith without
 # the CLI (just `import modulith`) don't pay typer's startup cost.
 cli = [
-    "typer>=0.12,<1.0",
+    # 0.16 supports PEP 604 `Path | None` CLI annotations and Click 8.2+
+    # (including CliRunner).
+    "typer>=0.16,<1.0",
     # modulith never imports rich; typer renders help and errors through it.
     # Verified through 15.0.0 (the typer-driven CLI tests, with and without
     # GITHUB_ACTIONS forcing ANSI help).

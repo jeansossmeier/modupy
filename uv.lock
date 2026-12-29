@@ -1235,9 +1235,9 @@ requires-dist = [
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'postgres'", specifier = ">=2.0,<3.0" },
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'test-suite'", specifier = ">=2.0,<3.0" },
     { name = "testcontainers", marker = "extra == 'integration'", specifier = ">=4.0,<5.0" },
-    { name = "typer", marker = "extra == 'cli'", specifier = ">=0.12,<1.0" },
+    { name = "typer", marker = "extra == 'cli'", specifier = ">=0.16,<1.0" },
     { name = "typing-extensions", marker = "extra == 'test-suite'", specifier = ">=4.6,<5.0" },
-    { name = "uvicorn", marker = "extra == 'fastapi'", specifier = ">=0.27,<1.0" },
+    { name = "uvicorn", marker = "extra == 'fastapi'", specifier = ">=0.31,<1.0" },
 ]
 provides-extras = ["postgres", "redis", "database", "otel", "fastapi", "cli", "test", "test-suite", "test-plugins", "integration", "all", "dev"]
 

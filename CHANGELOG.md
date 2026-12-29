@@ -197,7 +197,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 From 0.13.2. Steps 1 to 5 run in a branch and change no data.
 
-**1. Install.** Raise your own pins of `alembic` (1.18), `psycopg` (3.3.9), `pluggy` (1.4) and `pytest-asyncio` (0.23.4) if they are lower.
+**1. Install.** Raise your own pins of `alembic` (1.18), `psycopg` (3.3.9), `pluggy` (1.4), `typer` (0.16), `uvicorn` (0.31) and `pytest-asyncio` (0.23.4) if they are lower.
 
 ```bash
 pip install -U 'modupy[fastapi,cli]'   # with the extras you use; uv: uv sync --upgrade-package modupy
