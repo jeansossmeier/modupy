@@ -4053,6 +4053,39 @@ async def test_concurrent_completions_of_one_row_both_complete_on_sqlite(
     await _assert_concurrent_completions_of_one_row_both_complete(engine, mode)
 
 
+@pytest.mark.parametrize("mode", ["update", "delete", "archive"])
+async def test_completion_checks_ownership_at_the_write(engine: Any, mode: str) -> None:
+    """A different worker takes over immediately before the completion write."""
+    store = PostgresPublicationStore(engine=engine)
+    pub = _pub(1)
+    await store.save(pub)
+    first = await store.claim_publication(pub.id, owner="first", lease_seconds=30)
+    assert first is not None and first.claim_token is not None
+    changed = False
+
+    def handoff(conn: Any, cursor: Any, sql: str, *args: Any) -> None:
+        nonlocal changed
+        if not changed and sql.lstrip().upper().startswith(("UPDATE ", "DELETE ")):
+            changed = True
+            conn.exec_driver_sql(
+                "UPDATE event_publications SET claim_owner='second', claim_token='next'"
+            )
+
+    sa_event.listen(engine.sync_engine, "before_cursor_execute", handoff)
+    try:
+        assert not await store.complete_claim(pub.id, first.claim_token, mode)
+    finally:
+        sa_event.remove(engine.sync_engine, "before_cursor_execute", handoff)
+    assert changed
+    async with async_sessionmaker(engine)() as session:
+        row = await session.get(EventPublicationRow, pub.id)
+        assert row is not None and row.completed_at is None
+        assert row.claim_token == "next"
+        assert await session.get(EventPublicationArchiveRow, pub.id) is None
+    assert await store.complete_claim(pub.id, "next", mode)
+    assert not await store.complete_claim(pub.id, "next", mode)
+
+
 async def test_an_archive_that_lost_the_race_moves_nothing(engine: Any) -> None:
     """The archiver that read the row before a peer moved it finds nothing to
     delete: it copies nothing, and neither fails nor warns, whatever the
@@ -5056,6 +5089,44 @@ async def test_only_the_rolled_back_savepoint_of_nested_savepoints_is_discarded(
     assert delivered == [1, 2, 4]
     assert sorted(dispatched) == sorted(ids[v] for v in (1, 2, 4))
     assert _missing_row_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("flush", [False, True])
+@pytest.mark.parametrize("depth", [1, 2])
+@pytest.mark.parametrize("close", [False, True])
+async def test_store_created_inside_savepoint_discards_rolled_back_publish(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, flush: bool, depth: int, close: bool
+) -> None:
+    async with async_sessionmaker(engine)() as session:
+        outer = await session.begin_nested()
+        inner = await session.begin_nested() if depth == 2 else None
+        store = PostgresPublicationStore(engine=engine)
+        outbox.configure(store, JsonEventSerializer(), start_loop=False)
+        _bootstrap_with_listener(record)
+        dispatched = _dispatched_ids(store, monkeypatch)
+        token = bind_session(session)
+        try:
+            await publish(G04Event(value=1))
+            if flush:
+                await session.flush()
+            if inner is not None:
+                await inner.commit()
+            if close:
+                # SessionTransaction.close() rolls back its SQL savepoint without
+                # emitting after_soft_rollback, even for an unflushed publication.
+                savepoint = outer.sync_transaction
+                assert savepoint is not None
+                await session.run_sync(lambda s: savepoint.close())
+            else:
+                await outer.rollback()
+            await publish(G04Event(value=2))
+            await session.commit()
+            await store.wait_for_dispatch()
+        finally:
+            unbind_session(token)
+    assert received == [2]
+    assert len(dispatched) == 1
+    assert await _completed_rows(engine) == 1
 
 
 async def test_a_savepoint_rollback_that_holds_the_only_publish_dispatches_nothing(

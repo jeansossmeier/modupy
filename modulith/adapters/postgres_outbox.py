@@ -589,6 +589,12 @@ def _enqueue(session: Session, row: EventPublicationRow) -> None:
     if "_modulith_pending" not in info:
         pending = info["_modulith_pending"] = []
         types = info["_modulith_pending_types"] = {}
+        # The store may have installed its hooks after these savepoints
+        # opened. All of them predate this session's first queued row.
+        transaction = session.get_nested_transaction()
+        while transaction is not None and transaction.nested:
+            info.setdefault(_SAVEPOINT_MARKS, {}).setdefault(transaction, 0)
+            transaction = transaction.parent
         # A closed session accepts add() and opens a transaction that nothing
         # ends when the session is dropped, so no session event reports the loss.
         info[_DROPPED_SESSION_GUARD] = weakref.finalize(
@@ -707,7 +713,8 @@ def _schedule_after_commit_dispatch(session: Session) -> None:
     SQLAlchemy also fires after_commit when a SAVEPOINT is released. Nothing
     is committed then, so the queue is left for the enclosing commit.
     """
-    if session.in_nested_transaction():
+    if (savepoint := session.get_nested_transaction()) is not None:
+        session.info.get(_SAVEPOINT_MARKS, {}).pop(savepoint, None)
         return
     pending, _ = _take_pending(session)
     if not pending:
@@ -784,30 +791,31 @@ def _mark_savepoint_start(session: Session, transaction: Any) -> None:
     """
     if not transaction.nested:
         return
-    marks = session.info.setdefault(_SAVEPOINT_MARKS, {})
-    for finished in [t for t in marks if not t.is_active]:
-        del marks[finished]
-    marks[transaction] = len(session.info.get("_modulith_pending", ()))
+    session.info.setdefault(_SAVEPOINT_MARKS, {})[transaction] = len(
+        session.info.get("_modulith_pending", ())
+    )
 
 
-def _drop_rolled_back_savepoint_pending(session: Session, previous_transaction: Any) -> None:
-    """Forget the ids queued inside a SAVEPOINT that was rolled back.
+def _end_savepoint(session: Session, transaction: Any) -> None:
+    """Forget rows of a SAVEPOINT that ended without being released.
 
-    Their rows went with the rollback, so dispatching them after the outer
-    commit would only log "found no row". A released SAVEPOINT never reaches
-    this hook, so its ids stay queued.
+    after_commit removes the mark on release. A rollback or an explicit
+    close leaves it behind. Only rollback emits after_soft_rollback, and
+    close can leave unflushed rows in session.new.
     """
-    if not previous_transaction.nested:
-        return
-    mark = session.info.get(_SAVEPOINT_MARKS, {}).pop(previous_transaction, None)
+    mark = session.info.get(_SAVEPOINT_MARKS, {}).pop(transaction, None)
     pending = session.info.get("_modulith_pending")
     if mark is None or not pending:
         return
     types = session.info.get("_modulith_pending_types", {})
     unflushed = session.info.get(_UNFLUSHED_ROWS, {})
+    expunged = session.info.get(_EXPUNGED_WITH, {})
     for publication_id in pending[mark:]:
         types.pop(publication_id, None)
-        unflushed.pop(publication_id, None)
+        expunged.pop(publication_id, None)
+        row = unflushed.pop(publication_id, None)
+        if row is not None and row in session:
+            session.expunge(row)
     del pending[mark:]
 
 
@@ -828,12 +836,12 @@ def _discard_uncommitted_pending(session: Session, transaction: Any) -> None:
     each logging the "found no row" warning that is supposed to mean something
     has gone wrong with a *committed* row.
 
-    Only the root transaction counts here. A flush runs in its own inner
-    transaction, which ends before the root commits, and a SAVEPOINT end is
-    left alone: a released SAVEPOINT keeps its ids queued for the enclosing
-    commit, and a rolled-back one has its ids dropped by
-    ``_drop_rolled_back_savepoint_pending`` so they are never dispatched.
+    A flush runs in its own inner transaction, which ends before the root
+    commits. A SAVEPOINT affects only the suffix queued since it opened.
     """
+    if transaction.nested:
+        _end_savepoint(session, transaction)
+        return
     if transaction.parent is not None:
         return
     session.info.pop(_SAVEPOINT_MARKS, None)
@@ -864,7 +872,6 @@ _HOOKS: tuple[tuple[Any, str, Any], ...] = (
     (Session, "before_commit", _readd_expunged_rows),
     (Session, "after_commit", _schedule_after_commit_dispatch),
     (Session, "after_transaction_create", _mark_savepoint_start),
-    (Session, "after_soft_rollback", _drop_rolled_back_savepoint_pending),
     (Session, "after_transaction_end", _discard_uncommitted_pending),
     (Engine, "handle_error", _note_missing_schema),
 )
@@ -1159,7 +1166,17 @@ def _sqlite_at(when: datetime, column: Any) -> Any:
     return and_(type_coerce(column, String) >= full[:19], padded >= full)
 
 
-async def _move_to_archive(s: AsyncSession, row: EventPublicationRow) -> None:
+def _owned_claim(publication_id: UUID, token: str) -> ColumnElement[bool]:
+    return and_(
+        EventPublicationRow.id == publication_id,
+        EventPublicationRow.claim_token == token,
+        EventPublicationRow.completed_at.is_(None),
+    )
+
+
+async def _move_to_archive(
+    s: AsyncSession, row: EventPublicationRow, *, token: str | None = None
+) -> bool:
     """Delete a delivered row and copy it to the archive table; the caller
     commits. The delete runs first and gates the copy: a peer archiving the
     same row at the same moment (two ``claim_strategy="none"`` sweepers)
@@ -1167,9 +1184,10 @@ async def _move_to_archive(s: AsyncSession, row: EventPublicationRow) -> None:
     on the archive's primary key. An id already archived keeps its first
     record, so a row brought back after it was archived still completes
     instead of failing there and being redelivered."""
-    deleted = await s.execute(delete(EventPublicationRow).where(EventPublicationRow.id == row.id))
+    condition = EventPublicationRow.id == row.id if token is None else _owned_claim(row.id, token)
+    deleted = await s.execute(delete(EventPublicationRow).where(condition))
     if not cast(CursorResult[Any], deleted).rowcount:
-        return
+        return False
     if await s.get(EventPublicationArchiveRow, row.id) is None:
         completed_at = datetime.now(UTC)
         s.add(
@@ -1187,6 +1205,7 @@ async def _move_to_archive(s: AsyncSession, row: EventPublicationRow) -> None:
                 trace_context=row.trace_context,
             )
         )
+    return True
 
 
 _INTERRUPTED_DELIVERY = "delivery interrupted: its claim lapsed before the listener finished"
@@ -2585,11 +2604,7 @@ class PostgresPublicationStore:
         async with self._open_session() as s:
             stmt = (
                 update(EventPublicationRow)
-                .where(
-                    EventPublicationRow.id == publication_id,
-                    EventPublicationRow.claim_token == token,
-                    EventPublicationRow.completed_at.is_(None),
-                )
+                .where(_owned_claim(publication_id, token))
                 .values(**values)
             )
             result = await s.execute(stmt)
@@ -2602,24 +2617,25 @@ class PostgresPublicationStore:
         touching the row if it doesn't — a stale claimant must never complete
         a row a newer claimant now owns.
 
-        The row is read ``FOR UPDATE`` so the token check and the write it
-        gates happen inside one locked window. Unlocked, a peer's
-        ``claim_batch`` could commit a fresh claim in between, and this write —
-        keyed on the primary key alone — would then clobber the new claimant's
-        lease. Holding the lock instead makes that peer skip the row, because
-        ``claim_batch`` selects ``FOR UPDATE SKIP LOCKED``."""
+        The write checks ownership even for an archive, which needs to
+        read the row first. SQLite omits FOR UPDATE from that read."""
         async with self._open_session() as s:
-            row = await s.get(EventPublicationRow, publication_id, with_for_update=True)
-            if row is None or row.claim_token != token:
-                return False
-            if mode == "delete":
-                await s.delete(row)
-            elif mode == "archive":
-                await _move_to_archive(s, row)
+            if mode == "archive":
+                row = await s.get(EventPublicationRow, publication_id, with_for_update=True)
+                if row is None:
+                    return False
+                completed = await _move_to_archive(s, row, token=token)
             else:
-                row.completed_at = datetime.now(UTC)
+                condition = _owned_claim(publication_id, token)
+                stmt = (
+                    delete(EventPublicationRow)
+                    if mode == "delete"
+                    else update(EventPublicationRow).values(completed_at=datetime.now(UTC))
+                )
+                result = await s.execute(stmt.where(condition))
+                completed = bool(cast(CursorResult[Any], result).rowcount)
             await s.commit()
-            return True
+            return completed
 
     async def fail_claim(self, publication: EventPublication, token: str) -> bool:
         """Fenced failure-record write: persists ``attempt_count``/
@@ -2639,11 +2655,7 @@ class PostgresPublicationStore:
         async with self._open_session() as s:
             stmt = (
                 update(EventPublicationRow)
-                .where(
-                    EventPublicationRow.id == publication.id,
-                    EventPublicationRow.claim_token == token,
-                    EventPublicationRow.completed_at.is_(None),
-                )
+                .where(_owned_claim(publication.id, token))
                 .values(
                     attempt_count=publication.attempt_count,
                     last_error=publication.last_error,
