@@ -171,9 +171,14 @@ def is_foreign_event_type(event_type: object, bus: Any) -> bool:
     """
     if not isinstance(event_type, str) or not event_type:
         return False
-    return (
-        listened_event_type_name(event_type, bus) is None and _loaded_class(event_type) is not None
-    )
+    if listened_event_type_name(event_type, bus) is not None:
+        return False
+    cls = _loaded_class(event_type)
+    if cls is None:
+        return False
+    from .serializers import _builds_as_event
+
+    return _builds_as_event(cls)
 
 
 def listened_event_type_name(event_type: str, bus: Any) -> str | None:

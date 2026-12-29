@@ -2589,3 +2589,19 @@ async def test_stop_without_a_running_loop_removes_nothing() -> None:
     await consumer.stop()
 
     assert broker.removed == [("t", "orders:1", "modulith-orders")]
+
+
+def test_is_foreign_event_type_rejects_non_event_stdlib_classes() -> None:
+    import subprocess
+
+    from modulith._consumer import is_foreign_event_type
+
+    assert subprocess.Popen is not None
+    bus = InMemoryEventBus()
+    assert is_foreign_event_type("subprocess.Popen", bus) is False
+    assert (
+        is_foreign_event_type(
+            f"{SiblingCrossEvent.__module__}.{SiblingCrossEvent.__qualname__}", bus
+        )
+        is True
+    )

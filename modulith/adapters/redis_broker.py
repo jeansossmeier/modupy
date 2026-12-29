@@ -420,7 +420,14 @@ async def _close_clients(loop: asyncio.AbstractEventLoop | None, clients: _Clien
     if loop is asyncio.get_running_loop():
         await close()
     elif loop is not None and loop.is_running():
-        closing = asyncio.run_coroutine_threadsafe(close(), loop)
+        coro = close()
+        try:
+            closing = asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            coro.close()
+            for client in clients:
+                _drop_connections(client)
+            return
         done, _ = await asyncio.wait({asyncio.wrap_future(closing)}, timeout=_CLOSE_TIMEOUT_S)
         if done:
             closing.result()

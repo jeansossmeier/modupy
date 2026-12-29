@@ -2577,3 +2577,29 @@ async def test_integration_a_dead_letter_without_a_recorded_prefix_is_still_retr
         assert await broker.retry_dead_letters() == 1
     finally:
         await broker.close()
+
+
+async def test_close_clients_falls_back_to_drop_when_loop_closes_concurrently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import cast
+
+    from modulith.adapters import redis_broker
+
+    class _ClosingLoop:
+        def is_running(self) -> bool:
+            return True
+
+    dropped: list[object] = []
+
+    def fake_drop(client: object) -> None:
+        dropped.append(client)
+
+    def fail_threadsafe(coro: Any, loop: Any) -> Any:
+        raise RuntimeError("Event loop is closed")
+
+    monkeypatch.setattr(redis_broker, "_drop_connections", fake_drop)
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", fail_threadsafe)
+    c1, c2 = object(), object()
+    await redis_broker._close_clients(cast(Any, _ClosingLoop()), (c1, c2))
+    assert dropped == [c1, c2]

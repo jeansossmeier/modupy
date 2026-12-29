@@ -41,6 +41,7 @@ class StreamDispatch(DeliveryDispatch):
         logger: logging.Logger,
     ) -> None:
         self._consumer = consumer
+        self._bus = consumer._bus
         self._broker = cast(Any, self)
         self._consumer_name = consumer_name
         self._group = group

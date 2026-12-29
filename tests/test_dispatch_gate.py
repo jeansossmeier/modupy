@@ -328,3 +328,31 @@ def test_no_module_waits_longer_than_a_hold_for_another(run: Run, seed: int) -> 
         assert all(gate.has_room() for gate in gates)
 
     run(main())
+
+
+def test_aside_suspects_bound_room_wait_while_peer_runs_exclusive(run: Any) -> None:
+    """When module A runs a slow exclusive past hold_s, module B's queued
+    suspects go aside, but B stops reporting room once queued suspects exceed
+    its concurrency limit."""
+
+    import math
+
+    async def main() -> None:
+        gate_a = _DispatchGate(1, HOLD_S * 10)
+        gate_b = _DispatchGate(2, HOLD_S * 10)
+        excl_a = _row("a-excl", 2)
+        gate_a.admit(excl_a)
+        await gate_a.enter(excl_a)
+
+        # Admitting up to limit suspects leaves room for a non-suspect row;
+        # once more than limit suspects are queued, room_wait_s() blocks.
+        for i in range(3):
+            row = _row(f"b-sus-{i}", 2)
+            gate_b.admit(row)
+        assert not gate_b.has_room()
+        assert gate_b.room_wait_s() > 0.0
+
+        gate_a.leave(excl_a)
+        assert gate_b.room_wait_s() == math.inf or gate_b.has_room()
+
+    run(main())

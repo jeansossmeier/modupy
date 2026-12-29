@@ -146,7 +146,11 @@ class _DispatchGate:
 
     def room_wait_s(self) -> float:
         """How long until time alone makes room: a live suspect turning stuck or a hold ending."""
-        return self._wait_s(None) if self._first() is None else math.inf
+        if self._first() is not None:
+            return math.inf
+        if len(self._queue) > self._limit:
+            return min(self._aside_s(q) for q in self._queue)
+        return self._wait_s(None)
 
     async def enter(self, admission: _Admission) -> None:
         """Wait for ``admission``'s turn, then count its listener as running."""

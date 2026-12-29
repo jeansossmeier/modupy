@@ -750,9 +750,10 @@ def _start_deliveries(
 
     def start() -> None:
         loop = asyncio.get_running_loop()
-        slots = store._delivery_slots.get(loop)
-        if slots is None:
-            slots = store._delivery_slots[loop] = asyncio.Semaphore(store._deliveries_at_once)
+        with store._loop_pools_lock:
+            slots = store._delivery_slots.get(loop)
+            if slots is None:
+                slots = store._delivery_slots[loop] = asyncio.Semaphore(store._deliveries_at_once)
         for publication_id in pending:
             task = loop.create_task(deliver(publication_id, slots))
             store._inflight.add(task)

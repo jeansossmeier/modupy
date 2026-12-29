@@ -728,3 +728,57 @@ async def test_integration_a_crash_still_charges_the_delivery(
         await worked_off(worker)
 
     assert await _real_pending(redis_client, redis_key_prefix) == [("jobs:1", 1)]
+
+
+async def test_exclusive_hold_in_shared_worker_logs_without_crashing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two modules sharing a worker on Redis Streams: a suspect charged twice
+    must hold the sibling module and log its listener name via StreamDispatch._bus
+    instead of crashing with AttributeError."""
+    from modulith._consumer import StreamEntry
+
+    fake = StatefulFakeRedis()
+    broker = _broker(fake)
+    delivered: list[int] = []
+    started_a = asyncio.Event()
+    release_a = asyncio.Event()
+
+    async def slow_a(evt: Job) -> None:
+        started_a.set()
+        await release_a.wait()
+
+    async def handler_b(evt: Job) -> None:
+        delivered.append(evt.n)
+
+    worker_a = _consumer(broker, slow_a, name="mod_a:1", group="modulith-mod_a")
+    worker_b = _consumer(broker, handler_b, name="mod_b:1", group="modulith-mod_b")
+    await broker.ensure_group(_JOB, "modulith-mod_a")
+    await broker.ensure_group(_JOB, "modulith-mod_b")
+    await _publish(broker, Job(1))
+
+    caplog.set_level(logging.WARNING, logger="modulith.consumer")
+    worker_a._handle(_JOB, await worker_a._read(_JOB))
+    await asyncio.wait_for(started_a.wait(), timeout=5)
+
+    [(_stream_key, [(msg_id, fields)])] = await worker_b._read(_JOB)
+    worker_b._dispatch.start(
+        [
+            StreamEntry(
+                target=_JOB,
+                message_id=msg_id.decode() if isinstance(msg_id, bytes) else msg_id,
+                fields=fields,
+                deliveries=2,
+                suspect=True,
+            )
+        ]
+    )
+
+    await asyncio.sleep(0.05)
+    release_a.set()
+    await worked_off(worker_a)
+    await worked_off(worker_b)
+
+    assert delivered == [1]
+    assert any("start no listener for up to" in r.getMessage() for r in caplog.records), caplog.text
+    assert not any("dispatch crashed" in r.getMessage() for r in caplog.records), caplog.text
