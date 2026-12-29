@@ -660,6 +660,9 @@ async def test_a_broken_stream_logs_one_traceback_then_a_summary_per_interval(
     def about_b(level: int) -> list[logging.LogRecord]:
         return [r for r in caplog.records if r.levelno == level and "for b" in r.getMessage()]
 
+    def recovery_messages() -> list[logging.LogRecord]:
+        return [r for r in caplog.records if "answers again" in r.getMessage()]
+
     await consumer.start()
     try:
         await _until(lambda: broker.broken_calls >= 4, timeout=10.0)
@@ -677,11 +680,13 @@ async def test_a_broken_stream_logs_one_traceback_then_a_summary_per_interval(
 
         broker.broken.clear()
         broker.deliver("b", 7)
-        await _until(lambda: received == [7], timeout=10.0)
+        # A successful read can deliver the message before the next reclaim.
+        # Both operations must recover before the consumer logs the all-clear.
+        await _until(lambda: received == [7] and bool(recovery_messages()), timeout=10.0)
     finally:
         await consumer.stop()
 
-    [recovered] = [r for r in caplog.records if "answers again" in r.getMessage()]
+    [recovered] = recovery_messages()
     assert recovered.levelno == logging.WARNING
 
 
