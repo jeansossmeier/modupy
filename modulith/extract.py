@@ -1108,38 +1108,27 @@ def _source_dependencies() -> tuple[list[str], bool, str | None]:
     return dependencies, outside, requires_python if isinstance(requires_python, str) else None
 
 
-def _write_generated_files(
+def _write_worker_files(
     *,
     output: Path,
     cfg: Configuration,
     module: str,
-    helpers: list[str],
-    notes: list[str],
-    dynamic_imports: list[str],
+    source_deps: list[str],
     requires_python: str | None,
-    undeclared: list[str],
-    dependencies_outside_project: bool,
-    plugins: list[str],
 ) -> list[str]:
+    """Stage the worker's own configuration in the order reported by the CLI."""
     assert cfg.package is not None
     generated = {
+        "pyproject.toml": _render_pyproject(
+            cfg=cfg, module=module, source_deps=source_deps, requires_python=requires_python
+        ),
         "Dockerfile": _render_dockerfile(
             module=module,
             package=cfg.package,
             requires_python=requires_python,
             directories=_broker_directories(cfg),
         ),
-        "README.md": _render_readme(
-            cfg=cfg,
-            module=module,
-            pkg_name=cfg.package,
-            helpers=helpers,
-            notes=notes,
-            dynamic_imports=dynamic_imports,
-            undeclared=undeclared,
-            dependencies_outside_project=dependencies_outside_project,
-            plugins=plugins,
-        ),
+        ".env.example": _render_env_example(cfg=cfg, module=module, package=cfg.package),
     }
     for name, content in generated.items():
         (output / name).write_text(content, encoding="utf-8")
@@ -1227,13 +1216,13 @@ def write_extraction(
         source_deps, dependencies_outside_project, requires_python = _source_dependencies()
         # The worker must see the service's settings, including contracts_module
         # and verify_manifests, even if the output is inside the source project.
-        project = _render_pyproject(
-            cfg=cfg, module=module, source_deps=source_deps, requires_python=requires_python
+        written += _write_worker_files(
+            output=staging,
+            cfg=cfg,
+            module=module,
+            source_deps=source_deps,
+            requires_python=requires_python,
         )
-        (staging / "pyproject.toml").write_text(project, encoding="utf-8")
-        env = _render_env_example(cfg=cfg, module=module, package=cfg.package)
-        (staging / ".env.example").write_text(env, encoding="utf-8")
-        written.extend(["pyproject.toml", ".env.example"])
         covered = _declared_distributions(_dependencies(cfg, source_deps))
         loaded = _check_imports(
             staging,
@@ -1267,20 +1256,21 @@ def write_extraction(
                 "(database or redis-streams); see the README",
                 file=sys.stderr,
             )
-        written += _write_generated_files(
-            output=staging,
+        readme = _render_readme(
             cfg=cfg,
             module=module,
+            pkg_name=cfg.package,
             helpers=helpers,
             notes=notes,
             dynamic_imports=_unresolved_dynamic_imports(
                 staging, staging.joinpath(*cfg.package.split(".")), cfg.package
             ),
-            requires_python=requires_python,
             undeclared=undeclared,
             dependencies_outside_project=dependencies_outside_project,
             plugins=plugins,
         )
+        (staging / "README.md").write_text(readme, encoding="utf-8")
+        written.append("README.md")
         if output.is_symlink():
             raise FileExistsError(f"--output {output} appeared during extraction")
         if output.exists():

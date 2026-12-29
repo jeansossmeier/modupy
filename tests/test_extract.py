@@ -61,6 +61,12 @@ def test_extract_happy_path_produces_service_scaffold(make_fake_app, monkeypatch
     result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
 
     assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[-4:] == [
+        "  pyproject.toml",
+        "  Dockerfile",
+        "  .env.example",
+        "  README.md",
+    ]
     assert (out_dir / "fakeapp" / "__init__.py").exists()
     assert (out_dir / "fakeapp" / "orders" / "__init__.py").exists()
     assert (out_dir / "fakeapp" / "orders" / "_manifest.py").exists()
