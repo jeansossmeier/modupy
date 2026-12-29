@@ -59,6 +59,7 @@ _STARTING_WAIT_SECONDS = 10.0
 # What the access line of the current request says about the worker behind it.
 answered_by: ContextVar[str] = ContextVar("answered_by", default="")
 DEFAULT_IDENTITY_PROBE_TIMEOUT = 30.0
+_BODY_CHUNK_TIMEOUT_S = 30.0
 # How long a readiness poll waits on each worker's /health.
 _READINESS_PROBE_TIMEOUT = 2.0
 _MAX_HEALTH_BODY_BYTES = 64 * 1024
@@ -786,16 +787,33 @@ def create_proxy_app(
         # (single-request unbounded-memory DoS otherwise).
         chunks: list[bytes] = []
         received = 0
+        answered_by.set(" (client did not finish sending the request)")
         try:
-            async for chunk in request.stream():
+            stream = request.stream()
+            while True:
+                try:
+                    async with asyncio.timeout(_BODY_CHUNK_TIMEOUT_S):
+                        chunk = await anext(stream)
+                except StopAsyncIteration:
+                    break
                 received += len(chunk)
                 if max_request_body_bytes is not None and received > max_request_body_bytes:
                     return too_large()
                 chunks.append(chunk)
+        except TimeoutError:
+            answered_by.set("")
+            logger.warning(
+                "refused %s %s with 408: client stalled sending the request body for %gs",
+                request.method,
+                raw_path.decode("latin-1"),
+                _BODY_CHUNK_TIMEOUT_S,
+            )
+            return JSONResponse({"detail": "request body timed out"}, status_code=408)
         except ClientDisconnect:
             # Never sent: the client that would read the answer is gone.
             return Response(status_code=499)
         body = b"".join(chunks)
+        answered_by.set(f" ({module} did not answer)")
         # Build from .raw (a list, not a dict) so a client sending the same
         # header twice (e.g. two Cookie lines) forwards both — dict(request.
         # headers) keeps only one of any repeated name and silently drops the
@@ -1134,7 +1152,9 @@ def _declared_too_large(request: Request, limit: int | None) -> bool:
 def _raw_path(scope: Scope) -> bytes:
     """The client's still-encoded path; rebuilt from ``path`` if the server omits it."""
     raw: bytes | None = scope.get("raw_path")
-    return raw or quote(scope["path"]).encode("ascii")
+    if raw:
+        return raw.partition(b"?")[0]
+    return quote(scope["path"]).encode("ascii")
 
 
 class _RejectUnsafeTargets:

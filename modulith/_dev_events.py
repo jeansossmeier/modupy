@@ -92,6 +92,9 @@ class _Steps(Generator[Any, Any, Any]):
     def __await__(self) -> _Steps:
         return self
 
+    def __next__(self) -> Any:
+        return self.send(None)
+
     def send(self, value: Any) -> Any:
         return self._step(self._coroutine.send, value)
 
@@ -132,7 +135,20 @@ def _watch(running: Any) -> Any:
     return running if running.cr_code.co_filename == _SYNC_FILE else _Steps(running, run)
 
 
-event_bus.watch_listener = _watch
+def activate() -> None:
+    """Install the event-loop blocking hook for ``modulith dev``."""
+    event_bus.watch_listener = _watch
+
+
+def deactivate() -> None:
+    """Remove the event-loop blocking hook and clear per-process advice state."""
+    if event_bus.watch_listener is _watch:
+        event_bus.watch_listener = None
+    with _lock:
+        _advised.clear()
+
+
+activate()
 
 
 # The before hook runs last and the closing hooks first: a plugin that raises
@@ -199,6 +215,7 @@ def modulith_on_listener_complete(listener_name: str, exception: BaseException |
     run = _run.get()
     if run is None:
         return
+    _run.set(None)
     took = time.perf_counter() - run.started
     text = f"{_short(listener_name)} {_duration(took)}"
     if exception is not None:
@@ -213,10 +230,10 @@ def modulith_on_listener_complete(listener_name: str, exception: BaseException |
     if run.attempt > 1:
         text += f" (attempt {run.attempt})"
     if run.blocked:
-        advice = (
-            "" if listener_name in _advised else ": use an async library, or make it a plain def"
-        )
-        _advised.add(listener_name)
+        with _lock:
+            seen = listener_name in _advised
+            _advised.add(listener_name)
+        advice = "" if seen else ": use an async library, or make it a plain def"
         text += _style(f" (blocked the event loop for {_duration(run.blocked)}{advice})", "yellow")
     run.entry.outcomes.append(text)
     if run.is_delivery:

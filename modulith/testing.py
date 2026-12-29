@@ -319,7 +319,7 @@ def modulith_database(
     shutil.copy(_modulith_migrated_database, path)
     _databases_closed_after_use().add(str(path))
     url = f"sqlite+aiosqlite:///{path.as_posix()}"
-    monkeypatch.setenv("MODULITH_OUTBOX", "sqlite")
+    monkeypatch.setenv("MODULITH_OUTBOX", "postgres")
     monkeypatch.setenv("MODULITH_OUTBOX_URL", url)
     _runtime._extra_plugins.append(_DatabaseGuard(url))
     return url

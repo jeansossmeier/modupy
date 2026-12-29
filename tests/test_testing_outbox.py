@@ -448,3 +448,18 @@ async def test_eventually_fails_as_the_check_did() -> None:
 async def test_eventually_does_not_wait_out_another_exception() -> None:
     with pytest.raises(ZeroDivisionError):
         await eventually(lambda: 1 // 0, seconds=60)
+
+
+def test_modulith_database_sets_known_outbox_name_without_warning(
+    modulith_database: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+    import os
+
+    from modulith.config import load_configuration
+
+    assert os.environ.get("MODULITH_OUTBOX") == "postgres"
+    with caplog.at_level(logging.WARNING):
+        cfg = load_configuration()
+    assert cfg.outbox == "postgres"
+    assert not any("modupy's outboxes are" in r.getMessage() for r in caplog.records), caplog.text

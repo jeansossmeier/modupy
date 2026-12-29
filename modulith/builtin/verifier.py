@@ -1216,9 +1216,17 @@ def _ignored(comments: Iterable[Ignore], rule: str) -> bool:
 def _check_unused_ignores(modules: list[ModuleInfo], disabled: frozenset[str]) -> list[Violation]:
     """An ignore comment that suppresses nothing: fixed code, or a wrong rule name."""
     violations: list[Violation] = []
-    for module in modules:
-        scan = scan_module(module)
+    seen_paths: set[Path] = set()
+    with shared_scan() as reader:
+        scans = application_scans(modules, reader)
+    for scan in scans:
         for file in (*scan.files, *scan.unreadable):
+            if file.path in seen_paths:
+                continue
+            seen_paths.add(file.path)
+            owner = _owning_module(file.module, modules) or ModuleInfo(
+                name=file.path.name, package=""
+            )
             for line, ignores in sorted(file.ignores.items()):
                 for ignore in ignores:
                     if ignore.used or ignore.line != line or ignore.rule in disabled:
@@ -1237,7 +1245,7 @@ def _check_unused_ignores(modules: list[ModuleInfo], disabled: frozenset[str]) -
                         advice = "Remove it."
                     violations.append(
                         _finding(
-                            module,
+                            owner,
                             rule="unused-ignore",
                             message=message,
                             advice=advice,

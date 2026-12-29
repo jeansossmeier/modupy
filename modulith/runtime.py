@@ -167,7 +167,7 @@ def _create_outbox_engine(
     try:
         from sqlalchemy.exc import ArgumentError, InvalidRequestError, NoSuchModuleError
         from sqlalchemy.ext.asyncio import create_async_engine
-        from sqlalchemy.pool import NullPool, QueuePool
+        from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool, QueuePool
     except ImportError:
         raise ConfigurationError(
             f"the outbox needs SQLAlchemy with asyncio support, which is not installed. Run: {install}"
@@ -178,7 +178,13 @@ def _create_outbox_engine(
         if create is not None:
             return create(parsed, **sizes)
         if parsed.get_backend_name() == "sqlite":
-            engine = create_async_engine(parsed, **sizes)
+            sqlite_kwargs: dict[str, Any] = dict(sizes)
+            is_memory = parsed.database in (None, "", ":memory:")
+            if not is_memory and parsed.get_dialect().get_pool_class(parsed) is NullPool:
+                # SQLAlchemy 2.0.0-2.0.36 defaults file SQLite to NullPool, which
+                # refuses pool_size/max_overflow and diverges from newer 2.0/2.1.
+                sqlite_kwargs["poolclass"] = AsyncAdaptedQueuePool
+            engine = create_async_engine(parsed, **sqlite_kwargs)
             if not pooled and isinstance(engine.pool, QueuePool):
                 connect_args = (
                     _closed_when_dropped() if engine.dialect.driver == "aiosqlite" else {}
@@ -1878,7 +1884,10 @@ class Runtime:
                 )
         dev_events: ModuleType | None = None
         if os.environ.get("MODULITH_DEV_EVENTS") and not config.production:
-            from . import _dev_events as dev_events
+            from . import _dev_events as _dev_events_mod
+
+            _dev_events_mod.activate()
+            dev_events = _dev_events_mod
         plugin_manager = create_plugin_manager(
             extra_plugins=[*self._extra_plugins, *([dev_events] if dev_events else [])],
             disable=disabled_plugins,
@@ -2371,6 +2380,8 @@ class Runtime:
         self._config_overrides = {}
         self._config = None
         self._plugin_manager = None
+        if self._dev_events is not None:
+            self._dev_events.deactivate()
         self._dev_events = None
         self._event_bus = None
         self._broker_registry = None

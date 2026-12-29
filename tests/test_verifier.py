@@ -1663,3 +1663,27 @@ def test_parse_error_baseline_entry_is_checkout_independent(monkeypatch, tmp_pat
 
 # Keep ImportRecord referenced for import-time coverage of the dataclass.
 assert ImportRecord is not None
+
+
+def test_unused_ignore_reported_outside_module_packages(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An unused `# modulith: ignore[...]` in main.py (outside module
+    packages) is reported as `unused-ignore`, matching `publish-not-awaited`."""
+    import sys
+
+    from modulith.manager import create_plugin_manager
+
+    package = tmp_path / "fakeapp"
+    (package / "orders").mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (package / "orders" / "__init__.py").write_text("")
+    (package / "main.py").write_text("x = 1  # modulith: ignore[publish-not-awaited]\n")
+    with monkeypatch.context() as ctx:
+        ctx.delitem(sys.modules, "fakeapp", raising=False)
+        ctx.syspath_prepend(str(tmp_path))
+        violations = verifier.collect_violations([_module("orders")], create_plugin_manager())
+
+    unused = [v for v in violations if v.rule == "unused-ignore"]
+    assert len(unused) == 1
+    assert unused[0].location is not None and "main.py:1" in unused[0].location

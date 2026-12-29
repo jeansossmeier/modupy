@@ -626,3 +626,48 @@ async def post(order_id: str) -> None:
         )
     events = [line for line in printed if "event:" in line]
     assert not any("ord-secret" in line for line in events), json.dumps(events)
+
+
+async def test_dev_events_strips_internal_frames_and_cleans_up_state(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """_Steps defines __next__ inside modulith so listener_exc_info strips it,
+    modulith_on_listener_complete resets _run, and Runtime._reset deactivates
+    the event_bus.watch_listener hook."""
+    import logging
+    from dataclasses import dataclass
+
+    from modulith import _dev_events, event_bus
+    from modulith.event_bus import InMemoryEventBus
+    from modulith.runtime import _runtime
+
+    @dataclass(frozen=True)
+    class Boom:
+        n: int
+
+    async def failing_listener(evt: Boom) -> None:
+        raise RuntimeError(f"boom {evt.n}")
+
+    _dev_events.activate()
+    assert event_bus.watch_listener is _dev_events._watch
+
+    bus = InMemoryEventBus()
+    bus.register(Boom, failing_listener)
+    entry = _dev_events._open(Boom(1), " from orders")
+    _dev_events._run.set(_dev_events._Run(entry, False, 1, time.perf_counter()))
+    with caplog.at_level(logging.ERROR, logger="modulith.event_bus"):
+        with pytest.raises(RuntimeError, match="boom 1"):
+            await bus.publish(Boom(1))
+    assert caplog.records
+    formatted = caplog.text
+    assert "failing_listener" in formatted
+    assert "_collections_abc" not in formatted
+    assert "modulith/_dev_events.py" not in formatted
+
+    _dev_events.modulith_on_listener_complete("orders.failing_listener", RuntimeError("boom 1"))
+    assert _dev_events._run.get() is None
+
+    _runtime._dev_events = _dev_events
+    _runtime._reset_for_testing()
+    assert event_bus.watch_listener is None
+    assert _dev_events._advised == set()

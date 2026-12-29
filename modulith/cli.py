@@ -1704,6 +1704,8 @@ def _run_process_topology(
             )
         try:
             if not asyncio.run(supervise()):
+                for waiting in listening:
+                    waiting.close()
                 return
         except ConfigurationError as exc:
             # Configuration resolved inside run_supervised (actuator mode, proxy

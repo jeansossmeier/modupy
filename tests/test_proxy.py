@@ -2647,3 +2647,52 @@ async def test_readiness_stays_200_while_only_an_own_process_module_is_down(
         {"status": "degraded", "backends": {"/agent": state, "/billing": "ok", "/orders": "ok"}},
     )
     assert orders.status_code == 200
+
+
+def test_raw_path_strips_query_string_included_by_older_starlette() -> None:
+    from modulith.proxy import _raw_path
+
+    assert _raw_path({"raw_path": b"/orders/echo?token=secret", "path": "/orders/echo"}) == (
+        b"/orders/echo"
+    )
+
+
+async def test_stalled_request_body_returns_408_without_blaming_worker(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    import modulith.proxy as proxy_mod
+
+    monkeypatch.setattr(proxy_mod, "_BODY_CHUNK_TIMEOUT_S", 0.05)
+    proxy_app = _desk_proxy()
+    seen_responses: list[dict[str, Any]] = []
+
+    async def slow_receive() -> dict[str, Any]:
+        await asyncio.sleep(5)
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def capture_send(message: dict[str, Any]) -> None:
+        seen_responses.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/orders/ping",
+        "raw_path": b"/orders/ping",
+        "query_string": b"",
+        "headers": [(b"host", b"testserver"), (b"content-length", b"100")],
+        "client": ("127.0.0.1", 50000),
+        "server": ("testserver", 80),
+    }
+
+    with caplog.at_level(logging.WARNING, logger="modulith.proxy"):
+        await proxy_app(scope, slow_receive, capture_send)
+
+    start = next(m for m in seen_responses if m["type"] == "http.response.start")
+    assert start["status"] == 408
+    assert any("with 408" in r.getMessage() for r in caplog.records), caplog.text
+    assert not any("orders did not answer" in r.getMessage() for r in caplog.records), caplog.text
