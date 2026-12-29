@@ -13,6 +13,7 @@ import os
 import shutil
 import sys
 from dataclasses import fields, is_dataclass
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from textwrap import dedent, indent
@@ -315,6 +316,285 @@ def test_a_change_that_breaks_a_listener_or_an_older_process_fails_verify(shop, 
     assert message in _breaking(shop.run("verify"))
 
 
+def test_key_union_order_changes_or_merges_stored_keys(shop) -> None:
+    shop.record(_placed("prices: dict[str | int, int]\n"))
+    single = _stored("{'001': 5}")
+    pair = _stored("{'001': 5, '1': 9}")
+
+    shop.release(_placed("prices: dict[int | str, int]\n"))
+
+    assert not _reads(pair)
+    assert _serializer().deserialize(single, PLACED).prices == {1: 5}
+    assert "`prices{key}` changed" in _breaking(shop.run("verify"))
+
+
+def test_mapping_can_keep_text_keys_that_a_dict_converts(shop) -> None:
+    source = _placed("prices: Mapping[int | str, int]\n", "from collections.abc import Mapping\n")
+    shop.record(source)
+    row = _stored("{'001': 5}")
+    assert _serializer().deserialize(row, PLACED).prices == {"001": 5}
+    shop.release(source.replace("Mapping[", "dict["))
+
+    assert _reads(row)
+    assert _serializer().deserialize(row, PLACED).prices == {1: 5}
+    assert "`prices{key}` changed" in _breaking(shop.run("verify"))
+
+
+@pytest.mark.parametrize("key", ["str", "int", "str | int"])
+def test_equivalent_mapping_key_readers_are_compatible(shop, key: str) -> None:
+    source = _placed(f"prices: Mapping[{key}, int]\n", "from collections.abc import Mapping\n")
+    shop.record(source)
+    shop.release(source.replace("Mapping[", "dict["))
+    result = shop.run("verify")
+    assert result.exit_code == 0, result.output
+    assert "event-schema" not in result.stdout
+
+
+def test_enum_key_precedence_tracks_what_the_reader_selects(shop) -> None:
+    members = "    NUMBER = 1\n    TEXT = '1'\n"
+    source = _placed("prices: dict[Code, int]\n", "class Code(Enum):\n" + members)
+    shop.record(source)
+    row = _stored("{Code.NUMBER: 5}")
+    assert next(iter(_serializer().deserialize(row, PLACED).prices)).name == "NUMBER"
+    shop.release(source.replace(members, "    TEXT = '1'\n    NUMBER = 1\n"))
+
+    assert _reads(row)
+    assert next(iter(_serializer().deserialize(row, PLACED).prices)).name == "TEXT"
+    assert "`prices{key}` changed" in _breaking(shop.run("verify"))
+
+
+@pytest.mark.parametrize("number_first", [True, False])
+def test_adding_an_enum_key_only_breaks_if_it_takes_over_a_stored_key(
+    shop, number_first: bool
+) -> None:
+    text = "    TEXT = '1'\n"
+    number = "    NUMBER = 1\n"
+    source = _placed("prices: dict[Code, int]\n", "class Code(Enum):\n" + text)
+    shop.record(source)
+    row = _stored("{Code.TEXT: 5}")
+    shop.release(source.replace(text, number + text if number_first else text + number))
+
+    assert _reads(row)
+    key = next(iter(_serializer().deserialize(row, PLACED).prices))
+    result = shop.run("verify")
+    if number_first:
+        assert key.name == "NUMBER"
+        assert "`prices{key}` changed" in _breaking(result)
+    else:
+        assert key.name == "TEXT"
+        assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize(
+    ("field", "members"),
+    [
+        ("code: Code", "    NUMBER = 1\n    TEXT = '1'\n"),
+        ("prices: dict[Code, int]", "    NUMBER = 1\n    TEXT = '2'\n"),
+    ],
+)
+def test_enum_order_does_not_matter_without_a_shared_key(shop, field: str, members: str) -> None:
+    source = _placed(field + "\n", "class Code(Enum):\n" + members)
+    shop.record(source)
+    shop.release(source.replace(members, "".join(reversed(members.splitlines(keepends=True)))))
+    result = shop.run("verify")
+    assert result.exit_code == 0, result.output
+    assert "event-schema" not in result.stdout
+
+
+def test_a_tagged_union_can_be_reordered(shop) -> None:
+    shop.record(_placed("prices: list[str | int]\n"))
+    row = _stored("['001', 1]")
+    shop.release(_placed("prices: list[int | str]\n"))
+
+    assert _reads(row)
+    assert _serializer().deserialize(row, PLACED).prices == ["001", 1]
+    result = shop.run("verify")
+    assert result.exit_code == 0, result.output
+    assert "event-schema" not in result.stdout
+
+
+def test_earlier_record_without_key_precedence_can_be_updated(shop) -> None:
+    shop.release(_placed("prices: dict[str | int, int]\n"))
+    old = {
+        "prices": {"type": "dict"},
+        "prices{key}": {"type": "union"},
+        "prices{key}<int>": {"type": "int"},
+        "prices{key}<str>": {"type": "str"},
+        "prices{}": {"type": "int"},
+    }
+    RECORD.write_text(json.dumps({"version": 2, "events": {PLACED: old}}), encoding="utf-8")
+
+    result = shop.run("verify")
+    assert result.exit_code == 0, result.output
+    assert "event-schema" in result.stdout
+    assert shop.run("events", "--update-schemas").exit_code == 0
+    assert _recorded()[PLACED]["prices{key}"]["precedence"] == ["str", "int"]
+
+
+@pytest.mark.parametrize("collection", ["set", "frozenset"])
+def test_collection_that_loses_duplicates_fails_verify(shop, collection: str) -> None:
+    shop.record(_placed("ids: list[int]\n"))
+    row = _stored("[17, 20, 17]")
+    shop.release(_placed(f"ids: {collection}[int]\n"))
+
+    assert _reads(row)
+    assert _serializer().deserialize(row, PLACED).ids == {17, 20}
+    assert "`ids` changed" in _breaking(shop.run("verify"))
+
+
+def test_untagged_union_items_change_type_under_a_concrete_collection(shop) -> None:
+    imports = "from collections.abc import Sequence\nfrom decimal import Decimal\n"
+    shop.record(_placed("prices: Sequence[Decimal | str]\n", imports))
+    row = _stored("['2.30']")
+    assert _serializer().deserialize(row, PLACED).prices == ["2.30"]
+    shop.release(_placed("prices: list[Decimal | str]\n", imports))
+
+    assert _reads(row)
+    assert _serializer().deserialize(row, PLACED).prices == [Decimal("2.30")]
+    assert "`prices[]` changed" in _breaking(shop.run("verify"))
+
+
+@pytest.mark.parametrize(
+    ("definition", "value"),
+    [
+        pytest.param(
+            "type Tree = int | list[Tree]\n",
+            "[1, [2]]",
+            marks=pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695"),
+        ),
+        ("class Tree(NamedTuple):\n    branch: Tree | None\n", "Tree(Tree(None))"),
+    ],
+)
+def test_recursive_schema_records_a_stable_reference(shop, definition: str, value: str) -> None:
+    source = _placed("root: Tree\n", definition)
+    shop.record(source)
+    row = _stored(value)
+    assert _reads(row)
+    record = RECORD.read_bytes()
+    assert b"reference" in record
+    shop.record(source)
+    assert RECORD.read_bytes() == record
+    result = shop.run("verify")
+    assert result.exit_code == 0, result.output
+    assert "event-schema" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        "order_id: str\naudit: InitVar[str] = 'system'\n",
+        "order_id: str\n\ndef __init__(self, order_id: str, *, audit: str = 'system'):\n"
+        "    object.__setattr__(self, 'order_id', order_id)\n",
+    ],
+)
+def test_required_constructor_input_is_missing_from_stored_events(shop, fields: str) -> None:
+    source = _placed(fields, "from dataclasses import InitVar\n")
+    shop.record(source)
+    row = _stored("'o-1'")
+    assert json.loads(row) == {"order_id": "o-1"}
+    shop.release(source.replace(" = 'system'", ""))
+
+    assert not _reads(row)
+    assert "audit" in _breaking(shop.run("verify"))
+
+
+@pytest.mark.parametrize("parameters", ["order_id, /", "order_id='', /", ""])
+def test_a_stored_field_must_be_accepted_as_a_keyword(shop, parameters: str) -> None:
+    shop.record(_placed("order_id: str\n"))
+    row = _stored("'o-1'")
+    shop.release(_placed(f"order_id: str\n\ndef __init__(self, {parameters}):\n    pass\n"))
+
+    assert not _reads(row)
+    assert "`order_id` as a keyword" in _breaking(shop.run("verify"))
+
+
+def test_a_custom_constructor_can_still_take_the_stored_keywords(shop) -> None:
+    shop.record(_placed("order_id: str\n"))
+    row = _stored("'o-1'")
+    shop.release(
+        _placed(
+            "order_id: str\n\ndef __init__(self, **values):\n"
+            "    object.__setattr__(self, 'order_id', values['order_id'])\n"
+        )
+    )
+
+    assert _reads(row)
+    assert shop.run("verify").exit_code == 0
+
+
+@pytest.mark.parametrize("extra", ["", "    PAID = 'paid'\n"])
+def test_nested_enum_values_compare_by_json_type(shop, extra: str) -> None:
+    source = _placed("status: Status\n", "class Status(Enum):\n    NEW = (1, 'x')\n")
+    shop.record(source)
+    row = _stored("Status.NEW")
+    shop.release(source.replace("(1, 'x')\n", "(True, 'x')\n" + extra))
+
+    assert not _reads(row)
+    assert "`status` no longer accepts [1, 'x']" in _breaking(shop.run("verify"))
+
+
+@pytest.mark.parametrize(
+    ("value", "similar_text"),
+    [("datetime(2026, 1, 2, 3, 4)", "2026-01-02 03:04:00"), ("(1, 'x')", "(1, 'x')")],
+)
+def test_recorded_enum_choices_are_the_stored_json_values(
+    shop, value: str, similar_text: str
+) -> None:
+    source = _placed(
+        "status: Status\n",
+        "from datetime import datetime\nclass Status(Enum):\n    NEW = " + value + "\n",
+    )
+    shop.record(source)
+    row = _stored("Status.NEW")
+    assert _recorded()[PLACED]["status"]["values"] == [json.loads(row)["status"]]
+    assert "event-schema" not in shop.run("verify").stdout
+    shop.release(source.replace(value, repr(similar_text)))
+
+    assert not _reads(row)
+    assert "`status` no longer accepts" in _breaking(shop.run("verify"))
+
+
+def test_version_2_lists_sets_and_rich_enums_can_be_refreshed(shop) -> None:
+    source = _placed(
+        "ids: list[int]\nitems: set[int]\nstatus: Status\n",
+        "from datetime import datetime\nclass Status(Enum):\n"
+        "    NEW = datetime(2026, 1, 2, 3, 4)\n    PAID = (1, 'x')\n",
+    )
+    shop.release(source)
+    old = {
+        "ids": {"type": "list"},
+        "ids[]": {"type": "int"},
+        "items": {"type": "list"},
+        "items[]": {"type": "int"},
+        "status": {"type": "enum", "values": ["(1, 'x')", "2026-01-02 03:04:00"]},
+    }
+    RECORD.write_text(json.dumps({"version": 2, "events": {PLACED: old}}), encoding="utf-8")
+    original = RECORD.read_bytes()
+    result = shop.run("verify")
+    assert result.exit_code == 0, result.output
+    assert "modulith events --update-schemas" in " ".join(result.stdout.split())
+    assert RECORD.read_bytes() == original
+
+    shop.release(source.replace("    PAID =", "    EXTRA = 'extra'\n    PAID ="))
+    result = shop.run("verify")
+    assert result.exit_code == 0, result.output
+    assert "cannot read the new form of `status`" in " ".join(result.stdout.split())
+
+    shop.release(source.replace("    PAID = (1, 'x')\n", ""))
+    assert "`status` no longer accepts" in _breaking(shop.run("verify"))
+    shop.release(source)
+    updated = shop.run("events", "--update-schemas")
+    assert updated.exit_code == 0, updated.output
+    assert "accepted:" not in updated.stdout
+    assert json.loads(RECORD.read_bytes())["version"] == 3
+    assert _recorded()[PLACED]["items"]["type"] == "set"
+    assert ["2026-01-02T03:04:00", [1, "x"]] == _recorded()[PLACED]["status"]["values"]
+    assert "event-schema" not in shop.run("verify").stdout
+
+    shop.release(source.replace("ids: list", "ids: set"))
+    assert "`ids` changed from list to set" in _breaking(shop.run("verify"))
+
+
 def test_every_way_one_field_breaks_is_named(shop) -> None:
     shop.record(_placed("size: Literal['s', 'm'] | None = None\n"))
     shop.release(_placed("size: Literal['s']\n"))
@@ -587,6 +867,24 @@ def test_an_event_file_that_cannot_be_imported_is_named_once_and_keeps_its_recor
     )
     assert "recorded 2 event schema(s)" in updated.stdout
     assert RECORD.read_text(encoding="utf-8") == recorded
+
+
+def test_version_2_event_still_uses_its_old_format_if_it_could_not_be_refreshed(
+    shop, with_jobs
+) -> None:
+    source = _refunded("ids: set[int]\n")
+    with_jobs(source + "raise SystemExit('needs JOBS_URL')\n")
+    old = {"ids": {"type": "list"}, "ids[]": {"type": "int"}}
+    RECORD.write_text(json.dumps({"version": 2, "events": {REFUNDED: old}}), encoding="utf-8")
+    assert shop.run("events", "--update-schemas").exit_code == 0
+    assert json.loads(RECORD.read_bytes())["version"] == 3
+
+    with_jobs(source)
+    result = shop.run("verify")
+    assert result.exit_code == 0, result.output
+    assert "version 2 record of Refunded" in " ".join(result.stdout.split())
+    assert shop.run("events", "--update-schemas").exit_code == 0
+    assert _recorded()[REFUNDED]["ids"] == {"type": "set"}
 
 
 def test_an_event_file_that_cannot_be_parsed_keeps_its_record(shop, with_jobs) -> None:
@@ -1197,7 +1495,7 @@ def test_the_record_holds_one_field_per_line(shop) -> None:
 
     assert RECORD.read_text(encoding="utf-8") == dedent("""\
         {
-          "version": 2,
+          "version": 3,
           "events": {
             "fakeapp.contracts.Placed": {
               "lines": {"type": "list"},
@@ -1296,7 +1594,7 @@ def test_the_record_beside_pyproject_is_used_from_a_directory_below(
         ("{not json", "cannot be read"),
         ("{}", "not in a format this version of modupy reads"),
         ("[1, 2]", "is no record of event schemas"),
-        ('{"version": 3, "events": {}}', "not in a format this version of modupy reads"),
+        ('{"version": 4, "events": {}}', "not in a format this version of modupy reads"),
         ('{"version": 2, "events": []}', "is no record of event schemas"),
         ('{"version": 2, "events": {"a.Paid": []}}', "is no record of event schemas"),
         (

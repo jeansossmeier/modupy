@@ -11,6 +11,7 @@ import collections
 import json
 import logging
 import sys
+import types
 import typing
 from collections import abc
 from collections.abc import Iterator
@@ -35,6 +36,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from typing_extensions import TypeAliasType
 
 from modulith import publish, serializers
 from modulith.adapters.postgres_outbox import (
@@ -273,6 +275,151 @@ def test_a_value_that_does_not_equal_its_own_copy_is_published_without_a_warning
     arrived = _round_trip(_event(hint, value)).f
 
     assert json.dumps(arrived, default=str) == json.dumps(value, default=str)
+    assert caplog.messages == []
+
+
+class NumberFirst(Enum):
+    UNASSIGNED = 0
+    LEGACY = "1"
+    PRIMARY = 1
+
+
+class TextFirst(Enum):
+    UNASSIGNED = "none"
+    PRIMARY = 1
+    LEGACY = "1"
+
+
+class Padded(Enum):
+    ZERO = 0
+    PADDED = "001"
+    PRIMARY = 1
+    ALIAS = PRIMARY
+
+
+def test_exact_enum_key_precedes_numeric_conversion() -> None:
+    event = _event(dict[Padded, int], {Padded.PADDED: 7, Padded.PRIMARY: 9})
+    row = b'{"f":{"001":7,"1":9}}'
+
+    assert _receive(row, type(event)) == event
+    assert JsonEventSerializer().serialize(event) == row
+    assert _receive(b'{"f":{"01":9}}', type(event)).f == {Padded.PRIMARY: 9}
+    shape = serializers._Shape(Padded)
+    assert isinstance(shape, serializers._EnumShape)
+    assert shape.ambiguous_keys == {}
+
+
+@pytest.mark.parametrize(
+    ("hint", "kept", "ambiguous"),
+    [
+        pytest.param(dict[NumberFirst, int], NumberFirst.PRIMARY, NumberFirst.LEGACY),
+        pytest.param(dict[TextFirst, int], TextFirst.LEGACY, TextFirst.PRIMARY),
+    ],
+)
+def test_ambiguous_enum_keys_keep_the_legacy_reading(
+    hint: Any, kept: Enum, ambiguous: Enum
+) -> None:
+    event = _event(hint, {kept: 99})
+    row = b'{"f":{"1":99}}'
+
+    shape = serializers._Shape(type(kept))
+    assert isinstance(shape, serializers._EnumShape)
+    assert shape.ambiguous_keys == {"1": kept}
+    assert isinstance(shape.ambiguous_keys, types.MappingProxyType)
+    assert _receive(row, type(event)) == event
+    assert JsonEventSerializer().serialize(event) == row
+    with pytest.raises(TypeError, match=r"dict key.*would be read as"):
+        JsonEventSerializer().serialize(_event(hint, {ambiguous: 99}))
+
+
+@dataclass(frozen=True)
+class Versioned:
+    version: typing.ClassVar[int] = 1
+
+
+def test_empty_dataclass_stores_no_class_constants() -> None:
+    empty = Versioned()
+    nested = _event(Versioned, empty)
+    assert JsonEventSerializer().serialize(empty) == b"{}"
+    assert JsonEventSerializer().serialize(nested) == b'{"f":{}}'
+    assert _round_trip(empty) == empty
+    assert _round_trip(nested) == nested
+
+
+def test_stored_class_constants_are_ignored_at_any_depth(caplog: pytest.LogCaptureFixture) -> None:
+    nested = _event(Versioned, Versioned())
+    assert _receive(b'{"version":1}', Versioned) == Versioned()
+    assert _receive(b'{"f":{"version":2}}', type(nested)) == nested
+    assert Versioned.version == 1
+    assert caplog.messages == []
+
+    assert _receive(b'{"version":1,"extra":2}', Versioned) == Versioned()
+    assert len(caplog.messages) == 1
+    assert "'extra'" in caplog.messages[0] and "'version'" not in caplog.messages[0]
+    with pytest.raises(TypeError, match="'extra'"):
+        _receive(b'{"f":{"version":1,"extra":2}}', type(nested))
+
+
+@pytest.mark.parametrize("value", [{"id": 3}, 3])
+def test_bare_dict_preserves_a_copy_of_a_union_envelope(value: Any) -> None:
+    original = _event(dict | int, value)
+    envelope = json.loads(JsonEventSerializer().serialize(original))["f"]
+    assert "__modulith_union_type__" in envelope
+    assert _round_trip(original) == original
+    assert _round_trip(_event(dict, envelope)).f == envelope
+
+
+def test_dict_preserves_copied_tags_and_reads_a_narrowed_union() -> None:
+    hint = dict[str, Any]
+    original = _event(hint | int, {"id": 3})
+    stored = JsonEventSerializer().serialize(original)
+    envelope = json.loads(stored)["f"]
+    audit = _event(hint, envelope)
+
+    assert _receive(stored, type(audit)).f == {"id": 3}
+    assert _round_trip(audit) == audit
+    assert _round_trip(_event(list[hint], [envelope])).f == [envelope]
+    union = _event(hint | int, envelope)
+    copied = JsonEventSerializer().serialize(union)
+    assert _receive(copied, type(union)) == union
+    narrowed = _event(hint, envelope)
+    assert _receive(copied, type(narrowed)) == narrowed
+
+
+def test_dict_preserves_an_envelope_with_a_scalar_value() -> None:
+    hint = dict[str, Any]
+    envelope = {"__modulith_union_type__": repr(hint), "value": 3}
+    assert _round_trip(_event(hint, envelope)).f == envelope
+    assert _round_trip(_event(hint, {**envelope, "value": envelope})).f["value"] == envelope
+
+
+MaybeId = TypeAliasType("MaybeId", UUID | None)
+MaybeList = TypeAliasType("MaybeList", list[UUID] | None)
+
+
+@pytest.mark.parametrize("hint", [int | MaybeId, MaybeId | int])
+@pytest.mark.parametrize("value", [ID, 7, None])
+def test_optional_alias_as_union_member(hint: Any, value: Any) -> None:
+    event = _event(hint, value)
+    wire = JsonEventSerializer().serialize(event)
+    if value is not None:
+        expected = "MaybeId" if value == ID else "builtins.int"
+        assert json.loads(wire)["f"]["__modulith_union_type__"] == expected
+    assert _receive(wire, type(event)) == event
+
+
+@pytest.mark.parametrize("hint", [list[str] | MaybeList, MaybeList | list[str]])
+@pytest.mark.parametrize(
+    ("value", "tag"),
+    [([UUID(int=10)], "MaybeList"), ([str(UUID(int=10))], "list[str]")],
+)
+def test_optional_alias_competes_with_other_lists(
+    hint: Any, value: Any, tag: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    event = _event(hint, value)
+    wire = JsonEventSerializer().serialize(event)
+    assert json.loads(wire)["f"]["__modulith_union_type__"] == tag
+    assert _receive(wire, type(event)) == event
     assert caplog.messages == []
 
 

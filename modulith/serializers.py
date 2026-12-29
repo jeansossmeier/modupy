@@ -622,12 +622,20 @@ class _Schema:
         self.hints = hints
         self.resolved = resolved
         self.shapes = shapes = {name: _Shape(hint).real for name, hint in hints.items()}
-        fields = dataclasses.fields(cls) if dataclasses.is_dataclass(cls) else ()
+        is_dataclass = dataclasses.is_dataclass(cls)
+        fields = dataclasses.fields(cls) if is_dataclass else ()
         self.fields = tuple(f.name for f in fields)
+        self.class_vars = frozenset(
+            name
+            for name, field in getattr(cls, "__dataclass_fields__", {}).items()
+            if field._field_type is dataclasses._FIELD_CLASSVAR  # type: ignore[attr-defined]
+        )
         # ``init=False`` fields, which are set after construction
         self.deferred = frozenset(f.name for f in fields if not f.init)
         self.runs_code = _runs_code(cls)
-        stored = {name: shapes.get(name, _PLAIN) for name in (self.fields if fields else shapes)}
+        stored = (
+            {name: shapes.get(name, _PLAIN) for name in self.fields} if is_dataclass else shapes
+        )
         # Each stored field, with what its shape does to the usual values so that most
         # need no call: where a union carries its tag, and where it does not.
         self.tagged = {n: (s.as_is, s.exact, s.encode, s) for n, s in stored.items()}
@@ -1142,6 +1150,9 @@ class _Reader:
         schema: _Schema | None = _class_dict(cls).get(_SCHEMA)
         if schema is None or not schema.resolved:
             schema = _schema(cls, self.schemas)
+        if schema.class_vars:
+            # Older writers stored class constants on dataclasses with no fields.
+            raw = {name: wire for name, wire in raw.items() if name not in schema.class_vars}
         reads = schema.reads
         values = {}
         name, shape, wire = "", _PLAIN, None
@@ -1838,10 +1849,28 @@ class _EnumShape(_ChoiceShape):
                 raise
             return self.values[repr(wire)]
 
+    @cached_property
+    def ambiguous_keys(self) -> abc.Mapping[str, Enum]:
+        """The legacy reading of each JSON key shared by distinct members."""
+        preferred = int if self._numbered else str
+        chosen: dict[str, Enum] = {}
+        for wire, member in self.sent:
+            if id(type(wire)) not in _AS_IS:
+                continue
+            text = _key_text(wire)
+            first = self.keys[text]
+            if member is not first:  # aliases of one member are unambiguous
+                chosen.setdefault(text, first)
+                if type(member.value) is preferred:
+                    chosen[text] = member
+        return types.MappingProxyType(chosen)
+
     def read_key(self, text: str, r: _Reader) -> Any:
         if text in self.keys:
-            return self.keys[text]
-        return self._call(text, int(text), r) if self._numbered else self.read(text, r)
+            return self.ambiguous_keys.get(text, self.keys[text])
+        if self._numbered:
+            return self._call(text, int(text), r)
+        return self.read(text, r)
 
     @cached_property
     def _numbered(self) -> bool:
@@ -2058,7 +2087,7 @@ class _DictShape(_ContainerShape):
         if named:
             done = _at_once(value.values(), as_is, item.exact, item.encode)
             if done is not None:
-                return dict(zip(value, done, strict=True))
+                return self._protect(dict(zip(value, done, strict=True)), w)
         wire = {}
         key = None
         try:
@@ -2069,17 +2098,30 @@ class _DictShape(_ContainerShape):
         except Exception:
             w.trail.append((key,))
             raise
-        return wire if named else _json_keys(wire, value)
+        return self._protect(wire if named else _json_keys(wire, value), w)
+
+    def owns_tag(self, wire: Any) -> bool:
+        """Only a parameterized dict recognizes its own union tag."""
+        return len(self.hints) == 2 and _is_tagged(wire) and wire[_UNION_TAG] == self.tag
+
+    def _protect(self, wire: dict[Any, Any], w: _Writer) -> dict[Any, Any]:
+        # An audit copy of this member's tag looks exactly like a stored union.
+        # Give it one envelope of its own, unless it travels as plain JSON.
+        if not w.muted and self.owns_tag(wire):
+            return {_UNION_TAG: self.tag, "value": wire}
+        return wire
 
     def _check_keys(self, value: dict[Any, Any], w: _Writer) -> None:
         """Refuse keys that cannot be told apart once they are read as the key type."""
         shape = self.key
-        if set(map(id, map(type, value))) == {shape.exact}:
+        # Even an exact enum member may share its JSON key with another member.
+        exact = 0 if isinstance(shape.real, _EnumShape) else shape.exact
+        if set(map(id, map(type, value))) == {exact}:
             return
         r = _Reader()
         arrived: dict[Any, Any] = {}
         for key in value:
-            if (type(key) is str and self.texts) or id(type(key)) == shape.exact:
+            if (type(key) is str and self.texts) or id(type(key)) == exact:
                 continue  # arrives as itself
             try:
                 text = _key_text(key)
@@ -2089,13 +2131,19 @@ class _DictShape(_ContainerShape):
             if w.muted:
                 continue
             try:
-                arrived[key] = shape.read_key(text, r)
+                decoded = shape.read_key(text, r)
             except RecursionError:
                 raise
             except Exception:
                 w.unreadable(key, shape)
                 continue
-            if type(arrived[key]) is not type(key) or (
+            if isinstance(key, Enum) and type(decoded) is type(key) and decoded is not key:
+                raise _Refused(
+                    f"dict key {_quoted(key)} would be read as {_quoted(decoded)}. "
+                    "Use distinct JSON keys for enum members"
+                )
+            arrived[key] = decoded
+            if type(decoded) is not type(key) or (
                 w.late and type(key) is not str and shape.fits(text, w.fitted)
             ):  # a late dict whose keys fit as their text keeps it
                 w.doubt(shape)
@@ -2117,10 +2165,14 @@ class _DictShape(_ContainerShape):
     def read(self, wire: Any, r: _Reader) -> Any:
         if type(wire) is not dict:
             return wire
-        if _is_tagged(wire) and (wire[_UNION_TAG] == self.tag or not self.hints):
-            return self._untagged(wire, r)
         if len(self.hints) != 2:
             return wire if self.build is dict else self.build(wire)
+        if self.owns_tag(wire):
+            # The field may have been narrowed from a union. Only the outer
+            # tag belongs to the reader. A second one is part of the dict.
+            wire = wire["value"]
+            if type(wire) is not dict:
+                return wire
         key, value, texts = self.key, self.value, self.texts
         if self.raw:
             for text, each in wire.items():
@@ -2404,6 +2456,11 @@ class _OptionalShape(_Shape):
         return self.target.real
 
     @cached_property
+    def names(self) -> type | None:
+        """An optional alias competes as its target class, keeping its own tag."""
+        return self.target.names
+
+    @cached_property
     def exact(self) -> int:  # type: ignore[override]
         return self.target.exact
 
@@ -2586,10 +2643,15 @@ class _UnionShape(_Shape):
                 if len(union.tags[member.tag]) > 1 and not shape.fits(value, w.fitted):
                     w.doubt(shape)  # a reader looks for the one that its items fit
                 nested = value is not None or isinstance(shape, _UnionShape)
-                return {
-                    _UNION_TAG: member.tag,
-                    "value": shape.write(value, w) if nested else None,
-                }
+                wire = shape.write(value, w) if nested else None
+                if (
+                    isinstance(shape, _DictShape)
+                    and not w.muted
+                    and shape.owns_tag(wire)
+                    and member.tag == shape.tag
+                ):
+                    return wire  # the dict already supplied this union's envelope
+                return {_UNION_TAG: member.tag, "value": wire}
             if not isinstance(shape, _UnionShape):
                 break
             if shape.serial in seen:
@@ -2656,11 +2718,14 @@ class _UnionShape(_Shape):
                 if tag == self.tag:
                     return self.read(value, r)
                 return self._owner(tag, r).read(wire, r)
+            shape = found[0].real
+            if isinstance(shape, _DictShape) and shape.owns_tag(value) and tag == shape.tag:
+                # The inner tag is user data, including after the union is narrowed.
+                return shape.read(wire, r)
             wire = value
             if wire is None:
                 return None
             if len(found) == 1:
-                shape = found[0].real
                 if id(type(wire)) in shape.kept:
                     return wire
                 try:
