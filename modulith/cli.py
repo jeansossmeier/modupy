@@ -2610,36 +2610,39 @@ def extract(
         False,
         "--force",
         help=(
-            "Extract despite boundary violations, shared tables or imports of other "
-            "modules; never overrides the import check"
+            "Extract despite verification errors, shared tables or imports of other "
+            "modules. This never overrides the import check or permits missing listeners."
         ),
     ),
 ) -> None:
     """Turn one module into its own service, with a Dockerfile.
 
     Copies the module, its contracts and the package-level helpers they
-    import into --output and generates the files needed to run it as its own
-    process via `modulith._worker:create_app`. Before publishing, imports
-    the extracted module, its contracts module and its `_manifest` in a
-    subprocess, so the service's third-party dependencies must be installed,
-    and warns about third-party distributions that import loaded but the
-    generated dependencies do not cover, and about what the app in
-    `<package>/main.py` sets up for the module that the service does not run,
-    such as a login check. Exit codes: 0 on success, 1 on an
-    unknown module, boundary violations / shared tables / imports of other
-    modules not overridden by --force, or (never overridable) an extracted
-    module, contracts module or manifest that fails to import or loads code
-    from the source tree outside the extracted service, an application package
-    spread over several directories, or an existing/unsafe --output path. The
-    first line printed is the source package directory, with a warning on
-    stderr when it is an installed copy. A module-level import of another module therefore fails
-    even with --force.
+    import into --output. Generates the files needed to run the service
+    via `modulith._worker:create_app`. The first line names the source
+    package directory, with a warning on stderr for an installed copy.
+
+    Before publishing, a subprocess imports the contracts, the module and
+    its `_manifest` as a worker does and checks that the module's listeners
+    still register. Install the service's third-party dependencies first.
+    The command warns about imported distributions missing from the generated
+    dependencies and setup in `<package>/main.py` that the service will skip,
+    such as a login check.
+
+    Exits 0 on success and 1 on failure. Use --force to override the module's
+    verification errors, shared tables or imports of other modules and record
+    them in the generated README. Even with --force, extraction fails for
+    a missing listener, a failed import or manifest check, code loaded from
+    outside the extracted service in the source tree, an incompatible Python
+    requirement, an unknown module, a package spread over several directories
+    or an unsafe or non-empty --output path.
     """
     from .builtin import verifier
     from .extract import (
         extraction_blockers,
         import_closure,
         installed_copy_location,
+        listener_inventory,
         refuse_split_package,
         write_extraction,
     )
@@ -2672,10 +2675,12 @@ def extract(
             err=True,
         )
 
+    target = next(m for m in rt.modules if m.name == module)
+    # Verification can import additional files to inspect event schemas.
+    expected_listeners = listener_inventory(rt, target.package)
     violations = _collect_violations(rt)
     blockers = extraction_blockers(rt, module, violations)
 
-    target = next(m for m in rt.modules if m.name == module)
     inbound = sorted(
         {
             other.name
@@ -2706,6 +2711,7 @@ def extract(
             output=output,
             helpers=helpers,
             notes=notes,
+            expected_listeners=expected_listeners,
         )
     except (OSError, ValueError) as exc:
         _fail(f"could not extract to {output}: {exc}")

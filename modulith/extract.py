@@ -14,6 +14,7 @@ import importlib.machinery
 import importlib.metadata
 import json
 import keyword
+import os
 import re
 import shlex
 import shutil
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from collections import Counter
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -36,7 +38,9 @@ if TYPE_CHECKING:
     from .runtime import Runtime
     from .types import Violation
 
-_OLDEST_PYTHON = (3, 11)  # modupy's own requires-python
+# Supported classifiers and a known released CPython patch for each. This is
+# an offline lower bound on available patches, not a prediction of future tags.
+_IMAGE_MINORS = {"3.11": 15, "3.12": 13, "3.13": 13, "3.14": 5}
 _CONFIG_TABLE_KEYS = (
     "contracts_module",
     "outbox",
@@ -52,21 +56,19 @@ _CONFIG_TABLE_KEYS = (
 def extraction_blockers(rt: Runtime, module: str, violations: list[Violation]) -> list[str]:
     """--force-overridable reasons extraction of *module* should be blocked.
 
-    Two checks: outbound boundary violations *module* itself produces (not
-    baseline-filtered — a grandfathered violation still breaks the
-    extracted standalone app), and tables *module* shares with another
-    module elsewhere in the codebase. Module existence and a non-empty
-    output directory are hard gates the caller checks separately, since
-    ``--force`` never overrides them.
+    The module's verification errors, sibling imports and shared tables.
+    A baseline or the compatibility rules for starting an existing app
+    cannot tell us whether a new standalone service will work.
     """
     from .audit import audit_codebase
-    from .builtin.verifier import _collect_table_refs, _package_dir, refuses_start
+    from .builtin.verifier import _collect_table_refs, _package_dir
+    from .types import ViolationSeverity
 
     blockers = [
         f"[{v.severity.value.upper()}] {v.rule}: {v.message}"
         + (f" ({v.location})" if v.location else "")
         for v in violations
-        if v.module == module and refuses_start(v)
+        if v.module == module and v.severity is ViolationSeverity.ERROR
     ]
 
     _helpers, siblings = _closure(rt, module)
@@ -220,13 +222,61 @@ def under(path, parent):
         return False
 """
 
-_DISTRIBUTIONS_MARKER = "modulith-gate-distributions:"
+
+def listener_inventory(rt: Runtime, package: str) -> Counter[str]:
+    """Count registrations, including multiple bindings of one function to an event."""
+    from .builtin.outbox import _listener_id
+
+    bus = rt.event_bus
+    assert bus is not None  # bootstrapped
+    local = rt.module_bus(bus, package)
+    return Counter(
+        f"{_listener_id(handler)} for {event_type.__module__}.{event_type.__qualname__}"
+        for event_type in bus.registered_event_types()
+        for handler in local.listeners_for(event_type)
+    )
+
+
+_IMPORT_REPORT = "modulith-gate-report:"
 
 _IMPORT_CHECK = (
     """
 import builtins, importlib, importlib.metadata, json, os, re, site, sys, sysconfig
 root, dotted, source = sys.argv[1:4]
 declared, covered = (set(json.loads(arg)) for arg in sys.argv[4:6])
+app_package = sys.argv[6]
+sys.path.insert(0, root)
+listeners = {}
+if app_package:
+    module = dotted.removeprefix(app_package + ".")
+    from modulith import runtime
+    from modulith._worker import _bootstrap_worker, _load_worker_modules
+    from modulith.extract import _uncovered_plugins, listener_inventory
+    from modulith.runtime import _inspection_bootstrap, _runtime
+
+    # Match the generated service's installed plugins. An editable source
+    # project can register a plugin from a sibling package the service does
+    # not ship. Loading it could hide missing listeners or fail the import
+    # check just because the plugin itself lives in the source tree.
+    create_manager = runtime.create_plugin_manager
+
+    def import_only_manager(**kwargs):
+        absent = [name for name, _ in _uncovered_plugins(covered)]
+        kwargs["disable"] = sorted(set(kwargs.get("disable", ())).union(absent))
+        manager = create_manager(**kwargs)
+        for name in ("modulith_register_brokers", "modulith_register_consumers"):
+            hook = manager.subset_hook_caller(name, remove_plugins=manager.get_plugins())
+            setattr(manager.hook, name, hook)
+        return manager
+
+    # The CLI already handled verification (including --force) in the source.
+    token = _inspection_bootstrap.set(True)
+    runtime.create_plugin_manager = import_only_manager
+    try:
+        _bootstrap_worker(app_package)
+    finally:
+        runtime.create_plugin_manager = create_manager
+        _inspection_bootstrap.reset(token)
 loaded_before = set(sys.modules)
 # Top-level packages each top-level package imports, recorded also when the
 # imported module is already loaded. An import neither hook sees, such as one
@@ -253,15 +303,17 @@ def recording_import_module(name, package=None):
 
 
 builtins.__import__, importlib.import_module = recording_import, recording_import_module
-sys.path.insert(0, root)
-importlib.import_module(dotted)
-# The worker imports these two at start-up and tolerates only their absence.
-for name in sys.argv[6:]:
-    try:
-        importlib.import_module(name)
-    except ModuleNotFoundError as exc:
-        if exc.name != name:
-            raise
+if app_package:
+    _load_worker_modules(app_package, [module])
+    listeners = listener_inventory(_runtime, dotted)
+else:
+    importlib.import_module(dotted)
+    for name in sys.argv[7:]:
+        try:
+            importlib.import_module(name)
+        except ModuleNotFoundError as exc:
+            if exc.name != name:
+                raise
 builtins.__import__, importlib.import_module = real_import, real_import_module
 """
     + _IMPORT_CHECK_UNDER
@@ -352,8 +404,8 @@ while pending:
             pending += imports.get(top, ())
 distributions = sorted({d for top in new_top_levels & reached for d in loaded_owners(top)})
 print("""
-    + repr(_DISTRIBUTIONS_MARKER)
-    + """, json.dumps(distributions), file=sys.stderr)
+    + repr("\n" + _IMPORT_REPORT)
+    + """, json.dumps(dict(distributions=distributions, listeners=listeners)), file=sys.stderr)
 """
 )
 
@@ -379,6 +431,18 @@ def _last_frame(stderr_lines: list[str], gate_root: Path) -> str | None:
     return None
 
 
+def _worker_environment(root: Path) -> dict[str, str]:
+    """Use the generated worker settings, without the monolith's environment overrides."""
+    env = {
+        k: v for k, v in os.environ.items() if not k.startswith("MODULITH_") and k != "REDIS_URL"
+    }
+    for line in (root / ".env.example").read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith("#"):
+            key, value = line.split("=", 1)
+            env[key] = value
+    return env
+
+
 def _check_imports(
     root: Path,
     dotted: str,
@@ -386,10 +450,13 @@ def _check_imports(
     also: Sequence[str] = (),
     declared: Collection[str] = (),
     covered: Collection[str] = (),
+    worker: tuple[str, Counter[str]] | None = None,
 ) -> list[str]:
     """Import *dotted* in a fresh interpreter from the extracted tree at *root*; raise if it fails.
 
-    Each module of *also* is imported too, and only that exact module being
+    With *worker* (the application package and its source listener inventory),
+    run the worker's selective imports and require every registration to survive.
+    Otherwise each module of *also* is imported too, and only that exact module being
     absent is tolerated, as ``_worker._import_contracts`` and
     ``_import_manifest`` do. Returns the third-party distributions the imports
     loaded, so the caller can compare them with what the service declares. What a
@@ -432,9 +499,11 @@ def _check_imports(
                         str(source),
                         json.dumps(sorted(declared)),
                         json.dumps(sorted(covered)),
+                        worker[0] if worker is not None else "",
                         *also,
                     ],
                     cwd=gate_root,
+                    env=_worker_environment(gate_root) if worker is not None else None,
                     stdout=subprocess.DEVNULL,
                     stderr=stderr_file,
                     timeout=_IMPORT_CHECK_TIMEOUT,
@@ -449,10 +518,17 @@ def _check_imports(
         where = f" (at {frame})" if frame else ""
         raise ValueError(f"the extracted service cannot import {dotted}: {reason}{where}")
     for line in reversed(lines):
-        if line.startswith(_DISTRIBUTIONS_MARKER):
-            distributions: list[str] = json.loads(line.removeprefix(_DISTRIBUTIONS_MARKER))
+        if line.startswith(_IMPORT_REPORT):
+            report = json.loads(line.removeprefix(_IMPORT_REPORT))
+            distributions: list[str] = report["distributions"]
+            if worker is not None and (missing := worker[1] - Counter(report["listeners"])):
+                raise ValueError(
+                    f"the extracted worker for {dotted} is missing listener registration(s): "
+                    f"{', '.join(sorted(missing.elements()))}. Import the listeners from "
+                    f"{dotted} itself so they register without its siblings."
+                )
             return distributions
-    return []
+    raise ValueError(f"the import check for {dotted} exited without a report")
 
 
 def _canonical_name(name: str) -> str:
@@ -578,15 +654,54 @@ def _dependencies(cfg: Configuration, source_deps: list[str]) -> list[str]:
 
 
 def _image_python(requires_python: str | None) -> str:
-    """The ``X.Y`` the service's image runs: the source's lower bound, else the
-    version of this interpreter, which has just imported the extracted copy."""
-    floors = re.findall(r"(?:>=?|~=|===?)\s*(\d+)\.(\d+)", requires_python or "")
-    major, minor = (
-        max(_OLDEST_PYTHON, *((int(major), int(minor)) for major, minor in floors))
-        if floors
-        else sys.version_info[:2]
+    """Pick the lowest supported minor with an allowed final Python release.
+
+    Without a lower bound, prefer the interpreter that imported the copy.
+    A minor tag floats across patch releases. Allow a patch floor such as
+    >=3.12.4, but pin a patch when the requirement also caps that minor.
+    """
+    running = f"{sys.version_info.major}.{sys.version_info.minor}"
+    if not requires_python:
+        return running if running in _IMAGE_MINORS else next(reversed(_IMAGE_MINORS))
+
+    from packaging.specifiers import InvalidSpecifier, SpecifierSet
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        specifiers = SpecifierSet(requires_python)
+        # A boundary and its successor tell us where a floating tag could
+        # stop satisfying the requirement. Neither proves a patch exists.
+        boundaries: set[int] = set()
+        for spec in specifiers:
+            patch = Version(spec.version.removesuffix(".*")).micro
+            boundaries.update((patch, patch + 1))
+    except (InvalidSpecifier, InvalidVersion) as exc:
+        raise ValueError(f"invalid requires-python {requires_python!r}: {exc}") from exc
+
+    known = _IMAGE_MINORS.copy()
+    running_is_final = running in known and sys.version_info.releaselevel == "final"
+    if running_is_final:
+        known[running] = max(known[running], sys.version_info.micro)
+    installed = f"{running}.{sys.version_info.micro}"
+    has_floor = any(spec.operator in {">", ">=", "~=", "==", "==="} for spec in specifiers)
+    prefer_installed = not has_floor and running_is_final and installed in specifiers
+    if prefer_installed:
+        known = {running: known[running], **known}
+    for minor, latest in known.items():
+        if f"{minor}.{latest}" in specifiers and all(
+            f"{minor}.{patch}" in specifiers for patch in boundaries if patch > latest
+        ):
+            return minor
+        if prefer_installed and minor == running:
+            return installed
+        for patch in range(latest, -1, -1):
+            release = f"{minor}.{patch}"
+            if release in specifiers:
+                return release
+    raise ValueError(
+        f"no supported Python image ({', '.join(_IMAGE_MINORS)}) satisfies "
+        f"requires-python {requires_python!r}"
     )
-    return f"{major}.{minor}"
 
 
 def _render_pyproject(
@@ -758,12 +873,14 @@ _PLUGINS_NOTE = (
 )
 
 
-def _uncovered_plugins(covered: set[str]) -> list[str]:
-    """README entries for the entry-point plugins that *covered* does not install."""
+def _uncovered_plugins(covered: set[str]) -> list[tuple[str, str]]:
+    """Names and README entries of plugins the generated service won't install."""
     plugins = []
     for plugin in importlib.metadata.entry_points(group="modulith"):
         if plugin.dist is not None and _canonical_name(plugin.dist.name) not in covered:
-            plugins.append(f"`{plugin.name}` = `{plugin.value}`, from `{plugin.dist.name}`")
+            plugins.append(
+                (plugin.name, f"`{plugin.name}` = `{plugin.value}`, from `{plugin.dist.name}`")
+            )
     return sorted(set(plugins))
 
 
@@ -999,7 +1116,6 @@ def _write_generated_files(
     helpers: list[str],
     notes: list[str],
     dynamic_imports: list[str],
-    source_deps: list[str],
     requires_python: str | None,
     undeclared: list[str],
     dependencies_outside_project: bool,
@@ -1007,16 +1123,12 @@ def _write_generated_files(
 ) -> list[str]:
     assert cfg.package is not None
     generated = {
-        "pyproject.toml": _render_pyproject(
-            cfg=cfg, module=module, source_deps=source_deps, requires_python=requires_python
-        ),
         "Dockerfile": _render_dockerfile(
             module=module,
             package=cfg.package,
             requires_python=requires_python,
             directories=_broker_directories(cfg),
         ),
-        ".env.example": _render_env_example(cfg=cfg, module=module, package=cfg.package),
         "README.md": _render_readme(
             cfg=cfg,
             module=module,
@@ -1070,6 +1182,7 @@ def write_extraction(
     output: Path,
     helpers: list[str],
     notes: list[str],
+    expected_listeners: Counter[str] | None = None,
 ) -> list[str]:
     """Build the extraction in staging, then publish it atomically to *output*.
 
@@ -1112,6 +1225,15 @@ def write_extraction(
             helpers=helpers,
         )
         source_deps, dependencies_outside_project, requires_python = _source_dependencies()
+        # The worker must see the service's settings, including contracts_module
+        # and verify_manifests, even if the output is inside the source project.
+        project = _render_pyproject(
+            cfg=cfg, module=module, source_deps=source_deps, requires_python=requires_python
+        )
+        (staging / "pyproject.toml").write_text(project, encoding="utf-8")
+        env = _render_env_example(cfg=cfg, module=module, package=cfg.package)
+        (staging / ".env.example").write_text(env, encoding="utf-8")
+        written.extend(["pyproject.toml", ".env.example"])
         covered = _declared_distributions(_dependencies(cfg, source_deps))
         loaded = _check_imports(
             staging,
@@ -1120,6 +1242,7 @@ def write_extraction(
             also=(f"{cfg.package}.{cfg.contracts_module}", f"{cfg.package}.{module}._manifest"),
             declared=_declared_distributions(source_deps),
             covered=covered,
+            worker=(cfg.package, expected_listeners) if expected_listeners is not None else None,
         )
         undeclared = sorted(name for name in loaded if _canonical_name(name) not in covered)
         if undeclared:
@@ -1129,7 +1252,7 @@ def write_extraction(
                 "in the README",
                 file=sys.stderr,
             )
-        plugins = _uncovered_plugins(covered)
+        plugins = sorted(description for _, description in _uncovered_plugins(covered))
         if plugins:
             print(
                 "warning: the generated dependencies do not install these modupy plugins, so "
@@ -1153,7 +1276,6 @@ def write_extraction(
             dynamic_imports=_unresolved_dynamic_imports(
                 staging, staging.joinpath(*cfg.package.split(".")), cfg.package
             ),
-            source_deps=source_deps,
             requires_python=requires_python,
             undeclared=undeclared,
             dependencies_outside_project=dependencies_outside_project,

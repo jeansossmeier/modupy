@@ -375,6 +375,67 @@ def _import_named(dotted: str, variable: str) -> ModuleType:
         ) from exc
 
 
+def _verify_hosted_manifests(rt: Runtime, packages: list[str]) -> None:
+    """Bootstrap ran before these imports. Check what each consumer can dispatch."""
+    from .manifest import get_manifest, verify_manifest
+
+    if rt.config is None or not rt.config.verify_manifests:
+        return
+    bus = rt.event_bus
+    assert bus is not None  # bootstrapped
+    errors = []
+    for package in packages:
+        manifest = get_manifest(package)
+        if manifest is None:
+            continue
+        local = rt.module_bus(bus, package)
+        registered = {
+            handler
+            for event_type in bus.registered_event_types()
+            for handler in local.listeners_for(event_type)
+        }
+        errors.extend(verify_manifest(manifest, registered))
+    if errors:
+        raise ConfigurationError("Manifest verification failed: " + "; ".join(errors))
+
+
+def _bootstrap_worker(app_package: str) -> None:
+    """Apply the worker's configuration before loading any hosted module."""
+    from . import bootstrap, configure
+
+    # Import first so the worker settings win over any package overrides.
+    _import_named(app_package, "MODULITH_APP_PACKAGE")
+    with _mistakes_in_one_line():
+        configure(package=app_package, auto_discover=False, topology="processes")
+        bootstrap()
+
+
+def _load_worker_modules(
+    app_package: str, names: list[str], remote_event_types: list[str] | None = None
+) -> list[ModuleType]:
+    """Load just the hosted modules, in the same order for workers and extraction."""
+    from . import ModuleInfo
+    from .runtime import _runtime
+
+    assert _runtime.config is not None  # bootstrapped with auto_discover=False
+    _import_contracts(app_package, _runtime.config.contracts_module)
+    packages = [f"{app_package}.{name}" for name in names]
+    _runtime.host_module(*packages, remote_event_types=remote_event_types)
+    modules = [_import_named(package, "MODULITH_MODULE") for package in packages]
+    for package in packages:
+        _import_manifest(package)
+    with _mistakes_in_one_line():
+        _verify_hosted_manifests(_runtime, packages)
+    # With discovery off, bootstrap did not fire these hooks. As in discovery,
+    # each hook sees all listeners and event types, after manifest verification.
+    if _runtime.plugin_manager is not None:
+        for name, package in zip(names, packages, strict=True):
+            _runtime.plugin_manager.hook.modulith_after_module_load(
+                module=ModuleInfo(name=name, package=package)
+            )
+    return modules
+
+
 def create_app() -> FastAPI:
     """Build a FastAPI app exposing only this worker's module.
 
@@ -459,24 +520,13 @@ def create_app() -> FastAPI:
             f"a worker needs {exc.name}, which is not installed. Run: pip install 'modupy[fastapi]'"
         ) from None
 
-    from . import ModuleInfo, bootstrap, configure
     from ._shutdown import DEFAULT_STOP_TIMEOUT_S, cancel_and_wait
     from .builtin import outbox
     from .protocols import HealthAwareConsumer
     from .runtime import _runtime
 
-    # First, so what the package configures counts here too, and what the worker
-    # sets below wins over it.
-    _import_named(app_package, "MODULITH_APP_PACKAGE")
-    # auto_discover=False: bootstrap must NOT walk and import sibling modules —
-    # selective import is the whole point of an isolated worker.
-    with _mistakes_in_one_line():
-        configure(package=app_package, auto_discover=False, topology="processes")
-        bootstrap()
+    _bootstrap_worker(app_package)
 
-    contracts_module = _runtime.config.contracts_module if _runtime.config else "contracts"
-    _import_contracts(app_package, contracts_module)
-    packages = [f"{app_package}.{name}" for name in names]
     known = json.loads(os.environ.get("MODULITH_EVENT_CONSUMERS") or "null")
     remote = os.environ.get("MODULITH_REMOTE_EVENT_TYPES")
     remote_event_types: list[str] | None = None
@@ -484,22 +534,7 @@ def create_app() -> FastAPI:
         remote_event_types = [t for t, users in known["consumers"].items() if set(users) - {*names}]
     elif remote is not None:
         remote_event_types = [t for t in remote.split(",") if t]
-    _runtime.host_module(*packages, remote_event_types=remote_event_types)
-    modules = [_import_named(package, "MODULITH_MODULE") for package in packages]
-    for package in packages:
-        _import_manifest(package)
-    # auto_discover=False means the bootstrap loop above never populates a
-    # module list, so it never fires modulith_after_module_load for the
-    # modules THIS worker imports — plugins that rely on it (startup metrics,
-    # module-scoped resources) would silently never run for any
-    # process-topology worker. Fire it here, after import + manifest so the
-    # hookspec's "after all listeners and event types are wired" contract
-    # still holds.
-    if _runtime.plugin_manager is not None:
-        for name, package in zip(names, packages, strict=True):
-            _runtime.plugin_manager.hook.modulith_after_module_load(
-                module=ModuleInfo(name=name, package=package)
-            )
+    modules = _load_worker_modules(app_package, names, remote_event_types)
     # After everything of the application's that may configure logging.
     _apply_server_log_level()
     if known is not None:
@@ -729,7 +764,7 @@ def create_app() -> FastAPI:
         route for route in app.router.routes if getattr(route, "path", None) not in superseded
     ]
 
-    for name, package, module, router in zip(names, packages, modules, routers, strict=True):
+    for name, module, router in zip(names, modules, routers, strict=True):
         if router is not None:
             mounted = len(app.router.routes)
             app.include_router(router, prefix=f"/{name}")
@@ -763,6 +798,7 @@ def create_app() -> FastAPI:
             # nothing to explain it. A module with listeners has a purpose
             # without a router, so only one without any is worth a WARNING. Under
             # a supervisor, _log_http_surface has said so for every module.
+            package = f"{app_package}.{name}"
             alone = logging.INFO if _listens(package) else logging.WARNING
             logger.log(
                 logging.DEBUG if supervised else alone,

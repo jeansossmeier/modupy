@@ -346,7 +346,13 @@ def test_a_service_extracted_from_an_in_memory_app_starts_with_the_files_written
         (">=3.12.4,<4", ">=3.12.4,<4", "3.12"),
         ("~=3.13", "~=3.13", "3.13"),
         ("==3.12.*", "==3.12.*", "3.12"),
+        ("==3.12.4", "==3.12.4", "3.12.4"),
+        (">=3.12,<3.12.4", ">=3.12,<3.12.4", "3.12.3"),
         (">=3.9,!=3.9.1", ">=3.9,!=3.9.1", "3.11"),
+        (">=3.11,!=3.11.*", ">=3.11,!=3.11.*", "3.12"),
+        (">=3.11,<3.14,!=3.11.*,!=3.12.*", ">=3.11,<3.14,!=3.11.*,!=3.12.*", "3.13"),
+        (">3.11.9999", ">3.11.9999", "3.12"),
+        ("<3.12", "<3.12", "3.11"),
         ("<3.99", "<3.99", None),
         (None, None, None),
     ],
@@ -378,6 +384,32 @@ def test_the_service_runs_on_the_python_the_source_project_requires(
     assert project["requires-python"] == (copied or f">={running}")
     dockerfile = (out_dir / "Dockerfile").read_text()
     assert dockerfile.startswith(f"FROM python:{image or running}-slim\n")
+
+
+def test_image_with_a_loose_patch_cap_pins_the_known_interpreter(monkeypatch):
+    running = SimpleNamespace(major=3, minor=13, micro=2, releaselevel="final")
+    monkeypatch.setattr(extract, "sys", SimpleNamespace(version_info=running))
+
+    assert extract._image_python("<=3.13.99") == "3.13.2"
+
+
+@pytest.mark.parametrize(
+    "requires", ["<3.11", ">=3.11,!=3.11.*,<3.12", "==3.13.99", ">3.11.9999,<3.12", "invalid"]
+)
+def test_extract_refuses_an_impossible_python_image_even_with_force(
+    requires, tmp_path, monkeypatch, make_fake_app
+):
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({"orders": ""})
+    (tmp_path / "pyproject.toml").write_text(f'[project]\nrequires-python = "{requires}"\n')
+    output = tmp_path / "orders-service"
+
+    result = runner.invoke(app, ["extract", "orders", "--output", str(output), "--force"])
+
+    assert result.exit_code == 1, result.output
+    assert "requires-python" in result.stderr
+    assert requires in result.stderr
+    assert not output.exists()
 
 
 def test_the_image_does_not_run_as_root_and_owns_what_the_service_writes(
@@ -839,6 +871,25 @@ def test_extract_force_under_strict_boundaries_extracts_with_notes(
 
     assert forced.exit_code == 0, forced.output
     assert "Extraction notes" in (out_dir / "README.md").read_text()
+
+
+def test_extract_allows_warning_only_verification(make_fake_app, monkeypatch, tmp_path):
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app(
+        {"orders": "", "reporting": ""},
+        extra_files={
+            "orders/_manifest.py": _ORDERS_MANIFEST,
+            "reporting/models.py": 'from sqlalchemy import Table\nt = Table("orders")\n',
+        },
+    )
+    warning = runner.invoke(app, ["verify"])
+    assert warning.exit_code == 0, warning.output
+    assert "WARNING" in warning.output and "data-ownership" in warning.output
+
+    result = runner.invoke(app, ["extract", "reporting"])
+
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "reporting-service").exists()
 
 
 def test_extract_shared_table_blocks(make_fake_app, monkeypatch, tmp_path):
@@ -1914,11 +1965,55 @@ def test_extract_notes_a_distribution_the_module_imports_after_a_dependency_load
     assert "optlib" in result.stderr
 
 
+def test_extract_does_not_start_plugin_transports_in_the_staged_worker(
+    make_fake_app, monkeypatch, tmp_path, tmp_path_factory
+):
+    libs = tmp_path_factory.mktemp("plugins")
+    _installed_sibling(libs, "shopbroker", "shop-broker")
+    (libs / "shop_broker-1.0.dist-info" / "entry_points.txt").write_text(
+        "[modulith]\nshop = shopbroker\n"
+    )
+    (libs / "shopbroker/__init__.py").write_text(
+        "from modulith import hookimpl\n"
+        "from modulith.runtime import _runtime\n"
+        "@hookimpl\n"
+        "def modulith_register_brokers(registry):\n"
+        "    assert _runtime.config.topology != 'processes', 'opened broker'\n"
+        "@hookimpl\n"
+        "def modulith_register_consumers(registry):\n"
+        "    assert _runtime.config.topology != 'processes', 'opened consumer'\n"
+    )
+    monkeypatch.syspath_prepend(str(libs))
+    monkeypatch.setenv(
+        "PYTHONPATH", os.pathsep.join(filter(None, [str(libs), os.environ.get("PYTHONPATH")]))
+    )
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "shop")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "app"\nversion = "0"\ndependencies = ["shop-broker"]\n'
+    )
+    make_fake_app(
+        {
+            "orders": "from modulith.runtime import _runtime\n"
+            "assert _runtime.config.broker == 'shop'\n"
+            "if _runtime.config.topology == 'processes':\n"
+            "    assert _runtime.plugin_manager.has_plugin('shop')\n"
+        }
+    )
+
+    result = runner.invoke(app, ["extract", "orders", "--output", str(tmp_path / "service")])
+
+    assert result.exit_code == 0, result.output
+
+
 @pytest.mark.parametrize("declared", [False, True], ids=["first-party", "declared"])
 def test_extract_names_the_plugins_its_dependencies_do_not_install(
     make_fake_app, monkeypatch, tmp_path, tmp_path_factory, declared
 ):
-    libs = tmp_path_factory.mktemp("libs")
+    # Like the marketplace example, a project can install its own plugin
+    # from beside the package that will be extracted.
+    libs = tmp_path_factory.mktemp("libs") if declared else tmp_path
     _installed_sibling(libs, "shoptracing", "shop-tracing")
     (libs / "shop_tracing-1.0.dist-info" / "entry_points.txt").write_text(
         "[modulith]\ntracing = shoptracing\n"
@@ -1934,7 +2029,17 @@ def test_extract_names_the_plugins_its_dependencies_do_not_install(
     (tmp_path / "pyproject.toml").write_text(
         f'[project]\nname = "app"\nversion = "0"\ndependencies = {dependencies}\n'
     )
-    make_fake_app({"orders": ""}, extra_files=_PLAIN_APP)
+    make_fake_app(
+        {
+            "orders": f"""
+                from modulith.runtime import _runtime
+
+                if _runtime.config.topology == "processes":
+                    assert _runtime.plugin_manager.has_plugin("tracing") is {declared}
+            """
+        },
+        extra_files=_PLAIN_APP,
+    )
     out_dir = tmp_path / "orders-service"
 
     result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])

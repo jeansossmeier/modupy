@@ -153,6 +153,8 @@ fastapi = [
 # The CLI requires typer. Pulled out so users who run modulith without
 # the CLI (just `import modulith`) don't pay typer's startup cost.
 cli = [
+    # extract evaluates the project's requires-python when choosing the image.
+    "packaging>=22",
     # 0.16 supports PEP 604 `Path | None` CLI annotations and Click 8.2+
     # (including CliRunner).
     "typer>=0.16,<1.0",
