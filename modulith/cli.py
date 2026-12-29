@@ -295,7 +295,7 @@ def _warn_about_stale_copy(rt: Runtime) -> None:
 
     def sources(root: Path) -> dict[Path, bytes]:
         contents = {}
-        for path in source_files(root).files:
+        for path in source_files(root, application_root=True).files:
             with suppress(OSError):
                 contents[path.relative_to(root)] = path.read_bytes()
         return contents

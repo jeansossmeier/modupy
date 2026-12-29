@@ -166,9 +166,9 @@ def _is_package(directory: Path) -> bool:
 def _source_files(root: Path) -> SourceListing:
     """The files of the application at *root*, those that only surround it left out."""
     if _is_package(root):
-        return source_files(root)
+        return source_files(root, application_root=True)
     loose_tests = {name for name in ("test", "tests") if not _is_package(root / name)}
-    return source_files(root, top_skip=_PROJECT_SKIP_DIRS | loose_tests)
+    return source_files(root, top_skip=_PROJECT_SKIP_DIRS | loose_tests, application_root=True)
 
 
 def find_audit_root(path: Path) -> Path:

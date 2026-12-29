@@ -155,7 +155,7 @@ _TEST_FILE = re.compile(r"(conftest|test_.*|.*_test)\.py")
 _TEST_DIRS = frozenset({"test", "tests"})
 
 
-def holds_tests(directory: Path) -> bool:
+def holds_tests(directory: Path, *, module_candidate: bool = True) -> bool:
     """Whether discovery and source scans should leave out this test suite.
 
     A domain called ``tests`` can contain pytest files too. A manifest or a
@@ -166,6 +166,10 @@ def holds_tests(directory: Path) -> bool:
     files = source_files(directory, tests=True).files
     if not any(_TEST_FILE.fullmatch(path.name) for path in files):
         return False
+    if not module_candidate:
+        # Test helpers inside a module can register their own listeners.
+        # Only a direct child of the application can be a module itself.
+        return True
     for path in files:
         if path.name == "_manifest.py":
             return False
@@ -205,6 +209,7 @@ def source_files(
     *,
     top_skip: Collection[str] = (),
     tests: bool = False,
+    application_root: bool = False,
 ) -> SourceListing:
     """The source files of the package at *root*, in a stable order.
 
@@ -228,7 +233,9 @@ def source_files(
                 or os.path.isfile(child / "pyvenv.cfg")
             ):
                 continue
-            if child.is_symlink() or (not tests and holds_tests(child)):
+            if child.is_symlink() or (
+                not tests and holds_tests(child, module_candidate=application_root and here == root)
+            ):
                 listing.skipped.append(child)
             else:
                 descend.append(name)

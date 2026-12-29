@@ -176,6 +176,28 @@ def test_audit_includes_a_production_tests_package(
     assert result.flagged_imports == {("tests", "orders"): 1}
 
 
+def test_nested_test_listeners_are_not_application_modules(make_fake_app, tmp_path: Path) -> None:
+    from modulith.builtin.discovery import modulith_discover_modules
+
+    pkg = make_fake_app(
+        {"orders": "_store = {}\n", "shipping": ""},
+        extra_files={
+            "shipping/tests/__init__.py": "",
+            "shipping/tests/test_ship.py": "",
+            "shipping/tests/fakes.py": """
+                from fakeapp.orders import _store
+                from modulith import listener
+                @listener
+                async def record(event: object): ...
+            """,
+        },
+    )
+    modules = modulith_discover_modules(pkg)
+    assert [module.name for module in modules] == ["orders", "shipping"]
+    assert not verifier.modulith_verify_module(modules[1], modules)
+    assert not audit_codebase(tmp_path / pkg).flagged_imports
+
+
 @pytest.mark.parametrize(
     "registration",
     [
