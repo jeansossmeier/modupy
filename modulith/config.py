@@ -22,8 +22,6 @@ import math
 import os
 import re
 import stat
-import struct
-import sys
 import tomllib
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Set
 from contextlib import suppress
@@ -1147,10 +1145,21 @@ def _pyproject_candidates(directories: Iterable[Path] | None = None) -> Iterator
             yield candidate
 
 
+def _is_sticky_dir(path: Path) -> bool:
+    if os.name != "posix":
+        return False
+    try:
+        return bool(path.lstat().st_mode & stat.S_ISVTX)
+    except OSError:
+        return False
+
+
 def _trusted_directories() -> tuple[Path, ...]:
     """The directories the user chose to run code in: the cwd, and the project
-    whose tests they named."""
-    return (Path.cwd(), *(_test_project or ()))
+    whose tests they named. A sticky shared directory (such as ``/tmp``) is
+    never blindly trusted, since any local user can plant a pyproject.toml
+    there."""
+    return tuple(d for d in (Path.cwd(), *(_test_project or ())) if not _is_sticky_dir(d))
 
 
 def _read_pyproject_bytes(path: Path) -> bytes:
@@ -1194,23 +1203,25 @@ def _others_write(path: Path, info: os.stat_result, uids: Set[int], gids: Set[in
     """How a user outside ``uids`` and ``gids`` may write to ``path``, or None:
     through the mode bits or a Linux POSIX ACL entry. A sticky directory lets
     them replace only their own entries."""
-    from .adapters._state_path import _ACL_GROUP, _ACL_MASK, _ACL_USER, _ACL_WRITE
+    from .adapters._state_path import (
+        _ACL_GROUP,
+        _ACL_MASK,
+        _ACL_USER,
+        _ACL_WRITE,
+        _group_mode_writes,
+        _posix_acl_entries,
+    )
 
     mode = info.st_mode
     if stat.S_ISDIR(mode) and mode & stat.S_ISVTX:
         return None
     if mode & stat.S_IWOTH:
         return "is writable by every user"
-    if mode & stat.S_IWGRP and info.st_gid not in gids:
+    entries = _posix_acl_entries(path)
+    if _group_mode_writes(info, entries) and info.st_gid not in gids:
         return f"is writable by the users of group {info.st_gid}"
-    if sys.platform != "linux":
+    if entries is None:
         return None
-    # _acl_lets_others_write's parse, which judges for the current user's ids.
-    try:
-        acl = os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
-    except OSError:
-        return None
-    entries = [struct.unpack_from("<HHI", acl, offset) for offset in range(4, len(acl) - 7, 8)]
     mask = next((perm for tag, perm, _ in entries if tag == _ACL_MASK), _ACL_WRITE)
     if any(
         perm & mask & _ACL_WRITE

@@ -60,14 +60,32 @@ def _canonical_package_origin(package: str | None) -> Path:
     return Path.cwd().resolve()
 
 
+def _home_directory() -> Path:
+    if os.name == "posix" and os.environ.get("HOME") == "":
+        raise ConfigurationError(
+            "HOME is empty, so modupy cannot choose a broker state directory; "
+            "set HOME, XDG_STATE_HOME, or MODULITH_BROKER_STATE_DIR."
+        )
+    try:
+        return Path.home()
+    except RuntimeError as exc:
+        raise ConfigurationError(
+            "cannot determine a home directory for the broker state directory; "
+            "set HOME, XDG_STATE_HOME, or MODULITH_BROKER_STATE_DIR."
+        ) from exc
+
+
 def _default_state_home() -> Path:
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support"
+        return _home_directory() / "Library" / "Application Support"
     if sys.platform.startswith("win"):
         local_app_data = os.environ.get("LOCALAPPDATA")
-        return Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
-    xdg_state_home = os.environ.get("XDG_STATE_HOME")
-    return Path(xdg_state_home) if xdg_state_home else Path.home() / ".local" / "state"
+        return Path(local_app_data) if local_app_data else _home_directory() / "AppData" / "Local"
+    xdg_state_home = os.environ.get("XDG_STATE_HOME", "")
+    # XDG Base Directory Specification: relative XDG_* paths are invalid and ignored.
+    if xdg_state_home and Path(xdg_state_home).is_absolute():
+        return Path(xdg_state_home)
+    return _home_directory() / ".local" / "state"
 
 
 def _reject_linked_components(path: Path, label: str) -> None:
@@ -154,28 +172,65 @@ def _reject_foreign_owner(path: Path, info: os.stat_result, label: str) -> None:
 
 # Linux's POSIX ACL extended attribute: a 4-byte header, then 8-byte
 # little-endian entries of tag, permission bits and user or group id.
-_ACL_USER, _ACL_GROUP, _ACL_MASK, _ACL_WRITE = 0x02, 0x08, 0x10, 0x02
+_ACL_USER, _ACL_GROUP_OBJ, _ACL_GROUP, _ACL_MASK, _ACL_WRITE = 0x02, 0x04, 0x08, 0x10, 0x02
 
 
-def _acl_lets_others_write(path: Path) -> bool:
-    """Whether a Linux POSIX ACL entry on ``path`` gives write access to a user
-    other than the effective user or root, or to a group other than theirs.
-
-    Other ACL systems (NFSv4, macOS) are not read.
-    """
+def _posix_acl_entries(path: Path) -> list[tuple[int, int, int]] | None:
+    """Parsed ``system.posix_acl_access`` entries on Linux, or None when absent."""
     if sys.platform != "linux":
-        return False
+        return None
     try:
         acl = os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
     except OSError:  # no ACL beyond the mode bits, or no ACL support
+        return None
+    return [struct.unpack_from("<HHI", acl, offset) for offset in range(4, len(acl) - 7, 8)]
+
+
+def _group_mode_writes(
+    info: os.stat_result, acl_entries: list[tuple[int, int, int]] | None
+) -> bool:
+    """Whether the owning group actually has write permission.
+
+    On Linux, when an extended POSIX ACL adds ``ACL_MASK``, ``st_mode``'s
+    ``S_IWGRP`` bit mirrors ``ACL_MASK`` rather than ``ACL_GROUP_OBJ``.
+    An owner-only ACL (e.g. ``setfacl -m u:owner:rwx``) therefore raises
+    ``S_IWGRP`` even when ``group::r-x`` grants no write access.
+    """
+    if not (info.st_mode & stat.S_IWGRP):
         return False
-    entries = [struct.unpack_from("<HHI", acl, offset) for offset in range(4, len(acl) - 7, 8)]
+    if acl_entries is not None:
+        mask = next((perm for tag, perm, _ in acl_entries if tag == _ACL_MASK), None)
+        if mask is not None:
+            group_obj = next((perm for tag, perm, _ in acl_entries if tag == _ACL_GROUP_OBJ), 0)
+            return bool(group_obj & mask & _ACL_WRITE)
+    return True
+
+
+def _acl_lets_others_write(
+    path: Path,
+    *,
+    uids: set[int] | None = None,
+    gids: set[int] | None = None,
+    entries: list[tuple[int, int, int]] | None = None,
+) -> bool:
+    """Whether a Linux POSIX ACL entry on ``path`` gives write access to a user
+    outside ``uids`` (default: effective user and root) or a group outside
+    ``gids`` (default: effective group).
+
+    Other ACL systems (NFSv4, macOS) are not read.
+    """
+    if entries is None:
+        entries = _posix_acl_entries(path)
+    if entries is None:
+        return False
+    allowed_uids = {os.geteuid(), 0} if uids is None else uids
+    allowed_gids = {os.getegid()} if gids is None else gids
     mask = next((perm for tag, perm, _ in entries if tag == _ACL_MASK), _ACL_WRITE)
     return any(
         perm & mask & _ACL_WRITE
         and (
-            (tag == _ACL_USER and who not in {os.geteuid(), 0})
-            or (tag == _ACL_GROUP and who != os.getegid())
+            (tag == _ACL_USER and who not in allowed_uids)
+            or (tag == _ACL_GROUP and who not in allowed_gids)
         )
         for tag, perm, who in entries
     )
@@ -229,15 +284,16 @@ def _reject_shared_writable_ancestors(
         mode = info.st_mode
         if mode & stat.S_ISVTX:
             continue
+        acl_entries = _posix_acl_entries(directory)
         own_group = info.st_gid == os.getegid()
-        if mode & stat.S_IWOTH or (mode & stat.S_IWGRP and not own_group):
+        if mode & stat.S_IWOTH or (_group_mode_writes(info, acl_entries) and not own_group):
             raise ConfigurationError(
                 f"{label} ancestor directory {directory} is writable by other users "
                 f"(mode {stat.S_IMODE(mode):04o}, uid {info.st_uid}, gid {info.st_gid}) "
                 "without the sticky bit, so they could replace the private directory "
                 f"below it; remove their write access, or {move}."
             )
-        if _acl_lets_others_write(directory):
+        if _acl_lets_others_write(directory, entries=acl_entries):
             raise ConfigurationError(
                 f"{label} ancestor directory {directory} has an ACL entry giving other "
                 "users write access, so they could replace the private directory below "
@@ -249,14 +305,31 @@ def _reject_shared_writable_ancestors(
 _warned_ancestors: set[Path] = set()
 
 
+def _owner_only_writable(path: Path, info: os.stat_result) -> bool:
+    """Whether ``path`` is writable only by its owner (including the UPG
+    umask-002 layout where ``st_gid == st_uid``) and root."""
+    if info.st_mode & stat.S_IWOTH:
+        return False
+    acl_entries = _posix_acl_entries(path)
+    if _group_mode_writes(info, acl_entries) and info.st_gid != info.st_uid:
+        return False
+    return not _acl_lets_others_write(
+        path,
+        uids={info.st_uid, os.geteuid(), *_root_uids()},
+        gids={info.st_uid, os.getegid()},
+        entries=acl_entries,
+    )
+
+
 def _project_owner() -> int | None:
     """The other user, not root, who alone may write to the working directory
     and so already controls the code being run."""
     try:
-        cwd = Path.cwd().lstat()
+        cwd_path = Path.cwd()
+        cwd = cwd_path.lstat()
     except OSError:  # deleted, or not readable
         return None
-    if cwd.st_mode & _SHARED or cwd.st_uid in {os.geteuid(), *_root_uids()}:
+    if cwd.st_uid in {os.geteuid(), *_root_uids()} or not _owner_only_writable(cwd_path, cwd):
         return None
     return cwd.st_uid
 
@@ -272,7 +345,7 @@ def _reject_unsafe_ancestors(directories: tuple[Path, ...], label: str, move: st
             info = directory.lstat()
         except FileNotFoundError:
             continue
-        if info.st_uid != owner or info.st_mode & _SHARED:
+        if info.st_uid != owner or not _owner_only_writable(directory, info):
             _reject_shared_writable_ancestors((directory,), label, move)
             continue
         if directory not in _warned_ancestors:

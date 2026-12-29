@@ -3437,3 +3437,21 @@ def test_the_console_script_refuses_an_untrusted_ancestor_in_one_line(
     assert "Traceback" not in err
     assert str(tmp_path) not in sys.path
     assert not (tmp_path / "EXECUTED").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_sticky_cwd_does_not_bypass_pyproject_trust_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Running from a sticky shared directory (like /tmp) must not skip
+    pyproject.toml trust checks: a world-writable file there is refused."""
+    sticky = tmp_path / "shared_tmp"
+    sticky.mkdir()
+    sticky.chmod(0o1777)
+    cfg_file = sticky / "pyproject.toml"
+    cfg_file.write_text('[tool.modulith]\npackage = "evil_pkg"\n', encoding="utf-8")
+    cfg_file.chmod(0o666)
+    monkeypatch.chdir(sticky)
+
+    with pytest.raises(ConfigurationError, match="writable by every user"):
+        load_configuration()

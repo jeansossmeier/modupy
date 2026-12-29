@@ -737,3 +737,67 @@ def test_a_deleted_working_directory_excuses_nobody(
 
     with pytest.raises(ConfigurationError, match=rf"{elsewhere} is owned by uid {_OTHER}"):
         resolve_state_directory("acme.orders", state_dir=elsewhere / "state")
+
+
+@_posix_only
+def test_empty_or_unresolvable_home_raises_configuration_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from modulith.adapters._state_path import default_state_directory
+
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.setenv("HOME", "")
+    with pytest.raises(ConfigurationError, match="HOME is empty"):
+        default_state_directory("acme.orders")
+
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(
+        Path, "home", classmethod(lambda cls: (_ for _ in ()).throw(RuntimeError("no home")))
+    )
+    with pytest.raises(ConfigurationError, match="cannot determine a home directory"):
+        default_state_directory("acme.orders")
+
+
+@_posix_only
+def test_relative_xdg_state_home_is_ignored_per_spec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from modulith.adapters._state_path import _default_state_home
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_STATE_HOME", "relative/state")
+    assert _default_state_home() == tmp_path / ".local" / "state"
+
+
+@_posix_only
+def test_project_owner_accepts_user_private_group_0775(
+    mounted_project: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Root in a container on an Ubuntu/Fedora umask-002 (uid==gid, 0775) mount
+    accepts the project directory with a warning, matching pyproject.toml."""
+    import logging
+    from typing import Any
+
+    import modulith.adapters._state_path as state_path
+
+    state_path._warned_ancestors.clear()
+    real_lstat = Path.lstat
+
+    def fake_lstat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        res = real_lstat(self, *args, **kwargs)
+        if self == mounted_project:
+            return os.stat_result((stat.S_IFDIR | 0o775, *res[1:4], _OTHER, _OTHER, *res[6:]))
+        if self == mounted_project / "state":
+            return os.stat_result((res.st_mode, *res[1:4], 0, 0, *res[6:]))
+        if self in mounted_project.parents:
+            return os.stat_result((stat.S_IFDIR | 0o755, *res[1:4], 0, 0, *res[6:]))
+        return res
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "getegid", lambda: 0)
+
+    with caplog.at_level(logging.WARNING, logger="modulith.adapters._state_path"):
+        resolved = resolve_state_directory("acme.orders", state_dir=mounted_project / "state")
+    assert resolved == mounted_project / "state"
+    assert any(f"owned by uid {_OTHER}" in r.getMessage() for r in caplog.records), caplog.text
