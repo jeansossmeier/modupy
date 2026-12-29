@@ -7,6 +7,10 @@ listens to the first two, runs from another directory, and appears nowhere in
 the application's code. The third event concerns ``orders`` alone, so it must
 never reach the broker.
 
+All three processes bind the same helper to different local lists for
+OrderPlaced. An acknowledgement based on the helper's name alone would
+silently discard the copies for inventory and notifications.
+
 The pods of a generated manifest know nothing about each other, so there every
 event goes to the broker, and still no listener may hear one twice.
 
@@ -58,6 +62,9 @@ _CONTRACTS = """
     @dataclass(frozen=True)
     class Recounted:
         n: int
+
+    async def record_order(event: OrderPlaced, *, destination: list[str]) -> None:
+        destination.append(f"OrderPlaced-{event.n}")
 """
 
 _ORDERS = """
@@ -97,6 +104,13 @@ _LISTENS_TO = """
         seen.append(f"{event}-{{event.n}}")
 """
 
+_RECORD_ORDER = """
+    from functools import partial
+    from shopapp.contracts import record_order
+
+    listener(partial(record_order, destination=seen))
+"""
+
 _SEEN = """
     @router.get("/seen")
     async def get_seen() -> list[str]:
@@ -121,7 +135,13 @@ def _write_app(root: Path, modules: dict[str, str]) -> None:
 
 
 def _listens_to(*events: str) -> str:
-    return "".join(_LISTENS_TO.format(event=event) for event in events) + _SEEN
+    return (
+        "".join(
+            _RECORD_ORDER if event == "OrderPlaced" else _LISTENS_TO.format(event=event)
+            for event in events
+        )
+        + _SEEN
+    )
 
 
 @contextmanager
