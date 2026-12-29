@@ -821,11 +821,14 @@ module worker stamps its module package in a `publisher_module` broker header
 (also on an outbox-routed send), or every package it hosts, comma-separated,
 when several modules share it, less any whose listener failed during a
 `publish()` outside a transaction, so that module's consumer retries it from
-the copy. The header also names, by id, each listener that ran there and that
-other workers may hold as well: a plugin's, which no module owns, or one from a
-file outside its owner's package. A consumer skips the listeners the header
-names and those its modules
-own, so the broker copy reaching the publisher's own worker, or a second
+the copy. If a plugin or a shared file registered listeners that other workers
+may hold too, the header includes `@listeners` and their successful listener
+ids. The marker stays even when every shared listener needs a retry. In this
+case the consumer checks shared registrations by id and local ones by package.
+For example, if orders and billing each register a partial of the same helper,
+the registration in orders does not suppress the one in billing. An older
+header with only packages covers all registrations owned by those packages.
+This way the broker copy reaching the publisher's own worker, or a second
 replica of it, does not run them again. Listeners of other modules run from the
 broker copy, as do all listeners for a message without the header (a publisher
 that hosts no module, or one sent before the header existed). So a process that

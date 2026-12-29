@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 5. If you use the outbox, run `modulith migrate`. On SQLite it adds two indexes.
 6. Update the processes that listen to events before the ones that publish them, and add no field to an event in the same deploy.
 7. If nginx runs on the same host as `modulith run --topology processes`, start modupy with `FORWARDED_ALLOW_IPS=127.0.0.1`.
+8. If multiple modules register the same helper or partials of it, [drain or map old listener ids](MIGRATION_GUIDE.md#partials-of-shared-functions) before upgrading.
 
 ### Added
 
@@ -124,6 +125,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 #### Events that were lost or stuck
 
+- Orders and billing can each register a partial of the same shared function. Delivering to orders no longer silently acknowledges billing's copy. Consumers also recognize older module-only headers when replaying stored events
+- A savepoint opened before the outbox was configured can roll back without its events resurfacing at the next commit. A worker whose claim was taken over can no longer complete the new owner's delivery
+- Database and shared-memory workers keep taking fresh deliveries when retries pile up. Lease renewal accounts for time spent waiting on a SQLite writer, and stopping a shared-memory worker releases claims still being acquired
+- JSON round trips preserve empty dataclasses with class constants, dictionaries that resemble union tags and optional type aliases. Publishing refuses an enum key that would arrive as a different member
+- A bootstrap retry keeps package settings and avoids registering a hook's listener twice. An observer's cancellation no longer hides the original listener failure, and a vetoed event no longer silences subsequent development logs
+- Nested `publish_sync()` calls from `asyncio.to_thread` can make progress with a single default worker. The daemon loop releases its first event, and shutdown reports a store's own timeout
 - **Your own `alembic revision --autogenerate` no longer drops modupy's tables.** It proposed `op.drop_table('event_publications')`, and applying that destroyed every undelivered event. modupy now registers an Alembic plugin that leaves its tables out of the revision, and `modulith migrate` and `modulith doctor` warn when the protection is missing or a revision already drops one
 - **`modulith migrate` leaves your application's own `alembic_version` table alone.** When your revision had the name of one of modupy's, such as `0001_initial`, 0.13.2 moved it to `modulith_alembic_version` and dropped your table
 - Under the process topology, an event whose publisher listens to it as well no longer stops reaching other modules, and a listener in a shared file runs once per event instead of once per worker that imports the file
@@ -159,6 +166,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 #### Proxy and commands
 
+- `modulith verify` checks key precedence, collection semantics, required constructor arguments and the JSON values of enums. Recursive named tuples and aliases can be recorded
+- Ratchet baselines distinguish private imports by their full path. Verification and audit follow three-argument `getattr`, production packages named `tests` and FastAPI dependency aliases
+- `modulith extract` checks that the staged worker registers the module's listeners, applies its manifest settings and has a compatible Python image. The module's verification errors block extraction unless explicitly overridden
 - Requests no longer fail now and then with a 502 from a healthy worker: after a few seconds without traffic, when another request to the module raised, or while the proxy was under heavy load
 - `modulith run` and `dev` with one process per module refuse a configuration that no worker can start with, with the message and the fix `modulith doctor` gives. Every worker crashed six times instead, behind a proxy that answered 502
 - A request that is cut off in the middle, because its worker died or because a reload or a shutdown did not wait any longer, is one WARNING that names the request and the module, instead of up to 120 lines of traceback. The client's connection still breaks off, so it cannot take the part it has for the whole

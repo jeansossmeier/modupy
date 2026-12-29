@@ -160,6 +160,11 @@ you move the import, rename its file or reorder its names. Add to your CI:
 - run: modulith verify --mode=ratchet
 ```
 
+Version 3 of the baseline includes the path to each private import, so
+`orders._payments.load` and `orders._customers.load` count separately.
+Version 2 baselines still load. Review any new violations before updating
+the baseline, and upgrade CI before committing a version 3 file.
+
 Now boundaries are enforced **going forward**: any new error-level violation
 fails the build (add `--fail-on-warnings` to fail on warnings too). Existing
 violations are tracked but don't block you.
@@ -426,6 +431,13 @@ once with `modulith events --update-schemas` and commit
 that a saved one could not survive. `modulith outbox log <order id>` shows what
 happened to one order, and `modulith doctor` says before a deploy whether the
 outbox can work.
+
+If you already record schemas, run `modulith verify` on the unchanged
+application after upgrading. Review the diff from
+`modulith events --update-schemas` before changing event types. Version 2
+records still load, but cannot tell you the original order of untagged
+union members or distinguish a set from a list. Upgrade CI before
+committing the new version 3 record.
 
 Now `publish()` calls inside a transaction are atomically persisted.
 A crash after the commit does not lose the event. Rolled-back transactions
@@ -826,6 +838,8 @@ It happens for:
   (`class Premium(Plan): pass` in a `Plan` field). Add `@dataclass(frozen=True)` to it
 - a `dict` with two keys that become one, such as `"07"` and `"7"` in a `dict[int, X]`,
   or a `date` and its text
+- an enum key that the reader would turn into a different member because
+  both use the same JSON key, such as `1` and `"1"`
 - an event class whose constructor does not take its stored fields, such as a
   pydantic model that only accepts aliases (set `populate_by_name=True`)
 - an event that nests lists and dicts more than 200 deep
@@ -896,13 +910,42 @@ decoding; if your application calls `JsonEventSerializer()` without
 `allowed_event_types`, stored classes must also be a `@dataclass` or marked
 `@event` (remove `allowed_event_types={event_type}` above to check that too).
 
+### Dictionaries containing union tags
+
+An audit event may copy the exact JSON of a tagged union. When the copy
+matches the tag of a parameterized dictionary such as `dict[str, Any]`,
+new writers add an outer tag so the reader can preserve the copied one.
+Upgrade readers first. For data already stored without that extra tag,
+the original intent cannot be recovered. A parameterized dictionary
+reads a matching tag as a union value. A bare `dict` preserves the raw
+dictionary. Keep the original union annotation until old messages have
+drained if you are narrowing a union to a bare dictionary.
+
+### Partials of shared functions
+
+If `shop.orders` calls `listener(partial(notify, ...))` for a function
+defined in `shop.shared`, new outbox rows name
+`shop.orders:shop.shared.notify`. The same applies to registering the
+imported function directly, and to partials of a function in orders itself.
+A worker with one matching binding can still deliver rows saved as
+`shop.shared.notify` unless another current listener owns that id.
+
+If several modules bind the same function, the old id cannot identify
+the intended binding across workers. Drain those rows before upgrading.
+If they all belong to one module, you can instead map the old id in
+every worker while the rows drain.
+
+```toml
+[tool.modulith.outbox_options.renamed_listeners]
+"shop.shared.notify" = "shop.orders:shop.shared.notify"
+```
+
 ### From a release before 0.11.0: sync bound-method listener ids
 
 A sync `def` method registered as a bound method (`listener(Service().on_order)`)
 has the same stored outbox listener id as an `async def` method:
 `<module package>:<class module>.<ClassName>.<method>`. Before 0.11.0, the
-`<module package>:` prefix was missing. Plain functions, callable instances and
-`functools.partial` keep their ids.
+`<module package>:` prefix was missing. That change affected only bound methods.
 
 An outbox row stored under the old, unprefixed id no longer matches any
 listener after the upgrade. Deploy the new version with a line that maps each

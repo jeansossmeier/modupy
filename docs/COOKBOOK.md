@@ -1603,8 +1603,11 @@ class MyConsumer:
 Without `subscriber_groups`, a worker that hosts one module keeps the events it
 listens to itself in memory and names them in a WARNING. Mark one `@externalized`
 to send it all the same; without the check above its listeners there then run
-twice. A listener that several workers hold, from a plugin or from a file that
-modules share, runs once in each of them when `deliver` works as above.
+twice. This example assumes all registrations belong to a single module per
+worker. If workers share listeners or host multiple modules, preserve the
+whole header, including the `@listeners` marker and listener ids, and apply
+the [per-listener rules](ARCHITECTURE.md#81-externalization-and-target-resolution).
+Filtering only by package can repeat shared work or skip a retry.
 
 The complete extension contract — all 13 hookspecs and 5 protocols — is in
 [ARCHITECTURE.md §5](ARCHITECTURE.md#5-the-plugin-contract) and

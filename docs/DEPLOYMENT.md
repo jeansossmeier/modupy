@@ -547,14 +547,21 @@ file with it. The command prints each breaking change it accepts.
 ### Reference: outbox details
 
 **Stored listener ids.** Each outbox row names its listener. A plain function
-is stored as `module.function`. A callable instance registered from an
+registered where it is defined is stored as `module.function`. A callable instance registered from an
 application module is stored as `<module package>:<class module>.<ClassName>`,
 for example `myapp.orders:myapp.shared.Notifier`, and a bound method as
 `<module package>:<class module>.<ClassName>.<method>`, so one class used by
-two modules is delivered per module. A `functools.partial` is named by the
-function it wraps (nested partials unwrapped), so the id is the same in every
-process; two partials of one function share an id, and publishing to them is
-refused with a `ConfigurationError`.
+two modules is delivered per module.
+
+A module registering an imported function or a `functools.partial` gets its
+own prefix, for example `myapp.orders:myapp.shared.notify`. For partials
+the function name comes from the wrapped function. If a shared file binds
+the partial, its file module supplies the prefix, so the id stays the same
+regardless of which application module imports that file first. Two partials
+of one function registered in orders still share an id. Give each a named
+wrapper or publishing to them raises `ConfigurationError`. See the
+[upgrade instructions](../MIGRATION_GUIDE.md#partials-of-shared-functions)
+for rows saved under older ids.
 
 **Event loops.** Call `outbox.start()` in the server's lifespan. The retry loop
 and every delivery then share the server's event loop. Without that call the
@@ -2455,7 +2462,8 @@ exits without a shutdown. On Windows it keeps running until it is killed.
 
 4. **Extract microservice** — `modulith extract <module>` scaffolds a standalone service
    - Copies the module, its contracts and every package-level helper module they import, transitively, into `--output` (default `<module>-service/`) and generates a `pyproject.toml`, `Dockerfile`, `README.md`, and `.env.example` to run it against `modulith._worker:create_app`
-   - Blocked (exit 1) by the module's own outbound boundary violations, tables it shares with another module, or a runtime import of another declared module from any copied file — `--force` overrides only these three and records what it overrode in the generated README; a non-empty `--output` directory is never overridable
+   - The module's verification errors, shared tables and runtime imports of another declared module from any copied file block extraction. `--force` can override these three checks and records the exceptions in the generated README. The output directory must still be empty
+   - The staged worker uses the generated settings and loads only plugins covered by the service dependencies. It checks registrations without opening broker transports. If a listener disappears, import it from the module itself so it can register without a sibling. Even with `--force`, a missing registration or failed manifest check stops extraction
    - Before publishing, imports the extracted module, its contracts module and its `_manifest` (as a worker does, tolerating only an absent contracts module or manifest) in a subprocess from the staged tree, and exits 1 naming the failing import if that fails, or if the import loads first-party code from the source tree outside the extracted copy (reachable through `PYTHONPATH` or an editable install), so the service's third-party dependencies must be installed where you run `extract`
    - Warns on stderr, and lists under "Extraction notes" in the generated README, each third-party distribution that import loaded but the generated dependencies and chosen extras do not cover; what a covered distribution's own code imports, such as an optional import inside it, is left out. The warning never fails the extraction
    - Warns the same way about each installed modupy plugin (an entry point in the `modulith` group) those dependencies do not install, such as one your application registers itself: its hooks, event routing and tracing included, do not run in the service until you add it there
@@ -2476,7 +2484,8 @@ This path is why modupy exists: **every module is a potential microservice, but 
 - **Package initializers.** The output's initializers are empty, so `extract` refuses an `__init__.py` it would rewrite (the app's root, its dotted ancestors, a helper's parents) when it holds anything but a docstring, `pass` or a `from __future__ import ...` line, which is inert once the file is empty. Any other statement (`__version__ = ...`, logging setup, an import) exits 1 naming the file, and `--force` does not override it; move that behavior into the module or an explicit startup hook.
 - **First-party code in the import check.** First-party code is anything under the directory that holds the app's top-level package. Modules under the interpreter's prefixes, standard library, site-packages, `DLLs` (Windows extension modules) and `src` (pip VCS checkouts) directories are exempt, except that a directory containing that source tree exempts nothing: a virtualenv inside the project stays exempt, and a project inside a virtualenv is still checked (on Windows, `site.getsitepackages()` lists the virtualenv root itself). A package beside the app, such as a sibling library of the same repository, is exempt when its installed distribution is named in the source project's `[project].dependencies`: the extracted service installs it instead of copying it. Otherwise the refusal tells you to move that code into the module or a helper, or declare it as a dependency. On Windows, paths compare case-insensitively.
 - **Installed copies.** `extract` prints `source package: <directory>` first, so you see which copy it reads, and warns on stderr when that directory lies in the interpreter's site-packages or user site: it then copies the installed version, not your working tree. When the app resolves to an installed copy in the interpreter's site-packages or user site (a plain or `--user` `pip install`), only the app's own top-level package counts as first-party there, and other installed distributions stay exempt. A directory the app was installed into with `pip install --target` or `--prefix` and reached through `PYTHONPATH`, a `.pth` file or any other `sys.path` entry is not one of the interpreter's library directories, so everything in it counts as first-party: `extract` reports the app's dependencies installed there and exits 1.
-- **The generated `pyproject.toml`.** Dependencies come from the source project's `[project].dependencies` only. Every requirement except `modupy` is copied; a requirement counts as `modupy` by its normalized name, so `Modupy[otel]>=0.10` is replaced by one pinned `modupy[...]` requirement that keeps its extras, while `modupy-extras` and `modupy_tools` are copied. When the source's `[project].dynamic` lists `dependencies`, or it has a `[tool.poetry]` table, nothing from there is read: `extract` says so under "Extraction notes" in the generated README, and you add those dependencies by hand. `verify_disabled_rules` is carried: when the source sets `[tool.modulith.verify] disabled_rules` to a non-empty list, the generated file has the same table; when it is unset or empty, the file has none. `requires-python` is copied too, and the generated `Dockerfile` uses its lower bound (3.11 at least); without one, both name the Python version `extract` runs on.
+- **The generated `pyproject.toml`.** Dependencies come from the source project's `[project].dependencies` only. The service keeps every requirement except `modupy`, identified by normalized name. For example, `Modupy[otel]>=0.10` becomes a pinned `modupy[...]` requirement that keeps its extras, while `modupy-extras` and `modupy_tools` are copied. Dynamic dependencies and `[tool.poetry]` dependencies need to be added by hand. The generated README lists these under "Extraction notes". The service preserves a nonempty `[tool.modulith.verify] disabled_rules` list.
+- **Python image.** The service keeps the source project's `requires-python`. The Dockerfile takes exclusions and upper bounds into account, so `>=3.11,!=3.11.*` selects Python 3.12. Extraction stops if no supported Python version fits. Without a requirement, the service uses the interpreter running `extract`.
 - **`--force`.** `--force` never overrides the import check, so a module-level import of another declared module fails even when forced; only a deferred one (inside a function) can be forced through.
 
 ---

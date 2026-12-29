@@ -343,11 +343,14 @@ topology each worker builds one from a `ConsumerSpec` (via the factory
 registered by `modulith_register_consumers`) and only start()/stop()s it — the
 consumer owns its own poll/claim/ack loop and dispatches to the local bus.
 Delivery is at-least-once, so the listeners it feeds must be idempotent.
-An event sent to the broker also reaches the group of the module that published
-it, whose listeners already ran in the publishing process. So a consumer
-acknowledges, without delivering it, a message whose `publisher_module` header,
-a comma-separated list, holds its own module package
-(`<MODULITH_APP_PACKAGE>.<spec.module_name>`). It delivers one without the header.
+An event sent to the broker also reaches the modules that published it.
+The comma-separated `publisher_module` header records work already done.
+With only package names, skip each named module's listeners, including
+listeners it registered from shared files. When the list contains
+`@listeners`, skip module-local registrations by package and shared
+registrations by the listener ids in the list. Older mixed lists of
+package and listener names use this same rule. Run all listeners if the
+header is absent. Acknowledge once the remaining listeners succeed.
 
 **`HealthAwareConsumer`** — optional capability layered on `Consumer`:
 ```
@@ -412,8 +415,8 @@ Applications adopting the process-per-module topology (Part IX) use a fifth name
 **`@externalized`** — marks an event as *externalized*: always routed to the
 configured broker, even when nothing outside the publishing process is known to
 consume it. The publishing module's own listeners run once, in the
-publishing process: the broker copy names that module in a `publisher_module`
-header, and consumers skip its listeners.
+publishing process. The broker copy identifies those deliveries in the
+`publisher_module` header described under `Consumer` above.
 `@externalized(target="scheme:destination")` overrides the destination per event; a subclass inherits it unless it names its own. Single-process applications never need it — the four
 names above are the complete single-process API. See [§9.2](#92-the-worker-pattern).
 
