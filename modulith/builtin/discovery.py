@@ -14,7 +14,6 @@ hook implementation.
 
 from __future__ import annotations
 
-import ast
 import importlib
 import importlib.util
 import logging
@@ -23,6 +22,7 @@ from pathlib import Path
 from types import ModuleType, TracebackType
 
 from modulith import ConfigurationError, ModuleInfo, hookimpl
+from modulith.builtin._source import holds_tests
 from modulith.config import _find_pyproject
 from modulith.discovery import _project_package_dir
 
@@ -123,43 +123,6 @@ def import_application_package(app_package: str) -> ModuleType:
     return root
 
 
-def _is_test_code(directory: Path) -> bool:
-    """Whether the subpackage at ``directory`` is the application's test suite.
-
-    One called ``tests`` that also holds what a module has, a manifest or outside
-    pytest's own files a ``@listener`` or an ``APIRouter``, stays a module: skipped,
-    its listeners would never run.
-    """
-    if directory.name not in ("tests", "test"):
-        return False
-    from modulith.builtin._source import _TEST_FILE, _parse_source, holds_tests, source_files
-
-    if not holds_tests(directory):
-        return False
-    for path in source_files(directory, tests=True).files:
-        if path.name == "_manifest.py":
-            return False
-        if _TEST_FILE.fullmatch(path.name):
-            continue
-        try:
-            body = _parse_source(path).body
-        except (OSError, SyntaxError):
-            continue
-        for node in body:
-            used = (
-                node.decorator_list
-                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-                else [node.value]
-                if isinstance(node, ast.Assign | ast.AnnAssign) and isinstance(node.value, ast.Call)
-                else []
-            )
-            for call in used:
-                name = ast.unparse(call.func if isinstance(call, ast.Call) else call)
-                if name.rpartition(".")[2] in ("listener", "APIRouter"):
-                    return False
-    return True
-
-
 def _packages_here() -> str:
     """The packages beside the project's pyproject.toml, for someone who named another."""
     pyproject = _find_pyproject()
@@ -220,7 +183,7 @@ def modulith_discover_modules(app_package: str) -> list[ModuleInfo]:
         if not is_pkg:
             continue
         # Test code is no module either, and importing it could run fixtures.
-        if any(_is_test_code(Path(entry, name)) for entry in root.__path__):
+        if any(holds_tests(Path(entry, name)) for entry in root.__path__):
             continue
 
         package_name = f"{app_package}.{name}"

@@ -336,7 +336,7 @@ def test_baseline_roundtrip(tmp_path: Path) -> None:
 
     # A version tells the format apart from the list earlier versions wrote.
     data = json.loads(path.read_text())
-    assert data["version"] == 2
+    assert data["version"] == 3
     assert isinstance(data["violations"], list)
 
 

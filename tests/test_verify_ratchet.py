@@ -211,6 +211,36 @@ def test_new_coupling_is_reported_alone(
     assert "1 error(s), 0 warning(s)" in result.output
 
 
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "version-2"])
+def test_private_imports_with_the_same_name_have_distinct_allowances(
+    edit, tmp_path: Path, legacy: bool
+) -> None:
+    first = "from ..orders._customer import load\n"
+    second = "from ..orders._payments import load as pay\n"
+    edit({"payments/service.py": first})
+    assert _verify("--update-baseline").exit_code == 0
+    path = tmp_path / ".modulith-baseline.json"
+    baseline = json.loads(path.read_text())
+    (entry,) = [v for v in baseline["violations"] if v["rule"] == "no-internal-imports"]
+    if legacy:
+        baseline["version"] = 2
+        entry["subject"] = "orders.load"
+        path.write_text(json.dumps(baseline))
+    else:
+        assert entry["subject"] == "orders._customer.load"
+    assert _verify("--mode=ratchet").exit_code == 0
+    edit({"payments/service.py": first + first})
+    assert _verify("--mode=ratchet").exit_code == 0
+
+    edit({"payments/service.py": first + second})
+    result = _verify("--mode=ratchet")
+
+    assert result.exit_code == 1, result.output
+    assert "1 error(s), 0 warning(s)" in result.output
+    assert "fakeapp.orders._payments" in result.output
+    assert "fakeapp.orders._customer" not in result.output
+
+
 def test_a_new_edge_inside_a_known_cycle_is_named(edit) -> None:
     _verify("--update-baseline")
     edit({"a/api.py": "import fakeapp.c\n"})
@@ -302,7 +332,7 @@ def test_a_rewritten_list_baseline_holds_everything(edit, tmp_path: Path) -> Non
     edit({"b/uses.py": "from fakeapp import orders\nprint(orders._orders)\n"})
     result = _verify("--mode=ratchet")
 
-    assert json.loads(path.read_text())["version"] == 2
+    assert json.loads(path.read_text())["version"] == 3
     assert result.exit_code == 1, result.output
     assert "b uses 'fakeapp.orders._orders'" in result.output
     assert "1 error(s)" in result.output
@@ -349,7 +379,7 @@ def test_a_baseline_without_a_mode_that_reads_it_draws_a_warning(edit) -> None:
 
 
 def test_a_baseline_from_a_newer_version_says_so(edit, tmp_path: Path) -> None:
-    (tmp_path / ".modulith-baseline.json").write_text('{"version": 3, "violations": []}')
+    (tmp_path / ".modulith-baseline.json").write_text('{"version": 4, "violations": []}')
 
     result = _verify("--mode=ratchet")
 

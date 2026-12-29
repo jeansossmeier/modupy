@@ -36,6 +36,7 @@ from .builtin._source import (
     SourceListing,
     SourceReader,
     _file_package,
+    holds_tests,
     shared_scan,
     source_files,
 )
@@ -51,13 +52,8 @@ from .types import ModuleInfo
 # subpackage names, as for ``modulith verify``; ``source_files`` recognizes a
 # virtualenv and a pytest suite there by what they hold.
 #
-# The contents of ``tests``/``test`` are real source, they are just not module
-# candidates. Left in, a ``tests/`` directory becomes a proposed module and
-# every ``from myapp.orders import ...`` inside it is reported as a
-# cross-module import that would become a boundary violation — pure noise that
-# also drags the readiness score down, because reaching across module
-# boundaries is precisely what test code is allowed to do.
-_PROJECT_SKIP_DIRS = frozenset({"tests", "test", "venv", "build", "dist"})
+# A package named tests or test can itself be an application module.
+_PROJECT_SKIP_DIRS = frozenset({"venv", "build", "dist"})
 
 # Function-name prefixes that suggest an event-handler shape.
 _LISTENER_PREFIXES = ("on_", "handle_", "process_")
@@ -169,7 +165,10 @@ def _is_package(directory: Path) -> bool:
 
 def _source_files(root: Path) -> SourceListing:
     """The files of the application at *root*, those that only surround it left out."""
-    return source_files(root, top_skip=() if _is_package(root) else _PROJECT_SKIP_DIRS)
+    if _is_package(root):
+        return source_files(root)
+    loose_tests = {name for name in ("test", "tests") if not _is_package(root / name)}
+    return source_files(root, top_skip=_PROJECT_SKIP_DIRS | loose_tests)
 
 
 def find_audit_root(path: Path) -> Path:
@@ -221,7 +220,14 @@ def _is_application_dir(child: Path) -> bool:
         return (
             child.is_dir()
             and not child.name.startswith(".")
-            and child.name not in NON_APPLICATION_DIRS
+            and (
+                child.name not in NON_APPLICATION_DIRS
+                or (
+                    child.name in ("test", "tests")
+                    and _is_package(child)
+                    and not holds_tests(child)
+                )
+            )
             and not child.name.endswith(".egg-info")
             and not (child / "pyvenv.cfg").exists()
             and bool(_source_files(child).files)
@@ -280,7 +286,9 @@ def audit_codebase(
         (root_files if module is None else proposed[module]).append(file.path)
 
     crossing = _find_cross_module_imports(root, package, files, set(proposed), contracts_module)
-    cross = [(*pair, len(found), found[0].source_file) for pair, found in crossing.items()]
+    cross = [
+        (*pair, len(found), found[0].statement.source_file) for pair, found in crossing.items()
+    ]
     cross.sort(key=lambda edge: (-edge[2], edge[0], edge[1]))
     with shared_scan(reader):
         flagged = _count_flagged(root, package, crossing, set(proposed), contracts_module)
@@ -363,23 +371,34 @@ def _find_unresolved_packages(
     return sorted(heads & nested)
 
 
+@dataclass
+class _Crossing:
+    """An import and the uses of its module object, counted once together."""
+
+    statement: ImportRecord
+    uses: list[ImportRecord] = field(default_factory=list)
+
+
+_Crossings = dict[tuple[str, str], list[_Crossing]]
+
+
 def _find_cross_module_imports(
     root: Path,
     package: str,
     files: list[SourceFile],
     module_names: set[str],
     contracts_module: str = CONTRACTS_MODULE,
-) -> dict[tuple[str, str], list[ImportRecord]]:
+) -> _Crossings:
     """The imports that cross proposed module boundaries, by source and target.
 
-    Files directly under the root are left out: they are no module. So is a use
-    of a module that an import of the file names already. The conventional
+    Files directly under the root are left out: they are no module. A use of
+    a module the file already imports belongs to that crossing. The conventional
     contracts module is the sanctioned shared dependency that survives a process
     split — importing it is the prescribed pattern, so it must not count as
     coupling (mirrors the verifier's rule-4 exemption and the doctor readiness
     metric).
     """
-    crossing: dict[tuple[str, str], list[ImportRecord]] = defaultdict(list)
+    crossing: _Crossings = defaultdict(list)
     root_is_package = _is_package(root)
 
     def module(dotted: str) -> str | None:
@@ -389,19 +408,35 @@ def _find_cross_module_imports(
         source = _module_of(root, file.path)
         if source is None:
             continue
-        for record in file.imports:
+        bindings: dict[tuple[str, str | None], _Crossing] = {}
+        # Resolve imports before their uses, then parent modules before their
+        # children, even for an alias assigned below a function that uses it.
+        for record in sorted(file.imports, key=lambda r: r.via.count(".") if r.via else -1):
             target = module(record.target_module)
             if target is None or target in (source, contracts_module):
                 continue
-            if record.via is None or module(record.via) != target:
-                crossing[source, target].append(record)
+            if record.via is not None and module(record.via) == target:
+                group = bindings.get((record.via, record.module_alias)) or bindings.get(
+                    (record.via, None)
+                )
+                if group is None:
+                    continue
+                group.uses.append(record)
+            else:
+                group = _Crossing(record)
+                crossing[source, target].append(group)
+            if record.module_alias is not None:
+                bindings[record.target_module, record.module_alias] = group
+            # An assignment alias or a use through the root package can have
+            # a different spelling from the import that already names it.
+            bindings.setdefault((record.target_module, None), group)
     return crossing
 
 
 def _count_flagged(
     root: Path,
     package: str,
-    crossing: dict[tuple[str, str], list[ImportRecord]],
+    crossing: _Crossings,
     module_names: set[str],
     contracts_module: str,
 ) -> dict[tuple[str, str], int]:
@@ -411,15 +446,16 @@ def _count_flagged(
     if not _is_package(root):  # its packages are importable by their own names too
         everything += [ModuleInfo(name, name) for name in module_names]
 
-    def is_flagged(source: ModuleInfo, record: ImportRecord) -> bool:
+    def is_flagged(source: ModuleInfo, group: _Crossing) -> bool:
+        records = [group.statement, *group.uses]
         return bool(
-            _check_no_internal_imports(source, [record], everything)
-            or _check_uses_contracts_module(source, [record], everything, contracts_module)
+            _check_no_internal_imports(source, records, everything)
+            or _check_uses_contracts_module(source, records, everything, contracts_module)
         )
 
     return {
-        (source, target): sum(is_flagged(modules[source], record) for record in records)
-        for (source, target), records in crossing.items()
+        (source, target): sum(is_flagged(modules[source], group) for group in groups)
+        for (source, target), groups in crossing.items()
     }
 
 

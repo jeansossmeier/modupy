@@ -458,6 +458,9 @@ def _check_no_internal_imports(
         if not record.newly_seen:
             names[record.source_file, owner.name] += _underscored(record)
     for record, owner in crossings:
+        # A name alone cannot distinguish orders._customer.load from
+        # orders._payments.load. Keep the path relative to the owning module.
+        target = owner.name + record.target_module[len(owner.package) :]
         if record.via is not None:
             for name in record.imported_names:
                 if is_private(name):
@@ -468,7 +471,7 @@ def _check_no_internal_imports(
                             rule="no-internal-imports",
                             message=_private_access(module, owner, f"uses {path!r}"),
                             advice=_public_alternative(owner),
-                            subjects=[f"{owner.name}.{name}"],
+                            subjects=[f"{target}.{name}"],
                             location=f"{record.location}:{record.line}",
                             known=False,
                         )
@@ -485,9 +488,7 @@ def _check_no_internal_imports(
                     rule="no-internal-imports",
                     message=_private_access(module, owner, f"imports {record.target_module!r}"),
                     advice=_public_alternative(owner),
-                    subjects=[
-                        f"{owner.name}.{name}" for name in record.imported_names or segments[-1:]
-                    ],
+                    subjects=[f"{target}.{name}" for name in record.imported_names] or [target],
                     location=f"{record.location}:{record.line}",
                     known=not record.newly_seen,
                 )
@@ -514,7 +515,7 @@ def _check_no_internal_imports(
                             sorted(names[record.source_file, owner.name]),
                             itertools.combinations,
                         ),
-                        subjects=[f"{owner.name}.{name}"],
+                        subjects=[f"{target}.{name}"],
                         location=f"{record.location}:{line}",
                     )
                 )
@@ -584,14 +585,17 @@ def _check_uses_contracts_module(
             )
             continue
         file = files.get(record.source_file) or SourceFile(record.source_file, "", "")
-        # 0.13.2 took a name that only dead code loads for one used at runtime.
-        types = [
-            (name, line, not record.newly_seen and local not in file.dead_names)
-            for name, local, line in zip(
-                record.imported_names, record.local_names, record.name_lines, strict=True
-            )
-            if name[:1].isupper() and not _runs(file, record, name, local)
-        ]
+        types = []
+        for name, local, line in zip(
+            record.imported_names, record.local_names, record.name_lines, strict=True
+        ):
+            if not name[:1].isupper():
+                continue
+            runs = _runs(file, record, name, local)
+            if not runs:
+                # Earlier versions counted dead code and **options as runtime uses.
+                known = runs is False and not record.newly_seen and local not in file.dead_names
+                types.append((name, line, known))
         statements.append((owner, record, types))
         names[record.source_file, owner.name] += [name for name, _line, known in types if known]
 
@@ -623,8 +627,8 @@ def _check_uses_contracts_module(
     return violations
 
 
-def _runs(file: SourceFile, record: ImportRecord, name: str, local: str) -> bool:
-    """Whether running *file* uses the class *name* that *record* binds to *local*."""
+def _runs(file: SourceFile, record: ImportRecord, name: str, local: str) -> bool | None:
+    """Whether *file* uses the class at runtime, None for a newly checked **options use."""
     used = local if record.via is None else f"{record.target_module}.{name}"
     if used in file.runtime_names:
         return True
@@ -632,7 +636,9 @@ def _runs(file: SourceFile, record: ImportRecord, name: str, local: str) -> bool
         return False
     with shared_scan() as reader:
         called = called_names(file, reader)
-    return called is None or local in called
+    if called is None or local in called.runtime:
+        return True
+    return None if local in called.unpacked else False
 
 
 def _check_declared_dependencies(
@@ -1386,6 +1392,9 @@ class Baseline(dict[BaselineEntry, int]):
     # coupled to, nor hold what the versions that wrote it did not detect.
     list_format = False
 
+    # Version 2 kept only the owner and final name of each private import.
+    unqualified_private = False
+
 
 class BaselineComparison(NamedTuple):
     """The current violations against a baseline."""
@@ -1415,14 +1424,14 @@ def _message_hash(message: str) -> str:
     return hashlib.sha256(message.encode("utf-8")).hexdigest()[:8]
 
 
-_BASELINE_VERSION = 2
+_BASELINE_VERSION = 3
 
 
 def load_baseline(path: Path) -> Baseline:
     """Read the baseline file; return grandfathered violations with counts.
 
-    Both formats are read: the current object with a ``version``, and the list
-    earlier versions wrote. List entries without a ``count`` read as an
+    Both versioned objects and earlier lists are read.
+    List entries without a ``count`` read as an
     allowance of exactly one, their ``file:line`` locations are normalized,
     and duplicate entries accumulate.
 
@@ -1442,6 +1451,7 @@ def load_baseline(path: Path) -> Baseline:
     items = data
     if isinstance(data, dict):
         version = data.get("version")
+        baseline.unqualified_private = version == 2
         if isinstance(version, int) and version > _BASELINE_VERSION:
             raise ConfigurationError(
                 f"baseline file {path} has format version {version}, written by a newer "
@@ -1500,6 +1510,7 @@ def compare_with_baseline(
     is always new to it: the committed record it breaks is the younger file.
     """
     list_format = isinstance(baseline, Baseline) and baseline.list_format
+    unqualified_private = isinstance(baseline, Baseline) and baseline.unqualified_private
     recorded: dict[tuple[str, str, str], list[BaselineEntry]] = defaultdict(list)
     for entry in baseline:
         recorded[entry.rule, entry.module, entry.message_hash or entry.subject].append(entry)
@@ -1516,13 +1527,25 @@ def compare_with_baseline(
             for module, text in pairs
         ]
 
+    def recorded_key(key: tuple[str, str, str]) -> tuple[str, str, str]:
+        rule, module, subject = key
+        if unqualified_private and rule == "no-internal-imports" and key not in recorded:
+            return rule, module, f"{subject.partition('.')[0]}.{subject.rpartition('.')[2]}"
+        return key
+
     def admitted(index: int, key: tuple[str, str, str]) -> bool:
         violation = violations[index]
         place: Hashable = index
-        allowance = sum(baseline[entry] for entry in recorded.get(key, ()))
         if isinstance(violation, _Finding):
             place = _normalize_location(violation.location)
+            if unqualified_private and violation.rule == "no-internal-imports":
+                # One old allowance covers repeated uses of one full path in
+                # the file. A second path with the same final name is new.
+                place = (place, key[2])
+                key = recorded_key(key)
             allowance = len(recorded.get(key, ()))
+        else:
+            allowance = sum(baseline[entry] for entry in recorded.get(key, ()))
         if place not in taken[key] and len(taken[key]) >= allowance:
             return False
         taken[key].add(place)
@@ -1533,7 +1556,9 @@ def compare_with_baseline(
     def moved(index: int) -> bool:
         file = _normalize_location(violations[index].location)
         return not any(
-            entry.location == file for key in candidates[index] for entry in recorded.get(key, ())
+            entry.location == file
+            for key in candidates[index]
+            for entry in recorded.get(recorded_key(key), ())
         )
 
     reported: dict[int, Violation] = {}

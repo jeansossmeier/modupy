@@ -80,6 +80,24 @@ def test_left_out_test_suites_are_named(project) -> None:
     assert "(3 modules, 3 files; not checked: fakeapp/payments/tests)" in result.stdout
 
 
+def test_a_tests_module_with_a_manifest_is_checked_even_with_pytest_files(project) -> None:
+    result = project(
+        {
+            "tests/__init__.py": REACHES_IN,
+            "tests/_manifest.py": (
+                "from modulith import declare_module\ndeclare_module(declared_dependencies=())\n"
+            ),
+            "tests/test_runs.py": "",
+        }
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "no-internal-imports" in result.stdout
+    assert "undeclared-dependency" in result.stdout
+    assert "fakeapp/tests/__init__.py:1" in result.stdout
+    assert "not checked: fakeapp/tests" not in result.stdout
+
+
 def test_a_module_called_tests_that_holds_no_test_is_checked(project) -> None:
     result = project({"tests/__init__.py": "", "tests/catalogue.py": REACHES_IN})
 

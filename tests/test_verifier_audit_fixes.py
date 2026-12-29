@@ -147,6 +147,65 @@ def test_audit_skips_a_tests_package_in_the_application(tmp_path: Path, name: st
     assert result.cross_module_imports == []
 
 
+@pytest.mark.parametrize("package_root", [True, False])
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("_manifest.py", ""),
+        ("api.py", "from fastapi import APIRouter\nrouter = APIRouter()\n"),
+        ("handlers.py", "@listener\ndef on_run(event): ...\n"),
+    ],
+)
+def test_audit_includes_a_production_tests_package(
+    tmp_path: Path, path: str, source: str, package_root: bool
+) -> None:
+    from modulith.audit import find_audit_root
+
+    root = tmp_path / "shop"
+    if package_root:
+        _write(root, "__init__.py", "")
+    _write(root, "orders/__init__.py", "_store = {}\n")
+    _write(root, "tests/__init__.py", "from ..orders import _store\n")
+    _write(root, "tests/test_runs.py", "")
+    _write(root, f"tests/{path}", source)
+
+    assert find_audit_root(root) == root
+    result = audit_codebase(root)
+
+    assert set(result.proposed_modules) == {"orders", "tests"}
+    assert result.flagged_imports == {("tests", "orders"): 1}
+
+
+@pytest.mark.parametrize(
+    "registration",
+    [
+        "from modulith import listener as on\n@on\nasync def handle(event: object): ...\n",
+        "from fastapi import APIRouter as Router\nrouter = Router()\n",
+    ],
+)
+def test_production_tests_package_with_aliased_registration(
+    make_fake_app, tmp_path: Path, registration: str
+) -> None:
+    from modulith.builtin.discovery import modulith_discover_modules
+
+    pkg = make_fake_app(
+        {"orders": "_store = {}\n", "tests": "from ..orders import _store\n" + registration},
+        extra_files={
+            "tests/test_business.py": "from ..orders import _store\n",
+            "tests/conftest.py": "from ..orders import _store\n",
+            "tests/unit/handler_test.py": "from ...orders import _store\n",
+        },
+    )
+
+    modules = modulith_discover_modules(pkg)
+    assert [m.name for m in modules] == ["orders", "tests"]
+    violations = verifier.modulith_verify_module(modules[1], modules)
+    assert [(v.rule, v.location) for v in violations] == [
+        ("no-internal-imports", "fakeapp/tests/__init__.py:1")
+    ]
+    assert audit_codebase(tmp_path / pkg).flagged_imports == {("tests", "orders"): 1}
+
+
 def test_audit_cli_warns_when_only_root_files_were_found(tmp_path: Path) -> None:
     """Root files are in no module, so a package of loose files is one module
     candidate itself; the CLI says why the score is withheld."""
@@ -906,6 +965,73 @@ def test_a_module_alias_or_getattr_reaches_the_module(make_fake_app) -> None:
     ]
 
 
+def test_getattr_with_a_default_reaches_a_sibling_and_follows_aliases(make_fake_app) -> None:
+    found = _verify_orders(
+        make_fake_app,
+        """
+        import fakeapp
+        stock = getattr(fakeapp, "inventory", None)
+        value = stock._cache
+        """,
+        deny_all=True,
+    )
+
+    assert found == [("no-internal-imports", "4"), ("undeclared-dependency", "3")]
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_getattr_follows_a_module_default_only_for_a_missing_attribute(
+    make_fake_app, present: bool
+) -> None:
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        import fakeapp
+        from fakeapp import inventory
+        stock = getattr(fakeapp, "stock", inventory)
+        value = stock._private
+        """,
+        extra_files={"__init__.py": "stock = object()\n" if present else ""},
+    )
+
+    expected = [] if present else [("no-internal-imports", "fakeapp/orders/__init__.py:5")]
+    assert [(v.rule, v.location) for v in violations] == expected
+
+
+def test_nested_getattr_defaults_are_scanned_as_separate_expressions(make_fake_app) -> None:
+    found = _verify_orders(
+        make_fake_app,
+        """
+        import fakeapp
+        value = getattr(
+            getattr(fakeapp, "inventory", fakeapp.inventory._fallback),
+            "models",
+            fakeapp.inventory._other,
+        )._hidden
+        """,
+    )
+
+    assert found == [("no-internal-imports", line) for line in ("3", "4", "6")]
+
+
+def test_a_shadowed_getattr_with_a_default_only_reads_its_arguments(make_fake_app) -> None:
+    found = _verify_orders(
+        make_fake_app,
+        """
+        import fakeapp
+        def f(getattr):
+            stock = getattr(fakeapp, "inventory", None)
+            return stock._cache
+
+        def g(getattr):
+            return getattr(fakeapp, "inventory", fakeapp.inventory._fallback)._cache
+        """,
+        deny_all=True,
+    )
+
+    assert found == [("no-internal-imports", "8"), ("undeclared-dependency", "8")]
+
+
 def test_a_class_getattr_loads_at_runtime_is_not_a_type_import(make_fake_app) -> None:
     found = _verify_orders(
         make_fake_app,
@@ -919,6 +1045,89 @@ def test_a_class_getattr_loads_at_runtime_is_not_a_type_import(make_fake_app) ->
     )
 
     assert found == [("use-contracts", "6")]
+
+
+@pytest.mark.parametrize(
+    ("statement", "name"),
+    [
+        ("from fakeapp import inventory", "inventory"),
+        ("import fakeapp.inventory as stock", "stock"),
+        ("import fakeapp", "fakeapp.inventory"),
+    ],
+)
+def test_audit_flags_an_import_once_for_all_its_attribute_uses(
+    make_fake_app, tmp_path: Path, statement: str, name: str
+) -> None:
+    violations = _orders_violations(
+        make_fake_app,
+        f"""
+        {statement}
+        cache = {name}._store
+        def f(item: {name}.Purchase): ...
+        """,
+    )
+    assert sorted(v.rule for v in violations) == ["no-internal-imports", "use-contracts"]
+
+    result = audit_codebase(tmp_path / "fakeapp")
+
+    assert [edge[:3] for edge in result.cross_module_imports] == [("orders", "inventory", 1)]
+    assert result.flagged_imports == {("orders", "inventory"): 1}
+
+
+def test_audit_preserves_each_module_binding_and_its_uses(make_fake_app, tmp_path: Path) -> None:
+    _orders_violations(
+        make_fake_app,
+        """
+        import fakeapp.inventory as first
+        from fakeapp import inventory as second
+        from fakeapp.inventory import reserve
+        cache = first._store
+        def f(item: second.models.Item): ...
+        """,
+    )
+
+    result = audit_codebase(tmp_path / "fakeapp")
+
+    assert [edge[:3] for edge in result.cross_module_imports] == [("orders", "inventory", 3)]
+    assert result.flagged_imports == {("orders", "inventory"): 2}
+
+
+def test_audit_attributes_an_assignment_to_its_import_binding(
+    make_fake_app, tmp_path: Path
+) -> None:
+    _orders_violations(
+        make_fake_app,
+        """
+        import fakeapp.inventory as first
+        import fakeapp.inventory as second
+        alias = second
+        one = first._store
+        two = alias._store
+        """,
+    )
+
+    result = audit_codebase(tmp_path / "fakeapp")
+
+    assert [edge[:3] for edge in result.cross_module_imports] == [("orders", "inventory", 2)]
+    assert result.flagged_imports == {("orders", "inventory"): 2}
+
+
+def test_audit_keeps_a_use_reached_through_the_root_beside_a_named_import(
+    make_fake_app, tmp_path: Path
+) -> None:
+    _orders_violations(
+        make_fake_app,
+        """
+        import fakeapp
+        from fakeapp.inventory import reserve
+        cache = fakeapp.inventory._store
+        """,
+    )
+
+    result = audit_codebase(tmp_path / "fakeapp")
+
+    assert [edge[:3] for edge in result.cross_module_imports] == [("orders", "inventory", 1)]
+    assert result.flagged_imports == {("orders", "inventory"): 1}
 
 
 def test_audit_counts_an_attribute_walk_once(tmp_path: Path) -> None:
@@ -1062,6 +1271,91 @@ def test_fastapi_class_shortcut_is_a_runtime_use(make_fake_app) -> None:
         ("use-contracts", "fakeapp/orders/__init__.py:3")
     ]
     assert "imports type(s) Note from inventory" in violations[0].message
+
+
+@pytest.mark.parametrize("typing_module", ["typing", "typing_extensions"])
+def test_fastapi_providers_match_the_dependency_graph(make_fake_app, typing_module: str) -> None:
+    from importlib import import_module
+
+    from fastapi.dependencies.utils import get_dependant
+
+    violations = _orders_violations(
+        make_fake_app,
+        f"""
+        from {typing_module} import Annotated as A
+        from fastapi import Depends, Security
+        from fakeapp.inventory.models import Item, Note, Stock, Tool
+
+        def provider(): ...
+
+        options = {{"dependency": provider}}
+
+        def handler(
+            item: A[Item, Depends()],
+            stock: A[Stock, Security(**options)],
+            note: Note = Depends(**options),
+            tool: Tool = Depends(dependency=provider),
+        ): ...
+        """,
+        extra_files={
+            "inventory/models.py": "class Item: ...\nclass Note: ...\nclass Stock: ...\nclass Tool: ...\n"
+        },
+    )
+
+    orders = import_module("fakeapp.orders")
+    graph = get_dependant(path="/", call=orders.handler)
+    assert [dep.call for dep in graph.dependencies] == [orders.Item] + [orders.provider] * 3
+    assert _flagged_types(violations) == "Note, Stock, Tool"
+    assert _flagged_types([v for v in violations if verifier.refuses_start(v)]) == "Tool"
+
+
+def test_fastapi_follows_an_annotated_reexport_and_literal_keyword_arguments(make_fake_app) -> None:
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from fastapi import Depends
+        from fakeapp.inventory.models import Item, Note, Stock
+        from .markers import A
+
+        def handler(
+            item: A[Item, Depends(**{"use_cache": False})],
+            stock: Stock = Depends(**{"dependency": None}),
+            note: Note = Depends(**{"dependency": provider}),
+        ): ...
+        """,
+        extra_files={"orders/markers.py": "from typing import Annotated as A\n"},
+    )
+
+    assert _flagged_types(violations) == "Note"
+
+
+@pytest.mark.parametrize(
+    ("options", "flagged"),
+    [
+        ("opts = {'use_cache': False}", ""),
+        ("opts: dict = {'dependency': None}", ""),
+        ("opts = dict(use_cache=False)", "Item"),
+        ("opts = {}\nopts['dependency'] = provider", "Item"),
+        ("opts = {}\nopts = {'dependency': provider}", "Item"),
+    ],
+)
+def test_fastapi_keyword_options_preserve_strict_startup(
+    make_fake_app, options: str, flagged: str
+) -> None:
+    from modulith.runtime import _runtime
+
+    violations = _orders_violations(
+        make_fake_app,
+        "from fastapi import Depends\n"
+        "from fakeapp.inventory.models import Item\n"
+        "def provider(): ...\n"
+        f"{options}\n"
+        "def handler(item: Item = Depends(**opts)): ...\n",
+    )
+
+    assert _flagged_types(violations) == flagged
+    _runtime.configure(package="fakeapp", strict_boundaries=True)
+    _runtime.ensure_bootstrapped()
 
 
 def test_only_fastapi_depends_is_the_class_shortcut(make_fake_app) -> None:

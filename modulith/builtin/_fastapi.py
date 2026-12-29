@@ -24,13 +24,16 @@ from pathlib import Path
 from typing import Literal, TypeVar
 
 from ._source import (
+    _ANNOTATED,
     SourceFile,
     SourceReader,
+    _assigned_names,
     _captured_names,
     _chain,
     _comprehension_parts,
     _dotted_name,
     _import_from_target,
+    _names_in,
     _parse_source,
     _Scope,
     _static_truth,
@@ -42,7 +45,15 @@ from ._source import (
 logger = logging.getLogger("modulith.verifier")
 
 
-def called_names(file: SourceFile, reader: SourceReader) -> set[str] | None:
+@dataclass
+class _CalledNames:
+    runtime: set[str] = field(default_factory=set)
+    # Earlier versions assumed **options never supplied a dependency. Findings
+    # that rely on inspecting the unpacking must not start blocking startup.
+    unpacked: set[str] = field(default_factory=set)
+
+
+def called_names(file: SourceFile, reader: SourceReader) -> _CalledNames | None:
     """The names *file* uses at runtime, counting what FastAPI calls for its
     annotations; None when its code nests too deeply to tell."""
     run = reader.followed = reader.followed or _Run(reader)
@@ -53,7 +64,7 @@ def called_names(file: SourceFile, reader: SourceReader) -> set[str] | None:
         except (OSError, SyntaxError, RecursionError):
             run.called[file.path] = None
         else:
-            run.called[file.path] = collector.runtime_names
+            run.called[file.path] = collector.called
     return run.called[file.path]
 
 
@@ -86,6 +97,7 @@ _MODEL_BASES = tuple(
 )
 _NAMED_TUPLE_BASES = ("typing.NamedTuple", "typing_extensions.NamedTuple")
 _IMPORT_ORIGINS = (
+    *_ANNOTATED,
     *_PARAMETER_MARKERS,
     *_PYDANTIC_FIELDS,
     *_DATACLASS_FIELDS,
@@ -136,7 +148,7 @@ class _Run:
 
     reader: SourceReader
     files: dict[str, _Names | None] = field(default_factory=dict)
-    called: dict[Path, set[str] | None] = field(default_factory=dict)
+    called: dict[Path, _CalledNames | None] = field(default_factory=dict)
     trees: dict[Path, ast.Module] = field(default_factory=dict)
     depth: int = 0
     cut: bool = False
@@ -362,16 +374,72 @@ class _Names(ast.NodeVisitor):
         finally:
             self.run.depth = outer
 
-    def is_class_shortcut(self, node: ast.expr | None, scope: _Scope) -> bool:
+    @functools.cached_property
+    def _literal_options(self) -> dict[str, ast.Dict]:
+        """Single module assignments whose dictionaries are only read by **.
+
+        A subscript assignment, method call or another alias could change the
+        keys between the assignment and the marker.
+        """
+        unpacked = {
+            node.value
+            for node in ast.walk(self._tree)
+            if isinstance(node, ast.keyword) and node.arg is None
+        }
+        other_reads = {
+            node.id
+            for node in ast.walk(self._tree)
+            if isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node not in unpacked
+        }
+        return {
+            name: stmt.value
+            for stmt in self._tree.body
+            if isinstance(stmt, ast.Assign | ast.AnnAssign)
+            and isinstance(stmt.value, ast.Dict)
+            and (isinstance(stmt, ast.AnnAssign) or len(stmt.targets) == 1)
+            for name in _assigned_names(stmt)
+            if self.module_bindings[name] == 1 and name not in other_reads
+        }
+
+    def _options(self, expr: ast.expr, scope: _Scope) -> ast.Dict | None:
+        if isinstance(expr, ast.Dict):
+            return expr
+        if isinstance(expr, ast.Name) and self._lookup([expr.id], scope) == (
+            self,
+            self.module,
+            expr.id,
+        ):
+            return self._literal_options.get(expr.id)
+        return None
+
+    def is_class_shortcut(self, node: ast.expr | None, scope: _Scope) -> bool | None:
         """Whether *node* surely holds, in *scope*, FastAPI's ``Depends()`` or
         ``Security()`` with no dependency (or ``None``), which makes FastAPI
-        call the parameter's annotated class."""
+        call the parameter's annotated class. None when only **options may
+        supply a dependency, a case older versions took for a shortcut."""
         found, sure, _ = self.calls(node, scope)
         if not sure or not self.may_be(node, scope, _CLASS_SHORTCUTS):
             return False
-        call = found[0][0]
+        call, names, where = found[0]
         given = [*call.args[:1], *(k.value for k in call.keywords if k.arg == "dependency")]
-        return all(isinstance(value, ast.Constant) and value.value is None for value in given)
+        if given:
+            return all(isinstance(value, ast.Constant) and value.value is None for value in given)
+        for keyword in call.keywords:
+            if keyword.arg is not None:
+                continue
+            options = names._options(keyword.value, where)
+            if options is None:
+                return None
+            for key, value in zip(options.keys, options.values, strict=True):
+                if not isinstance(key, ast.Constant):
+                    return None
+                if key.value == "dependency" and not (
+                    isinstance(value, ast.Constant) and value.value is None
+                ):
+                    return None
+        return True
 
     def _lookup(
         self, parts: list[str], scope: _Scope, kept: bool = False
@@ -1108,7 +1176,7 @@ class _NameUsageCollector(ast.NodeVisitor):
     """
 
     def __init__(self, package: str, run: _Run) -> None:
-        self.runtime_names: set[str] = set()
+        self.called = _CalledNames()
         self._tc_aliases: set[str] = {"TYPE_CHECKING"}
         # The file's package and the app's files read so far (see ``_Names``).
         self._package, self._run = package, run
@@ -1175,7 +1243,7 @@ class _NameUsageCollector(ast.NodeVisitor):
         if refused:
             return
         for node in ast.walk(unquoted):
-            for item in (_annotated_items(node) or [])[1:]:
+            for item in (_annotated_items(node, self._names, scope or self._scope) or [])[1:]:
                 self.visit(item)
         if (
             parameter
@@ -1186,7 +1254,11 @@ class _NameUsageCollector(ast.NodeVisitor):
                 )
             )
         ):
-            self.visit(found)
+            target, sure = found
+            if sure:
+                self.visit(target)
+            else:
+                self.called.unpacked.update(_names_in(target))
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         # Argument/return annotations are NOT runtime uses — skip them so an
@@ -1242,13 +1314,17 @@ class _NameUsageCollector(ast.NodeVisitor):
 
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Load):
-            self.runtime_names.add(node.id)
+            self.called.runtime.add(node.id)
 
     def visit_Attribute(self, node: ast.Attribute | ast.Call) -> None:
         # ``models.Item`` too, the local name of an attribute record.
-        base, names, _getattr_at = _chain(node)
-        if names and isinstance(base, ast.Name):
-            self.runtime_names.add(".".join([base.id, *names]))
+        base, names, getattr_at = _chain(node)
+        if (
+            names
+            and isinstance(base, ast.Name)
+            and (getattr_at is None or self._scope.binder("getattr") is None)
+        ):
+            self.called.runtime.add(".".join([base.id, *names]))
         self.generic_visit(node)
 
     visit_Call = visit_Attribute  # ``getattr(models, "Item")``
@@ -1288,13 +1364,13 @@ def _subscript_items(node: ast.Subscript) -> list[ast.expr]:
     return node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
 
 
-def _annotated_items(node: ast.AST) -> list[ast.expr] | None:
+def _annotated_items(node: ast.AST, names: _Names, scope: _Scope) -> list[ast.expr] | None:
     """The items of ``Annotated[T, *metadata]``, ``T`` first, or None for any other node."""
     if (
         isinstance(node, ast.Subscript)
         and isinstance(node.slice, ast.Tuple)
         and node.slice.elts
-        and (_dotted_name(node.value) or [""])[-1] == "Annotated"
+        and names.origin(node.value, scope) in _ANNOTATED
     ):
         return node.slice.elts
     return None
@@ -1337,7 +1413,7 @@ def _parameter_markers(
     called = annotation
     metadata: list[ast.expr] = []
     while True:
-        if (items := _annotated_items(called)) is not None:
+        if (items := _annotated_items(called, names, scope)) is not None:
             called, metadata = items[0], [*items[1:], *metadata]
         elif (members := _union_members(called)) is not None and len(
             unique := {ast.dump(member): member for member in members}
@@ -1363,8 +1439,8 @@ def _shortcut_called_type(
     names: _Names,
     scope: _Scope,
     default_scope: _Scope,
-) -> ast.expr | None:
-    """The class FastAPI calls for a parameter of a route it accepts, whose
+) -> tuple[ast.expr, bool] | None:
+    """The class FastAPI may call and whether it surely does, for a parameter whose
     type and markers ``_parameter_markers`` gave, when its dependency is its
     class shortcut, or None. The parameter's marker is the last of FastAPI's
     markers in the metadata, or else a ``Depends`` or ``Security`` *default*,
@@ -1376,19 +1452,23 @@ def _shortcut_called_type(
     with both given, which verify reads as no call. Beside a ``Query()``-like
     or ``Field()`` *default*, which FastAPI also builds a field of the type
     for, it calls only a type pydantic takes, which verify reads as a model."""
-    if not (
+    shortcut = (
         names.is_class_shortcut(markers[-1], scope)
         if markers
         else names.is_class_shortcut(default, default_scope)
-    ):
+    )
+    if shortcut is False:
         return None
     if isinstance(called, ast.BinOp) or _union_members(called) is not None:
         return None
     if isinstance(called, ast.Subscript):
-        return called.value if names.holds_model(called.value, scope) else None
-    if markers and names.may_be(default, default_scope, (*_PARAMETER_MARKERS, *_FIELD_INFOS)):
-        return called if names.holds_model(called, scope) else None
-    return called
+        if not names.holds_model(called.value, scope):
+            return None
+        called = called.value
+    elif markers and names.may_be(default, default_scope, (*_PARAMETER_MARKERS, *_FIELD_INFOS)):
+        if not names.holds_model(called, scope):
+            return None
+    return called, shortcut is True
 
 
 def _fully_unquoted(annotation: ast.expr) -> ast.expr:
