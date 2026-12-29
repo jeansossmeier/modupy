@@ -26,8 +26,8 @@ import logging
 import os
 import threading
 from collections.abc import Callable, Coroutine
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any, TypeVar
 
 from .event_bus import _listener_name
 
@@ -63,6 +63,32 @@ _loop_lock = threading.Lock()
 # where asyncio.to_thread() calls of async listeners run, and one of those can
 # block on a publish_sync() whose sync listener then needs a thread.
 _listener_executor: ThreadPoolExecutor | None = None
+
+
+# asyncio.to_thread copies the dispatch context into its worker, and
+# run_coroutine_threadsafe copies it back onto the loop on a nested publish.
+_daemon_depth = contextvars.ContextVar("modulith_sync_dispatch_depth", default=0)
+_daemon_worker = threading.local()
+_T = TypeVar("_T")
+
+
+def _mark_daemon_worker() -> None:
+    _daemon_worker.managed = True
+
+
+class _DaemonExecutor(ThreadPoolExecutor):
+    """Keep a nested dispatch on the same loop without waiting for its caller's pool."""
+
+    def __init__(self, max_workers: int | None = None) -> None:
+        super().__init__(max_workers, thread_name_prefix="asyncio", initializer=_mark_daemon_worker)
+
+    def submit(self, fn: Callable[..., _T], /, *args: Any, **kwargs: Any) -> Future[_T]:
+        if _daemon_depth.get() > 1:
+            # All default workers may be waiting in publish_sync(). Reuse the
+            # independent pool that already runs synchronous listeners here.
+            assert _listener_executor is not None
+            return _listener_executor.submit(fn, *args, **kwargs)
+        return super().submit(fn, *args, **kwargs)
 
 
 def _forget_loop_in_child() -> None:
@@ -118,26 +144,31 @@ def _get_or_create_loop() -> asyncio.AbstractEventLoop:
     atexit handler).
     Thread-safe via _loop_lock.
     """
-    global _loop, _listener_executor
     if _loop is not None:
         return _loop
     with _loop_lock:
         if _loop is not None:  # double-checked locking
             return _loop  # type: ignore[unreachable]
-        loop = asyncio.new_event_loop()
-        thread = threading.Thread(
-            target=_run_until_stopped,
-            args=(loop,),
-            name="modulith-sync-loop",
-            daemon=True,  # dies with the main thread; no shutdown needed
-        )
-        thread.start()
-        _listener_executor = ThreadPoolExecutor(thread_name_prefix="modulith-sync-listener")
-        _loop = loop
-        # Soft-stop on interpreter shutdown: gives in-flight tasks a chance
-        # to finish before the daemon thread is killed, reducing stderr noise.
-        atexit.register(_stop_at_exit, loop)
-        return _loop
+        # The loop keeps callbacks created at startup for its entire lifetime.
+        # Only the submitted dispatch should inherit the caller's context.
+        return contextvars.Context().run(_start_loop)
+
+
+def _start_loop() -> asyncio.AbstractEventLoop:
+    global _loop, _listener_executor
+    loop = asyncio.new_event_loop()
+    loop.set_default_executor(_DaemonExecutor())
+    thread = threading.Thread(
+        target=_run_until_stopped,
+        args=(loop,),
+        name="modulith-sync-loop",
+        daemon=True,
+    )
+    thread.start()
+    _listener_executor = ThreadPoolExecutor(thread_name_prefix="modulith-sync-listener")
+    _loop = loop
+    atexit.register(_stop_at_exit, loop)
+    return loop
 
 
 # ---------------------------------------------------------------------------
@@ -181,6 +212,12 @@ def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
          of all of these share one loop and can share one async client. A process
          created with ``os.fork()`` after the first call starts a loop of its
          own, so publish_sync() also works in the child.
+
+    In async listeners prefer ``await publish(event)``. When synchronous code
+    called via ``asyncio.to_thread`` publishes again, the daemon loop uses its
+    listener pool for that dispatch's thread work. A custom default executor
+    or another level of nesting can exhaust the available workers. In these
+    cases an unbounded nested wait raises RuntimeError.
 
     The timeout protects against listener deadlocks. None disables it.
     Default of 30s matches typical HTTP timeouts; pass ``timeout`` per call
@@ -252,19 +289,34 @@ def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
 
         outbox._start_on_the_servers_loop()
 
-    from .builtin.observability import _detect_calling_module, _sync_caller
+    module = None
+    if _runtime._dev_events is not None or _runtime.plugin_manager.has_plugin(
+        "modulith.builtin.observability"
+    ):
+        from .builtin.observability import _detect_calling_module
 
-    # The dispatch runs in a copy of this context.
-    caller = _sync_caller.set((event, _detect_calling_module(event)))
+        module = _detect_calling_module(event)
+    if _in_sync_listener.get():
+        _run_nested_dispatch(_runtime.publish(event, _sync_module=module), event, timeout)
+        return
+
+    loop = _get_or_create_loop()
+    managed = getattr(_daemon_worker, "managed", False)
+    # run_in_executor() does not copy contextvars like to_thread() does.
+    # A worker from our daemon pool still occupies a slot in either case.
+    depth = _daemon_depth.get() or int(managed)
+    if depth and timeout is None and (depth > 1 or not managed):
+        raise RuntimeError(
+            "publish_sync(timeout=None) from an async listener's worker can deadlock "
+            "the executor. Use await publish(event) in the listener or set a finite timeout."
+        )
+    token = _daemon_depth.set(depth + 1)
     try:
-        coro = _runtime.publish(event)
-        if _in_sync_listener.get():
-            _run_nested_dispatch(coro, event, timeout)
-            return
-
-        future = asyncio.run_coroutine_threadsafe(coro, _get_or_create_loop())
+        future = asyncio.run_coroutine_threadsafe(
+            _runtime.publish(event, _sync_module=module), loop
+        )
     finally:
-        _sync_caller.reset(caller)
+        _daemon_depth.reset(token)
 
     try:
         future.result(timeout=timeout)
@@ -292,9 +344,13 @@ def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
             timeout,
             type(event).__name__,
         )
-        raise PublishSyncTimeout(
-            f"publish_sync({type(event).__name__}) did not complete within {timeout}s"
-        ) from exc
+        message = f"publish_sync({type(event).__name__}) did not complete within {timeout}s"
+        if depth:
+            message += (
+                ". Nested thread work may have exhausted the executor. "
+                "Use await publish(event) in the async listener."
+            )
+        raise PublishSyncTimeout(message) from exc
 
 
 def _run_nested_dispatch(

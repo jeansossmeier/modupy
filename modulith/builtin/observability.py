@@ -34,11 +34,10 @@ Spans emitted:
     duration: just the listener invocation (dispatch → complete)
     status: ERROR (with recorded exception) when the listener raises
 
-Span lifecycle relies on the paired hooks: ``modulith_before_event_published``
-/ ``modulith_after_event_published`` bracket the publish span, and
-``modulith_on_listener_dispatch`` / ``modulith_on_listener_complete`` bracket
-each dispatch span. ``modulith_on_listener_complete`` always fires (success or
-failure), so dispatch spans are guaranteed to end.
+The publish hooks normally bracket the publish span. ``Runtime.publish``
+also scopes it to one call so a pluggy wrapper that vetoes a publish or skips
+its closing hook cannot leave a span behind. ``modulith_on_listener_dispatch``
+and ``modulith_on_listener_complete`` bracket each dispatch span.
 
 Durable (outbox) path: when an outbox store is configured *and* a transaction
 session is bound, ``Runtime.publish`` persists the event and returns before any
@@ -54,9 +53,11 @@ of every delivery, after commit or on retry, is parented to that span.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import time
+from collections.abc import Iterator
 from contextvars import ContextVar, Token
 from types import FrameType
 from typing import Any
@@ -112,6 +113,23 @@ _dispatch_token: ContextVar[Token[Any] | None] = ContextVar(
 _sync_caller: ContextVar[tuple[Any, str] | None] = ContextVar("_modulith_sync_caller", default=None)
 
 
+@contextlib.contextmanager
+def _publish_scope() -> Iterator[None]:
+    """Isolate a nested publish even when its opening or closing hook is skipped."""
+    span = _publish_span.set(None)
+    start = _publish_start.set(0.0)
+    try:
+        yield
+    finally:
+        # A listener error is re-raised *after* the successful publish hook.
+        # Vetoes and publish errors already ended their spans with the error.
+        try:
+            _end_publish_span()
+        finally:
+            _publish_start.reset(start)
+            _publish_span.reset(span)
+
+
 # ---------------------------------------------------------------------------
 # Hook implementations
 # ---------------------------------------------------------------------------
@@ -121,10 +139,8 @@ _sync_caller: ContextVar[tuple[Any, str] | None] = ContextVar("_modulith_sync_ca
 def modulith_before_event_published(event: Any) -> None:
     """Start the publication span (both in-memory and durable paths).
 
-    ``modulith_after_event_published`` fires in this same context on both
-    paths — after in-memory dispatch, and on the durable path right after
-    the event is persisted to the outbox — so the span started here is
-    always ended there.
+    The after hook normally ends the span in this context after in-memory
+    dispatch or, on the durable path, once the outbox has saved the event.
     """
     if not _OTEL_AVAILABLE:
         return
@@ -136,7 +152,7 @@ def modulith_before_event_published(event: Any) -> None:
                 "event.module": _detect_calling_module(event),
             },
         )
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         logger.warning("could not start the publish span", exc_info=True)
         return
     _publish_span.set(span)
@@ -156,18 +172,7 @@ def modulith_after_event_published(
     A failing span processor must not fail a publish whose delivery already
     happened, so an exception from the OTel calls is logged and dropped.
     """
-    if not _OTEL_AVAILABLE:
-        return
-    span = _publish_span.get()
-    if span is None:
-        return
-    _publish_span.set(None)
-    try:
-        duration_ms = (time.monotonic() - _publish_start.get()) * 1000
-        span.set_attribute("modulith.duration_ms", duration_ms)
-        span.end()
-    except Exception:
-        logger.warning("could not end the publish span", exc_info=True)
+    _end_publish_span()
 
 
 @hookimpl
@@ -186,17 +191,25 @@ def modulith_on_publish_error(event: Any, exception: BaseException) -> None:
     ends the span, and resets the ContextVar. No-op when OTel is absent or no
     span is active (e.g. this plugin is disabled).
     """
-    del event  # unused: the active span already carries the event's attributes
-    if not _OTEL_AVAILABLE:
-        return
+    _end_publish_span(exception)
+
+
+def _end_publish_span(exception: BaseException | None = None) -> None:
+    """Claim the span before calling the SDK so cleanup can safely run twice."""
     span = _publish_span.get()
     if span is None:
         return
-    duration_ms = (time.monotonic() - _publish_start.get()) * 1000
-    span.set_attribute("modulith.duration_ms", duration_ms)
-    _mark_error(span, exception)
-    span.end()
     _publish_span.set(None)
+    try:
+        try:
+            duration_ms = (time.monotonic() - _publish_start.get()) * 1000
+            span.set_attribute("modulith.duration_ms", duration_ms)
+            if exception is not None:
+                _mark_error(span, exception)
+        finally:
+            span.end()
+    except (Exception, asyncio.CancelledError):
+        logger.warning("could not end the publish span", exc_info=True)
 
 
 @hookimpl

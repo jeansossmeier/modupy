@@ -736,6 +736,274 @@ async def test_a_listener_in_a_shared_file_runs_once_for_an_event_that_crosses_p
     assert (billing.seen, shared_file.seen) == (["o-1"], ["o-1"])
 
 
+@pytest.mark.parametrize("path", _DELIVERY_PATHS)
+@pytest.mark.parametrize("kind", ["def", "async def"])
+@pytest.mark.parametrize("shared_files", [False, True])
+async def test_independent_bindings_of_a_shared_function_are_delivered_per_module(
+    make_fake_app, path: str, kind: str, shared_files: bool
+) -> None:
+    registrations = {
+        name: f"""
+            from functools import partial
+            from modulith import listener
+            from fakeapp.contracts import deliver
+            listener(partial(deliver, channel={name!r}))
+        """
+        for name in ("orders", "billing")
+    }
+    files = {}
+    if shared_files:
+        files = {f"{name}_handlers.py": code for name, code in registrations.items()}
+        registrations = {name: f"import fakeapp.{name}_handlers" for name in registrations}
+    make_fake_app(
+        {
+            "contracts": f"""
+                from dataclasses import dataclass
+                from modulith import event, externalized
+
+                @externalized
+                @event
+                @dataclass(frozen=True)
+                class Placed:
+                    number: int
+
+                seen = []
+                {kind} deliver(event: Placed, *, channel):
+                    seen.append((channel, event.number))
+            """,
+            **registrations,
+        },
+        extra_files=files,
+    )
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    fake = _register_fake_broker("testbroker")
+    from fakeapp.contracts import Placed, seen
+
+    _runtime.host_module("fakeapp.orders")
+    await _runtime.publish(Placed(7))
+    assert seen == [("orders", 7)]
+    ((target, payload, headers),) = fake.published
+    assert headers is not None
+    await _deliver(path, target, payload, headers)
+    _runtime.host_module("fakeapp.billing")
+    await _deliver(path, target, payload, headers)
+    assert seen == [("orders", 7), ("billing", 7)]
+    # The previous release also sent this unscoped function id. It says
+    # nothing about the independent registration in billing.
+    seen.clear()
+    headers[_PUBLISHER_MODULE_HEADER] = "fakeapp.orders,fakeapp.contracts.deliver"
+    await _deliver(path, target, payload, headers)
+    assert seen == [("billing", 7)]
+
+
+@pytest.mark.parametrize("kind", ["def", "async def"])
+@pytest.mark.parametrize("source", ["contracts", "orders"])
+async def test_durable_partial_rows_go_to_the_worker_that_registered_the_binding(
+    make_fake_app, kind: str, source: str
+) -> None:
+    modules = dict.fromkeys(("contracts", "orders", "billing"), "")
+    modules[source] = f"""
+from dataclasses import dataclass
+from modulith import event
+
+@event
+@dataclass(frozen=True)
+class Paid:
+    number: int
+
+seen = []
+{kind} handle(event: Paid, *, channel):
+    seen.append(channel)
+"""
+    for name in ("orders", "billing"):
+        modules[name] += f"""
+from functools import partial
+from modulith import listener
+from fakeapp.{source} import handle
+listener(partial(handle, channel={name!r}))
+"""
+    make_fake_app(modules)
+    store = Store()
+    old_id = f"fakeapp.{source}.handle"
+    outbox.configure(
+        store,
+        JsonEventSerializer(),
+        start_loop=False,
+        renamed_listeners={"previous.notify": old_id},
+    )
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    from importlib import import_module
+
+    helper = import_module(f"fakeapp.{source}")
+
+    _runtime.host_module("fakeapp.orders", "fakeapp.billing")
+    rows = await outbox.persist(helper.Paid(7))
+    assert len(rows) == 2
+    assert rows[0].listener != rows[1].listener
+    for owner in ("orders", "billing"):
+        _runtime.host_module(f"fakeapp.{owner}")
+        (row,) = [r for r in rows if not outbox._foreign_to_this_worker(r.listener)]
+        await outbox._dispatch_publication(row)
+        assert helper.seen.pop() == owner
+    # A row stored before scoped ids still resolves on its original worker.
+    for row.listener in (old_id, "previous.notify"):
+        assert not outbox._foreign_to_this_worker(row.listener)
+        assert outbox._resolve_listener(row, helper.Paid(8)) is not None
+    _runtime.host_module("fakeapp.orders", "fakeapp.billing")
+    with pytest.raises(LookupError, match="renamed_listeners"):
+        outbox._resolve_listener(row, helper.Paid(8))
+
+
+async def test_a_former_partial_id_cannot_claim_a_plain_listeners_current_row(
+    make_fake_app,
+) -> None:
+    make_fake_app(
+        {
+            "orders": """
+            from dataclasses import dataclass
+            from modulith import event, listener
+            @event
+            @dataclass(frozen=True)
+            class Paid: pass
+            @listener
+            async def send(event: Paid, *, channel="orders"): pass
+        """,
+            "billing": """
+            from functools import partial
+            from fakeapp.orders import send
+            from modulith import listener
+            listener(partial(send, channel="billing"))
+        """,
+        }
+    )
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module("fakeapp.billing")
+    assert outbox._foreign_to_this_worker("fakeapp.orders.send")
+    assert not outbox._foreign_to_this_worker("fakeapp.billing:fakeapp.orders.send")
+
+
+@pytest.mark.parametrize("kind", ["def", "async def"])
+async def test_shared_function_registered_in_two_modules_belongs_to_both(
+    make_fake_app, kind: str
+) -> None:
+    from modulith.extract import listener_inventory
+
+    register = """
+        from fakeapp.common import notify
+        from modulith import listener
+        listener(notify)
+    """
+    make_fake_app(
+        {"orders": register, "billing": register},
+        extra_files={
+            "common.py": f"""
+            from dataclasses import dataclass
+            from modulith import event
+            @event
+            @dataclass(frozen=True)
+            class Paid: pass
+            seen = []
+            {kind} notify(event: Paid):
+                seen.append(event)
+        """
+        },
+    )
+    configure(package="fakeapp")
+    _runtime.ensure_bootstrapped()
+    from fakeapp import common
+
+    for module in ("fakeapp.orders", "fakeapp.billing"):
+        assert listener_inventory(_runtime, module) == {
+            f"{module}:fakeapp.common.notify for fakeapp.common.Paid": 1
+        }
+    evt = common.Paid()
+    await _runtime.publish(evt)
+    assert common.seen == [evt, evt]
+
+
+@pytest.mark.parametrize("path", _DELIVERY_PATHS)
+async def test_pre_marker_mixed_header_keeps_selective_retries(make_fake_app, path: str) -> None:
+    make_fake_app({"orders": _EXTERNALIZED_ORDERS, "billing": ""})
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module("fakeapp.orders", "fakeapp.billing")
+    fake = _register_fake_broker("testbroker")
+    from fakeapp import orders
+
+    calls: list[str] = []
+
+    async def audit(event):
+        calls.append("audit")
+
+    async def mail(event):
+        calls.append("mail")
+
+    for handler in (audit, mail):
+        _runtime.register_listener(orders.OrderPlaced, handler)
+    await orders.place("first")
+    assert sorted(calls) == ["audit", "mail"]
+    calls.clear()
+    ((target, payload, headers),) = fake.published
+    assert headers is not None
+    headers[_PUBLISHER_MODULE_HEADER] = (
+        f"fakeapp.orders,fakeapp.billing,{outbox._listener_id(audit)}"
+    )
+    await _deliver(path, target, payload, headers)
+    assert calls == ["mail"]
+    _runtime.host_module("fakeapp.billing")
+    headers[_PUBLISHER_MODULE_HEADER] = (
+        f"fakeapp.orders,{outbox._listener_id(audit)},{outbox._listener_id(mail)}"
+    )
+    await _deliver(path, target, payload, headers)
+    assert calls == ["mail"]
+
+
+async def test_legacy_module_header_and_selective_retry_of_a_shared_listener(make_fake_app) -> None:
+    make_fake_app(
+        {
+            "orders": _EXTERNALIZED_ORDERS + "\n        import fakeapp.shared",
+            "billing": "",
+        },
+        extra_files={
+            "shared.py": """
+                from modulith import listener
+                from fakeapp.orders import OrderPlaced
+
+                seen = []
+                @listener
+                async def note(evt: OrderPlaced):
+                    seen.append(evt.order_id)
+            """
+        },
+    )
+    store = Store()
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module("fakeapp.orders", "fakeapp.billing")
+    fake = _register_fake_broker("testbroker")
+    from fakeapp import orders, shared
+
+    route = await _publish_in_transaction(orders, store)
+    assert route.trace_context is not None
+    route.trace_context[_PUBLISHER_MODULE_HEADER] = "fakeapp.orders"
+    await outbox._dispatch_publication(route)
+    ((target, payload, headers),) = fake.published
+    assert headers is not None
+    await _deliver("polling-json-headers", target, payload, headers)
+    assert shared.seen == []
+
+    retry = _runtime.publisher_modules({"fakeapp.shared.note"}, event_type=orders.OrderPlaced)
+    assert retry is not None
+    await _deliver(
+        "polling-json-headers", target, payload, {**headers, _PUBLISHER_MODULE_HEADER: retry}
+    )
+    assert shared.seen == ["o-tx"]
+
+
 async def test_externalized_explicit_target_overrides_default(make_fake_app) -> None:
     """@externalized(target="scheme:dest") routes to that exact destination (#22)."""
     make_fake_app(

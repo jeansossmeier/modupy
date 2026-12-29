@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -31,7 +32,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from modulith import ConfigurationError, EventPublication, configure, event
+from modulith import ConfigurationError, EventPublication, configure, event, hookimpl
 from modulith.adapters.postgres_outbox import (
     Base,
     EventPublicationRow,
@@ -101,13 +102,103 @@ def _dispatch_spans(exporter: InMemorySpanExporter) -> list[Any]:
     return [s for s in exporter.get_finished_spans() if s.name == "modulith.event.dispatch"]
 
 
-async def test_durable_persist_failure_ends_publish_span_with_error(
+async def test_wrapper_veto_ends_only_its_own_span_without_firing_publish_error(
     span_exporter: InMemorySpanExporter,
+) -> None:
+    veto = PermissionError("refused")
+    published: list[int] = []
+    errors: list[BaseException] = []
+
+    class Guard:
+        @hookimpl(wrapper=True)
+        def modulith_before_event_published(self, event: DurableEvt) -> Iterator[None]:
+            yield
+            if event.x == 1:
+                raise veto
+
+        @hookimpl
+        def modulith_after_event_published(self, event: DurableEvt) -> None:
+            published.append(event.x)
+
+        @hookimpl
+        def modulith_on_publish_error(self, exception: BaseException) -> None:
+            errors.append(exception)
+
+    async def listener(evt: DurableEvt) -> None:
+        if evt.x == 2:
+            return
+        assert evt.x == 0
+        outer = observability._publish_span.get()
+        started = observability._publish_start.get()
+        with pytest.raises(PermissionError) as caught:
+            await _runtime.publish(DurableEvt(1))
+        assert caught.value is veto
+        assert observability._publish_span.get() is outer
+        assert observability._publish_start.get() == started
+        await _runtime.publish(DurableEvt(2))
+        assert observability._publish_span.get() is outer
+        assert observability._publish_start.get() == started
+        assert outer.is_recording()
+
+    configure(package="modulith_w3r4obs_metatest", auto_discover=False)
+    _runtime._extra_plugins.append(Guard())
+    _runtime.register_listener(DurableEvt, listener)
+    await _runtime.publish(DurableEvt(0))
+
+    refused, nested, accepted = _publish_spans(span_exporter)
+    assert refused.status.status_code is StatusCode.ERROR
+    assert nested.status.status_code is StatusCode.UNSET
+    assert accepted.status.status_code is StatusCode.UNSET
+    assert observability._publish_span.get() is None
+    assert published == [2, 0]
+    assert errors == []
+
+
+async def test_cancelled_after_wrapper_still_ends_the_span_and_preserves_listener_error(
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    error = ValueError("listener failed")
+
+    class Observer:
+        @hookimpl(wrapper=True)
+        def modulith_after_event_published(self, event: DurableEvt) -> Iterator[None]:
+            if event.x:
+                raise asyncio.CancelledError
+            yield
+
+    async def listener(evt: DurableEvt) -> None:
+        raise error
+
+    configure(package="modulith_w3r4obs_metatest", auto_discover=False)
+    _runtime._extra_plugins.append(Observer())
+    _runtime.register_listener(DurableEvt, listener)
+    with pytest.raises(ValueError) as caught:
+        await _runtime.publish(DurableEvt(1))
+    assert caught.value is error
+    assert observability._publish_span.get() is None
+    (publish,) = _publish_spans(span_exporter)
+    (dispatch,) = _dispatch_spans(span_exporter)
+    assert publish.status.status_code is StatusCode.UNSET
+    assert dispatch.status.status_code is StatusCode.ERROR
+
+
+@pytest.mark.parametrize("abort_error_hook", [False, True])
+async def test_durable_persist_failure_ends_publish_span_with_error(
+    span_exporter: InMemorySpanExporter, abort_error_hook: bool
 ) -> None:
     """An outbox persist failure between the paired publish
     hooks must still end the publish span (exported, status ERROR, exception
     recorded) and reset the ContextVar."""
+
+    class Observer:
+        @hookimpl(wrapper=True)
+        def modulith_on_publish_error(self, exception: BaseException) -> Iterator[None]:
+            if abort_error_hook:
+                raise asyncio.CancelledError
+            yield
+
     configure(package="modulith_w3r4obs_metatest", auto_discover=False)
+    _runtime._extra_plugins.append(Observer())
     _runtime.ensure_bootstrapped()
     assert _runtime.event_bus is not None
     _runtime.event_bus.register(DurableEvt, _noop_listener)

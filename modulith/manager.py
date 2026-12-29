@@ -14,6 +14,7 @@ contract.
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import importlib
 import importlib.metadata
@@ -75,9 +76,11 @@ class _ObserveContractShield:
     (in-memory dispatch, the durable outbox path, and any future one)
     instead of requiring each caller to remember a try/except.
 
-    Exceptions from hookimpls are logged and swallowed. ``Exception`` (not
-    ``BaseException``) is caught so KeyboardInterrupt/SystemExit still
-    abort. One raising hookimpl still short-circuits later-registered
+    These hooks are synchronous. A CancelledError raised inside one (e.g.
+    by reading a cancelled Future) belongs to the observer. Cancellation of
+    the publishing task arrives at an await outside the wrapper and still
+    propagates, as do KeyboardInterrupt and SystemExit.
+    One raising hookimpl still short-circuits later-registered
     impls of the same hook for that call — pluggy stops the impl loop on
     the first exception — but the listener itself always proceeds.
 
@@ -90,7 +93,7 @@ class _ObserveContractShield:
     """
 
     @staticmethod
-    def _swallow(hook_name: str, label: str, exc: Exception) -> None:
+    def _swallow(hook_name: str, label: str, exc: Exception | asyncio.CancelledError) -> None:
         logger.exception(
             "%s hookimpl raised for %r — swallowed to honor the "
             "observe-only hook contract (the original outcome is unaffected)",
@@ -105,7 +108,7 @@ class _ObserveContractShield:
     ) -> Generator[None, list[object], list[object]]:
         try:
             return (yield)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             self._swallow("modulith_after_event_published", type(event).__name__, exc)
             return []
 
@@ -115,7 +118,7 @@ class _ObserveContractShield:
     ) -> Generator[None, list[object], list[object]]:
         try:
             return (yield)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             self._swallow("modulith_on_listener_dispatch", listener_name, exc)
             return []
 
@@ -125,7 +128,7 @@ class _ObserveContractShield:
     ) -> Generator[None, list[object], list[object]]:
         try:
             return (yield)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             self._swallow("modulith_on_listener_complete", listener_name, exc)
             return []
 
@@ -135,7 +138,7 @@ class _ObserveContractShield:
     ) -> Generator[None, list[object], list[object]]:
         try:
             return (yield)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             self._swallow("modulith_on_listener_error", listener_name, exc)
             return []
 
@@ -143,7 +146,7 @@ class _ObserveContractShield:
     def modulith_on_publish_error(self, event: Any) -> Generator[None, list[object], list[object]]:
         try:
             return (yield)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             self._swallow("modulith_on_publish_error", type(event).__name__, exc)
             return []
 

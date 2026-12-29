@@ -189,6 +189,12 @@ Detection strategy:
      created with ``os.fork()`` after the first call starts a loop of its
      own, so publish_sync() also works in the child.
 
+In async listeners prefer ``await publish(event)``. When synchronous code
+called via ``asyncio.to_thread`` publishes again, the daemon loop uses its
+listener pool for that dispatch's thread work. A custom default executor
+or another level of nesting can exhaust the available workers. In these
+cases an unbounded nested wait raises RuntimeError.
+
 The timeout protects against listener deadlocks. None disables it.
 Default of 30s matches typical HTTP timeouts; pass ``timeout`` per call
 to change it (no configuration key sets it).

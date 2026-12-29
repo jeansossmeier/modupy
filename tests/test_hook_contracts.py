@@ -13,6 +13,7 @@ The set of hookspecs is itself part of that contract, so it is pinned here
 
 from __future__ import annotations
 
+import asyncio
 import re
 import sys
 from pathlib import Path
@@ -67,6 +68,69 @@ async def test_raising_dispatch_hookimpl_does_not_gate_listener(fake_app, monkey
     from fakeapp.inventory import received  # type: ignore[import-not-found]
 
     assert len(received) == 1, "listener never ran — dispatch hookimpl exception gated it"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_cancelled_observer_cannot_change_a_listeners_outcome(fails: bool) -> None:
+    cancelled: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    cancelled.cancel()
+    seen: list[str] = []
+    error = ValueError("listener failed")
+
+    class Observer:
+        @hookimpl
+        def modulith_after_event_published(self, event: object) -> None:
+            seen.append("observer")
+            cancelled.result()
+
+    class Message:
+        pass
+
+    async def handle(event: Message) -> None:
+        seen.append("listener")
+        if fails:
+            raise error
+
+    _runtime.configure(package="observers", auto_discover=False)
+    _runtime.register_listener(Message, handle)
+    _runtime._extra_plugins.append(Observer())
+    if fails:
+        with pytest.raises(ValueError) as raised:
+            await _runtime.publish(Message())
+        assert raised.value is error
+    else:
+        await _runtime.publish(Message())
+    assert seen == ["listener", "observer"]
+
+
+async def test_cancelled_observer_does_not_hide_cancellation_of_the_publish() -> None:
+    cancelled: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    cancelled.cancel()
+    started = asyncio.Event()
+    seen: list[BaseException] = []
+
+    class Observer:
+        @hookimpl
+        def modulith_on_publish_error(self, exception: BaseException) -> None:
+            seen.append(exception)
+            cancelled.result()
+
+    class Message:
+        pass
+
+    async def handle(event: Message) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    _runtime.configure(package="observers", auto_discover=False)
+    _runtime.register_listener(Message, handle)
+    _runtime._extra_plugins.append(Observer())
+    task = asyncio.create_task(_runtime.publish(Message()))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel("application shutdown")
+    with pytest.raises(asyncio.CancelledError, match="application shutdown") as raised:
+        await task
+    assert seen == [raised.value]
 
 
 class _RaisingDispatchWrapper:

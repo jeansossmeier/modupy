@@ -901,7 +901,8 @@ async def test_a_failed_listener_no_module_owns_is_retried_alone_from_the_broker
         await orders.place("o-1")
     ((target, payload, headers),) = fake.published
     assert headers is not None
-    assert headers[_PUBLISHER_MODULE_HEADER] == "fakeapp.orders,fakeapp.billing"
+    # A legacy module-only header would also suppress the failed plugin.
+    assert headers[_PUBLISHER_MODULE_HEADER] == "fakeapp.orders,fakeapp.billing,@listeners"
 
     await _deliver("polling", "fakeapp.orders", target, payload, headers)
 

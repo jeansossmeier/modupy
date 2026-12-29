@@ -151,34 +151,30 @@ def deactivate() -> None:
 activate()
 
 
-# The before hook runs last and the closing hooks first: a plugin that raises
-# in one of them would otherwise leave an entry open, and every later event of
-# that request waiting below it.
-@hookimpl(trylast=True)
-def modulith_before_event_published(event: Any) -> None:
+def publishing(event: Any) -> None:
+    """Open an entry once every before-publish wrapper has accepted the event."""
     module = _detect_calling_module(event)
     _open(event, "" if module == "unknown" else f" from {_short(module)}")
 
 
-@hookimpl(tryfirst=True)
-def modulith_after_event_published(
-    event: Any, publication: EventPublication | EventPublishReceipt
-) -> None:
+def published(event: Any, receipt: EventPublishReceipt | None) -> None:
+    """Close the entry in the runtime's finally, even if pluggy skipped every hook."""
     entry = _publishing(event)
     if entry is None:
         return
-    if isinstance(publication, EventPublishReceipt) and publication.records:
-        names = ", ".join(_recipient(record) for record in publication.records)
-        entry.outcomes.append(f"saved in the outbox for {names}")
-    _close(entry)
+    with suppress(Exception, asyncio.CancelledError):
+        if receipt is not None and receipt.records:
+            names = ", ".join(_recipient(record) for record in receipt.records)
+            entry.outcomes.append(f"saved in the outbox for {names}")
+    with suppress(Exception, asyncio.CancelledError):
+        _close(entry)
 
 
-@hookimpl(tryfirst=True)
-def modulith_on_publish_error(event: Any, exception: BaseException) -> None:
+def publish_failed(event: Any, exception: BaseException) -> None:
     entry = _publishing(event)
     if entry is not None:
-        entry.outcomes.append(_style(f"publish FAILED: {_describe(exception)}", "red"))
-        _close(entry)
+        with suppress(Exception, asyncio.CancelledError):
+            entry.outcomes.append(_style(f"publish FAILED: {_describe(exception)}", "red"))
 
 
 def sent(event: Any, target: str) -> None:
@@ -257,15 +253,15 @@ def _publishing(event: Any) -> _Entry | None:
 
 
 def _close(entry: _Entry) -> None:
-    outcomes = ", ".join(entry.outcomes) or _style("nobody listens", "yellow")
-    name = _style(type(entry.event).__name__, bold=True)
-    lines = [f"{name}{entry.origin} → {outcomes}", *(f"  {line}" for line in entry.below)]
     parent = entry.parent
     # A chain of events that never ends must not keep every one of them alive.
     entry.parent = None
     _current.set(parent)
     with _lock:
         entry.done = True
+        outcomes = ", ".join(entry.outcomes) or _style("nobody listens", "yellow")
+        name = _style(type(entry.event).__name__, bold=True)
+        lines = [f"{name}{entry.origin} → {outcomes}", *(f"  {line}" for line in entry.below)]
         if parent is not None and not parent.done:
             parent.below += lines
             return

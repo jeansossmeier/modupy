@@ -24,8 +24,8 @@ from collections.abc import Callable, Collection, Iterable
 from contextvars import ContextVar
 from dataclasses import fields, replace
 from datetime import UTC, datetime
-from functools import partial
-from types import ModuleType
+from functools import partial, wraps
+from types import FunctionType, ModuleType
 from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import uuid4
 
@@ -101,6 +101,10 @@ def _is_regular_package(module: Any) -> bool:
 # stores the same name in the row's carrier
 # (``builtin.outbox._dispatch_broker_route``), so keep one spelling.
 _PUBLISHER_MODULE_HEADER = "publisher_module"
+# Older workers compare only package names and ignore this extra entry. It
+# distinguishes a selective retry (which may omit every shared listener)
+# from a stored list of modules whose listeners all succeeded.
+_SELECTIVE_PUBLISHER = "@listeners"
 
 
 # The driver the outbox uses for each database a URL can name, and the extra
@@ -342,6 +346,16 @@ def _module_being_imported() -> ModuleType | None:
     return None
 
 
+def _imported_binding(handler: Callable[..., Any]) -> Callable[..., Any]:
+    """Give each module registering the same async helper a distinct bus entry."""
+
+    @wraps(handler)
+    async def deliver(event: Any) -> None:
+        await handler(event)
+
+    return deliver
+
+
 def _waits_for_import_in(waiting: int | None, importing: int) -> bool:
     """Whether thread ``waiting`` is blocked on a module that thread ``importing`` is importing.
 
@@ -427,6 +441,10 @@ class Runtime:
 
         # Caller-supplied overrides via configure(). Applied during boot.
         self._config_overrides: dict[str, Any] = {}
+        # Stage package defaults separately until the import succeeds. Another
+        # thread can still change the process overrides while the import runs.
+        self._importing_package: tuple[int, str] | None = None
+        self._package_settings: dict[str, list[tuple[ModuleType, dict[str, Any]]]] = {}
         # Whether the current bootstrap has resolved the configuration, after
         # which a configure() call comes too late.
         self._configuration_read = False
@@ -442,6 +460,8 @@ class Runtime:
         # Listeners registered before bootstrap go here, then flush
         # into the real event bus once it exists.
         self._pending_listeners: list[tuple[type, Callable[..., Any]]] = []
+        # Queue positions, since a hook and an import can register the same handler.
+        self._hook_registrations: set[int] = set()
 
         # Module package whose import registered each listener (see
         # _owning_module_package), and the module packages a process-topology
@@ -450,6 +470,7 @@ class Runtime:
         # the first's) are consumed, dispatched or counted as local; with none
         # (single topology) every listener is local.
         self._listener_owners: dict[Callable[..., Any], str] = {}
+        self._listener_sources: dict[Callable[..., Any], str] = {}
         self._hosted_module: str | None = None
         self._cohosted_modules: tuple[str, ...] = ()
         # Event types a consumer in another process subscribes to, fully
@@ -465,7 +486,7 @@ class Runtime:
         # module packages an entry-point plugin imports while the plugin
         # manager loads, gets its _listener_owners entry from here at the commit
         # point; a failed bootstrap reads which module registered each one.
-        self._queued_listener_modules: dict[Callable[..., Any], tuple[str, ...]] = {}
+        self._queued_listener_modules: dict[int, tuple[str, ...]] = {}
         # In order, for the pytest plugin, which resets this runtime around a
         # test while the application's modules stay imported.
         self._import_time_calls: list[ImportTimeCall] = []
@@ -498,6 +519,7 @@ class Runtime:
         # disable=['modulith.observe-shield'], or replacing a built-in)
         # reachable from application configuration.
         self._disabled_plugins: list[str] = []
+        self._disable_plugins_configured = False
 
     # ----- Accessors (read-only views for plugins and tooling) -------------
 
@@ -553,7 +575,7 @@ class Runtime:
         observe-shield's ``modulith.observe-shield``), forwarded to
         ``create_plugin_manager(disable=...)``.
         """
-        repeat = partial(self.configure, **overrides)
+        module = _module_being_imported()
         with self._lock:
             if self._configuration_read:
                 # The override would be silently dropped — fail loudly instead.
@@ -579,7 +601,7 @@ class Runtime:
             # at bootstrap. Validated here — a bare string would silently
             # iterate as characters, disabling nothing.
             if "disable_plugins" in overrides:
-                disable = overrides.pop("disable_plugins")
+                disable = overrides["disable_plugins"]
                 if (
                     isinstance(disable, str)
                     or not isinstance(disable, list | tuple)
@@ -590,9 +612,18 @@ class Runtime:
                         "strings, e.g. configure(disable_plugins="
                         f"['modulith.observe-shield']); got {disable!r}"
                     )
-                self._disabled_plugins = list(disable)
+                overrides["disable_plugins"] = list(disable)
+            if module is not None:
+                repeat = partial(self.configure, **overrides)
+                self._import_time_calls.append(ImportTimeCall(module, repeat, is_setting=True))
+                active = self._importing_package
+                if active is not None and active[0] == threading.get_ident():
+                    self._package_settings.setdefault(active[1], []).append((module, overrides))
+                    return
+            if "disable_plugins" in overrides:
+                self._disabled_plugins = overrides.pop("disable_plugins")
+                self._disable_plugins_configured = True
             self._config_overrides.update(overrides)
-        self.remember_import_time_call(repeat, is_setting=True)
 
     def remember_import_time_call(
         self, repeat: Callable[[], object], *, is_setting: bool = False
@@ -628,6 +659,13 @@ class Runtime:
         # confusing failure when the queued listener is flushed at bootstrap.
         _require_async_handler(event_type, handler)
         importing = _importing_module_names()
+        if (
+            importing
+            and isinstance(handler, FunctionType)
+            and handler.__module__ != importing[0]
+            and _module_being_imported() is not None
+        ):
+            handler = _imported_binding(handler)
         self._register(event_type, handler, importing)
         self.remember_import_time_call(partial(self._register, event_type, handler, importing))
 
@@ -635,7 +673,18 @@ class Runtime:
         self, event_type: type, handler: Callable[..., Any], importing: tuple[str, ...]
     ) -> None:
         with self._lock:
+            if (
+                self._event_bus is None
+                and self._bootstrapping_thread == threading.get_ident()
+                and _module_being_imported() is None
+            ):
+                # Bootstrap itself (e.g. a plugin hook) will run again on retry.
+                # An outer module that started bootstrap doesn't own this listener.
+                self._hook_registrations.add(len(self._pending_listeners))
+                importing = ()
             owner = self._owning_module_package(importing)
+            if importing:
+                self._listener_sources[handler] = importing[0]
             if owner is not None:
                 self._listener_owners[handler] = owner
             if self._event_bus is not None:
@@ -654,7 +703,7 @@ class Runtime:
             else:
                 self._pending_listeners.append((event_type, handler))
                 if importing:
-                    self._queued_listener_modules[handler] = importing
+                    self._queued_listener_modules[len(self._pending_listeners) - 1] = importing
 
     def _register_on(
         self, event_bus: InMemoryEventBus, event_type: type, handler: Callable[..., Any]
@@ -803,7 +852,11 @@ class Runtime:
         ran = [self._hosted_module, *self._cohosted_modules]
         if event_type is not None and self._event_bus is not None:
             local = self.local_listeners(self._event_bus.listeners_for(event_type))
-            ran += [name for h in local if (name := self._publisher_name(h)) not in ran]
+            extra = dict.fromkeys(self._publisher_name(h) for h in local)
+            for package in ran:
+                extra.pop(package, None)
+            if extra:
+                ran.extend((_SELECTIVE_PUBLISHER, *extra))
         if self._cohosted_modules:
             ran = [name for name in ran if name not in failed]
         return ",".join(ran) or None
@@ -819,7 +872,11 @@ class Runtime:
         from .builtin.outbox import _listener_id
 
         owner = self._listener_owners.get(handler)
-        home = self._owning_module_package((getattr(handler, "__module__", None) or "",))
+        # A partial registered in orders and another registered in billing
+        # can wrap the same function. Only a registration *in* a shared file
+        # can represent the same listener in both workers.
+        source = self._listener_sources.get(handler) or getattr(handler, "__module__", None)
+        home = self._owning_module_package((source or "",))
         return owner if owner is not None and owner == home else _listener_id(handler)
 
     def bind_configured_outbox(self, bus: Any = None) -> None:
@@ -930,7 +987,26 @@ class Runtime:
             return event_types
         return [t for t in event_types if self.local_listeners(bus.listeners_for(t))]
 
-    async def publish(self, event: Any) -> None:
+    def _before_publish(self, event: Any, sync_module: str | None) -> None:
+        from .builtin.observability import _end_publish_span, _sync_caller
+
+        # Only the opening hooks need the other thread's caller. Listener
+        # tasks and any background work they start must not inherit it.
+        caller = _sync_caller.set((event, sync_module)) if sync_module is not None else None
+        try:
+            self._plugin_manager.hook.modulith_before_event_published(event=event)
+            if self._dev_events is not None:
+                self._dev_events.publishing(event)
+        except BaseException as exc:
+            # A wrapper can veto after tracing started. Neither public closing
+            # hook applies to a publish that the before hook never accepted.
+            _end_publish_span(exc)
+            raise
+        finally:
+            if caller is not None:
+                _sync_caller.reset(caller)
+
+    async def publish(self, event: Any, *, _sync_module: str | None = None) -> None:
         """Publish an event. Triggers bootstrap if not yet done.
 
         Sequence:
@@ -964,11 +1040,25 @@ class Runtime:
             if never_started:
                 outbox._warn_once_of_a_late_start()
         self._question_a_value_that_is_no_event(event, "publish")
-        assert self._plugin_manager is not None  # for type-checker
+        from .builtin.observability import _publish_scope
+
+        # A pluggy wrapper can abort before yielding to any closing hook.
+        # Own the lifetime of the built-in observers here, even in that case.
+        with _publish_scope():
+            self._before_publish(event, _sync_module)
+            dev_events = self._dev_events
+            receipt = None
+            try:
+                receipt = await self._publish_accepted(event)
+            finally:
+                if dev_events is not None:
+                    dev_events.published(event, receipt)
+
+    async def _publish_accepted(self, event: Any) -> EventPublishReceipt | None:
+        from .builtin import outbox
+
         pm = self._plugin_manager
-
-        pm.hook.modulith_before_event_published(event=event)
-
+        assert pm is not None
         if self._outbox_owns_dispatch():
             # Durable path: persist one record per listener inside the bound
             # transaction. Dispatch happens after commit via the adapter's
@@ -1016,10 +1106,11 @@ class Runtime:
             # nor the configured storage serializer's bytes.
             receipt = EventPublishReceipt(records=tuple(records))
             pm.hook.modulith_after_event_published(event=event, publication=receipt)
-            return
+            return receipt
 
         self._warn_once_if_not_saved(event)
         await self._dispatch_with_hooks(event)
+        return None
 
     def _question_a_value_that_is_no_event(self, event: Any, function: str) -> None:
         """Report a value whose class is no event class and has no listener.
@@ -1176,9 +1267,15 @@ class Runtime:
         original publish failure, which the caller always re-raises
         unchanged right after this call.
         """
-        if self._plugin_manager is None:
-            return
-        self._plugin_manager.hook.modulith_on_publish_error(event=event, exception=exc)
+        from .builtin.observability import _end_publish_span
+
+        try:
+            if self._plugin_manager is not None:
+                self._plugin_manager.hook.modulith_on_publish_error(event=event, exception=exc)
+        finally:
+            _end_publish_span(exc)
+            if self._dev_events is not None:
+                self._dev_events.publish_failed(event, exc)
 
     def _payload_is_observed(self) -> bool:
         """True when a hookimpl defined outside modulith receives a publication.
@@ -1382,7 +1479,24 @@ class Runtime:
         handlers = self.local_listeners(bus.listeners_for(type(event)))
         if publisher_module:
             publishers = set(publisher_module.split(","))
-            handlers = [h for h in handlers if self._publisher_name(h) not in publishers]
+            # Before the marker, a header could already hold both packages
+            # and shared listener ids. Module packages are direct children
+            # of the application package, even for a dotted application.
+            app = (self._hosted_module or "").rpartition(".")[0]
+            if _SELECTIVE_PUBLISHER in publishers or any(
+                name.rpartition(".")[0] != app for name in publishers
+            ):
+                # An older unscoped helper id cannot prove that a specific
+                # module's binding ran. Only its package can establish that.
+                handlers = [h for h in handlers if self._publisher_name(h) not in publishers]
+            else:
+                # A pre-upgrade broker message or outbox route only named
+                # modules. It includes shared listeners run by each owner.
+                handlers = [
+                    h
+                    for h in handlers
+                    if self._listener_owners.get(h, self._hosted_module) not in publishers
+                ]
         if not handlers:
             return
         trace_context = {"traceparent": traceparent} if traceparent else None
@@ -1781,6 +1895,12 @@ class Runtime:
             self._first_event_type = event_type
             try:
                 self._bootstrap()
+            except BaseException:
+                # Includes registrations made while the plugin manager loaded,
+                # before the provisional broker registry even existed.
+                with self._lock:
+                    self._rollback_registrations()
+                raise
             finally:
                 self._bootstrapping_thread = None
                 self._configuration_read = False
@@ -1815,20 +1935,33 @@ class Runtime:
         from .builtin.discovery import import_application_package
 
         with self._lock:
-            overrides, disabled_plugins = dict(self._config_overrides), self._disabled_plugins
+            self._importing_package = (threading.get_ident(), package)
         try:
             import_application_package(package)
         except BaseException:
-            # Python forgot the package, so a retry imports it, and configures, again.
             with self._lock:
-                self._config_overrides = overrides
-                self._disabled_plugins = disabled_plugins
-                self._drop_listeners_of_unloaded_modules()
+                # CLI inspection can import a package without running bootstrap.
+                if self._bootstrapping_thread is None:
+                    self._rollback_registrations()
             raise
+        finally:
+            with self._lock:
+                self._importing_package = None
+                # The retry reimports the failed module but skips its cached
+                # dependencies. Keep their calls, in order, as package defaults.
+                self._package_settings[package] = [
+                    (module, values)
+                    for module, values in self._package_settings.get(package, ())
+                    if sys.modules.get(module.__name__) is module
+                ]
         with self._lock:
-            self._config_overrides.update(overrides)
-            if disabled_plugins:
-                self._disabled_plugins = disabled_plugins
+            defaults: dict[str, Any] = {}
+            for _, values in self._package_settings.pop(package):
+                defaults.update(values)
+            disabled = defaults.pop("disable_plugins", None)
+            if disabled is not None and not self._disable_plugins_configured:
+                self._disabled_plugins = disabled
+            self._config_overrides = defaults | self._config_overrides
 
     def _bootstrap(self) -> None:
         """One-time initialization. Runs under ``_bootstrap_lock``.
@@ -2058,7 +2191,6 @@ class Runtime:
             # would leak it for the process lifetime.
             with self._lock:
                 self._config = None
-                self._drop_listeners_of_unloaded_modules()
             self._close_provisional_brokers(broker_registry)
             raise
 
@@ -2068,7 +2200,8 @@ class Runtime:
         # lands on this bus whether it comes before or after.
         with self._lock:
             self._flush_pending_listeners(event_bus, flushed)
-            for handler, importing in self._queued_listener_modules.items():
+            for index, importing in self._queued_listener_modules.items():
+                _, handler = self._pending_listeners[index]
                 owner = self._owning_module_package(importing)
                 if owner is not None:
                     self._listener_owners[handler] = owner
@@ -2080,6 +2213,7 @@ class Runtime:
             self._consumer_registry = consumer_registry
             self._modules = modules
             self._pending_listeners.clear()
+            self._hook_registrations.clear()
 
         # 7.5. Friendly startup banner so users see what's active.
         self._log_banner()
@@ -2126,28 +2260,38 @@ class Runtime:
                 self._register_on(event_bus, event_type, handler)
             return len(self._pending_listeners)
 
-    def _drop_listeners_of_unloaded_modules(self) -> None:
-        """Forget queued listeners registered by a module that has left ``sys.modules``.
+    def _rollback_registrations(self) -> None:
+        """Forget registrations that a retried hook or a fresh import will repeat.
 
         Python removes a module whose import raised, so the retry imports it
         again and registers its listeners a second time. Handlers from modules
         that stay imported are kept: their cached imports never register them
         again. The module that registered a handler is not always the one that
-        defines it: ``listener(Service().method)`` names the class's file. Each
-        dropped handler also
-        loses its ownership entry and its import-time call, which would otherwise
-        pin the dead module's namespace for the process lifetime.
+        defines it: ``listener(Service().method)`` names the class's file.
+        Dropped handlers also lose their ownership entries and import-time
+        calls, which would otherwise pin the dead module's namespace.
         """
         self._import_time_calls = [c for c in self._import_time_calls if c.is_current]
         kept: list[tuple[type, Callable[..., Any]]] = []
-        for event_type, handler in self._pending_listeners:
-            importing = self._queued_listener_modules.get(handler)
-            if importing is not None and importing[0] not in sys.modules:
-                self._listener_owners.pop(handler, None)
-                self._queued_listener_modules.pop(handler, None)
+        retained_origins: dict[int, tuple[str, ...]] = {}
+        dropped: set[Callable[..., Any]] = set()
+        for index, (event_type, handler) in enumerate(self._pending_listeners):
+            importing = self._queued_listener_modules.get(index)
+            if index in self._hook_registrations or (
+                importing is not None and importing[0] not in sys.modules
+            ):
+                dropped.add(handler)
             else:
+                if importing:
+                    retained_origins[len(kept)] = importing
+                    self._listener_sources[handler] = importing[0]
                 kept.append((event_type, handler))
+        for handler in dropped.difference(handler for _, handler in kept):
+            self._listener_owners.pop(handler, None)
+            self._listener_sources.pop(handler, None)
+        self._queued_listener_modules = retained_origins
         self._pending_listeners[:] = kept
+        self._hook_registrations.clear()
 
     @staticmethod
     def _close_provisional_brokers(registry: BrokerRegistry) -> None:
@@ -2312,13 +2456,22 @@ class Runtime:
             store = outbox._store
             waiter = getattr(store, "wait_for_dispatch", None) if store is not None else None
             if waiter is not None:
+                store_timeout: TimeoutError | None = None
                 try:
-                    await asyncio.wait_for(waiter(), outbox._shutdown_grace_seconds)
+                    async with asyncio.timeout(outbox._shutdown_grace_seconds):
+                        try:
+                            await waiter()
+                        except TimeoutError as error:
+                            # The store may fail while cleaning up a cancelled
+                            # wait, after our own grace period has already expired.
+                            store_timeout = error
                 except TimeoutError:
                     logger.warning(
                         "after-commit deliveries did not finish before the outbox had to stop "
                         "and were cancelled. Their events stay saved and are delivered again"
                     )
+                if store_timeout is not None:
+                    raise store_timeout
             self._owned_outbox = self._outbox_serializer = None
         except BaseException as exc:
             local_error = exc
@@ -2378,6 +2531,9 @@ class Runtime:
         self._teardown_test_resources()
         self._bootstrapped = False
         self._config_overrides = {}
+        self._package_settings.clear()
+        self._disable_plugins_configured = False
+        self._hook_registrations.clear()
         self._config = None
         self._plugin_manager = None
         if self._dev_events is not None:
@@ -2389,6 +2545,7 @@ class Runtime:
         self._modules = []
         self._pending_listeners = []
         self._listener_owners = {}
+        self._listener_sources = {}
         self._queued_listener_modules = {}
         self._hosted_module = None
         self._cohosted_modules = ()

@@ -33,7 +33,9 @@ import threading
 import time
 import warnings
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from textwrap import dedent
@@ -90,6 +92,83 @@ def test_publish_sync_no_running_loop_dispatches() -> None:
     publish_sync(Pinged(value=7))
 
     assert received == [7]
+
+
+def test_cold_publish_sync_releases_the_first_event(tmp_path: Path) -> None:
+    """A fresh interpreter has no persistent loop yet, regardless of test order."""
+    script = tmp_path / "cold.py"
+    script.write_text(
+        dedent(
+            """
+            import asyncio
+            import contextvars
+            import gc
+            import weakref
+            from dataclasses import dataclass
+
+            from modulith import configure, event, listener, publish_sync
+            from modulith.sync import _get_or_create_loop
+
+            configure(package="cold", auto_discover=False, observability=False)
+
+            @event
+            @dataclass(frozen=True)
+            class Ping:
+                value: int
+
+            request = contextvars.ContextVar("request")
+            refs = []
+
+            @listener
+            async def receive(evt: Ping) -> None:
+                assert request.get().value == evt.value
+
+            def send(value):
+                evt = Ping(value)
+                metadata = Ping(value)
+                refs.extend([weakref.ref(evt), weakref.ref(metadata)])
+                token = request.set(metadata)
+                try:
+                    publish_sync(evt, timeout=5)
+                finally:
+                    request.reset(token)
+
+            for value in range(5):
+                send(value)
+            # The caller can resume while the last loop callback is still
+            # returning the result. Let that callback unwind before collecting.
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), _get_or_create_loop()).result(5)
+            gc.collect()
+            assert not any(ref() is not None for ref in refs), [ref() for ref in refs]
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=tmp_path,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_sync_publisher_metadata_is_scoped_to_the_before_hook() -> None:
+    from modulith.builtin.observability import _sync_caller
+
+    configure(package="synctest", auto_discover=False)
+
+    @event
+    @dataclass(frozen=True)
+    class Tick:
+        pass
+
+    @listener
+    async def on_tick(evt: Tick) -> None:
+        assert _sync_caller.get() is None
+
+    publish_sync(Tick(), timeout=5)
 
 
 def test_publish_sync_from_worker_thread_dispatches() -> None:
@@ -797,6 +876,68 @@ def test_publishing_through_to_thread_does_not_starve_the_shared_executor() -> N
 
     assert failures == []
     assert sorted(done) == list(range(calls))
+
+
+@pytest.mark.parametrize(
+    ("custom_pool", "timeout", "copy_context"),
+    [
+        (False, 2.0, True),
+        (False, None, True),
+        (False, None, False),
+        (True, 0.1, True),
+        (True, None, True),
+    ],
+)
+def test_nested_async_offload_with_one_default_worker(
+    monkeypatch: pytest.MonkeyPatch, custom_pool: bool, timeout: float | None, copy_context: bool
+) -> None:
+    """Preserve loop affinity and bound the failure if a custom pool cannot help."""
+    configure(package="synctest", auto_discover=False)
+
+    @event
+    @dataclass(frozen=True)
+    class Outer:
+        pass
+
+    @event
+    @dataclass(frozen=True)
+    class Inner:
+        pass
+
+    loops: list[asyncio.AbstractEventLoop] = []
+    done = threading.Event()
+
+    @listener
+    async def start(evt: Outer) -> None:
+        loops.append(asyncio.get_running_loop())
+        if copy_context:
+            await asyncio.to_thread(publish_sync, Inner(), timeout=timeout)
+        else:
+            await loops[0].run_in_executor(None, partial(publish_sync, Inner(), timeout=timeout))
+
+    @listener
+    async def finish(evt: Inner) -> None:
+        loops.append(asyncio.get_running_loop())
+        # Bound even a regression with timeout=None, so pool shutdown can join.
+        async with asyncio.timeout(2):
+            await asyncio.to_thread(done.set)
+
+    loop = sync_module._get_or_create_loop()
+    # Exercise the real default executor with a single worker, and restore
+    # the original pool for other tests after the dispatch completes.
+    assert isinstance(loop._default_executor, sync_module._DaemonExecutor)
+    pool_type = ThreadPoolExecutor if custom_pool else sync_module._DaemonExecutor
+    pool = pool_type(max_workers=1)
+    with pool:
+        monkeypatch.setattr(loop, "_default_executor", pool)
+        if custom_pool:
+            expected = RuntimeError if timeout is None else sync_module.PublishSyncTimeout
+            with pytest.raises(expected, match="await publish"):
+                publish_sync(Outer(), timeout=5)
+        else:
+            publish_sync(Outer(), timeout=5)
+            assert done.is_set()
+            assert loops == [loop, loop]
 
 
 def test_background_work_started_under_a_nested_publish_finishes() -> None:

@@ -79,13 +79,16 @@ _THREADS = {
         import threading
 
         def run_both(**work):
+            # Keep a concurrent import's stderr from splitting a result line.
+            results = {}
+
             def run(name, call):
                 try:
                     call()
                 except BaseException as exc:
-                    print(name, "raised", type(exc).__name__, exc)
+                    results[name] = f"raised {type(exc).__name__} {exc}"
                 else:
-                    print(name, "finished")
+                    results[name] = "finished"
 
             threads = [
                 threading.Thread(target=run, args=item, daemon=True) for item in work.items()
@@ -94,6 +97,9 @@ _THREADS = {
                 thread.start()
             for thread in threads:
                 thread.join(20)
+            for name in work:
+                if name in results:
+                    print(name, results[name])
             print("stuck:", sum(thread.is_alive() for thread in threads))
     """,
     "signals.py": """

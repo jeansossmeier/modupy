@@ -145,6 +145,38 @@ async def test_failed_bootstrap_retry_keeps_already_imported_listeners(make_fake
     assert [e.order_id for e in orders.received] == ["o-retry"]
 
 
+async def test_retry_repeats_hook_registration_but_keeps_cached_imports(make_fake_app) -> None:
+    calls: list[str] = []
+
+    async def added_by_hook(evt: Any) -> None:
+        calls.append(evt.order_id)
+
+    class RegisterThenFail:
+        first = True
+
+        @hookimpl
+        def modulith_after_module_load(self, module: Any) -> None:
+            from fakeapp.orders import OrderCreated
+
+            _runtime.register_listener(OrderCreated, added_by_hook)
+            if self.first:
+                self.first = False
+                raise RuntimeError("try again")
+
+    make_fake_app({"orders": _LISTENER_MODULE})
+    configure(package="fakeapp")
+    _runtime._extra_plugins.append(RegisterThenFail())
+    with pytest.raises(RuntimeError, match="try again"):
+        _runtime.ensure_bootstrapped()
+
+    import fakeapp.orders as orders
+
+    evt = orders.OrderCreated("o-retry")
+    await _runtime.publish(evt)
+    assert orders.received == [evt]
+    assert calls == ["o-retry"]
+
+
 def test_register_brokers_hook_sees_resolved_config_during_bootstrap() -> None:
     """Making bootstrap atomic
     must NOT hide the resolved configuration from the broker-registration
@@ -428,6 +460,170 @@ def test_failed_package_import_forgets_what_the_package_configured(
 
     assert _runtime.config is not None
     assert _runtime.config.contracts_module == "second"
+
+
+def test_retry_keeps_settings_of_cached_imports(make_fake_app, monkeypatch) -> None:
+    make_fake_app(
+        {"orders": ""},
+        extra_files={
+            "settings.py": """
+                from modulith import configure
+
+                configure(contracts_module="events", strict_boundaries=True,
+                          disable_plugins=["modulith.observe-shield"])
+            """,
+            "__init__.py": """
+                import os
+                from . import settings
+                from modulith import configure
+
+                if os.getenv("STARTUP_FAILS"):
+                    configure(contracts_module="wrong", strict_boundaries=False, disable_plugins=[])
+                    raise RuntimeError("not ready")
+            """,
+        },
+    )
+    configure(package="fakeapp")
+    monkeypatch.setenv("STARTUP_FAILS", "1")
+    with pytest.raises(ConfigurationError, match="not ready"):
+        _runtime.ensure_bootstrapped()
+    assert "fakeapp.settings" in sys.modules
+
+    monkeypatch.delenv("STARTUP_FAILS")
+    _runtime.ensure_bootstrapped()
+    assert _runtime.config is not None
+    assert _runtime.config.strict_boundaries is True
+    assert _runtime.config.contracts_module == "events"
+    assert not _runtime.plugin_manager.has_plugin("modulith.observe-shield")
+
+
+def test_cached_settings_from_a_failed_package_do_not_apply_to_its_replacement(
+    make_fake_app,
+) -> None:
+    make_fake_app(
+        {"orders": ""},
+        extra_files={
+            "settings.py": """
+                from modulith import configure
+                configure(contracts_module="events", disable_plugins=["modulith.observe-shield"])
+            """,
+            "__init__.py": """
+                from . import settings
+                raise RuntimeError("app unavailable")
+            """,
+        },
+    )
+    make_fake_app({"orders": ""}, package_name="replacement")
+    configure(package="fakeapp")
+    with pytest.raises(ConfigurationError, match="app unavailable"):
+        _runtime.ensure_bootstrapped()
+    configure(package="replacement")
+    _runtime.ensure_bootstrapped()
+    assert _runtime.config is not None
+    assert _runtime.config.contracts_module == "contracts"
+    assert _runtime.plugin_manager.has_plugin("modulith.observe-shield")
+
+
+def test_retry_tracks_the_import_for_each_registration_of_the_same_handler(
+    make_fake_app, monkeypatch
+) -> None:
+    make_fake_app(
+        {"orders": ""},
+        extra_files={
+            "cached.py": """
+                from modulith.runtime import _runtime
+                class A: pass
+                class B: pass
+                async def handle(event): pass
+                _runtime.register_listener(A, handle)
+            """,
+            "__init__.py": """
+                import os
+                from . import cached
+                from modulith.runtime import _runtime
+                _runtime.register_listener(cached.B, cached.handle)
+                if os.getenv("STARTUP_FAILS"):
+                    raise RuntimeError("app unavailable")
+            """,
+        },
+    )
+    configure(package="fakeapp")
+    monkeypatch.setenv("STARTUP_FAILS", "1")
+    with pytest.raises(ConfigurationError, match="app unavailable"):
+        _runtime.ensure_bootstrapped()
+    monkeypatch.delenv("STARTUP_FAILS")
+    _runtime.ensure_bootstrapped()
+    from fakeapp import cached
+
+    bus = _runtime.event_bus
+    assert bus is not None
+    assert len(bus.listeners_for(cached.A)) == len(bus.listeners_for(cached.B)) == 1
+
+
+def test_explicit_empty_disabled_plugins_wins_over_package(make_fake_app) -> None:
+    make_fake_app(
+        {"orders": ""},
+        extra_files={
+            "__init__.py": """
+                from modulith import configure
+                configure(disable_plugins=["modulith.observe-shield"])
+            """
+        },
+    )
+    configure(package="fakeapp", disable_plugins=[])
+    _runtime.ensure_bootstrapped()
+    assert _runtime.plugin_manager.has_plugin("modulith.observe-shield")
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_concurrent_configure_during_package_import_is_not_lost(
+    make_fake_app, monkeypatch, retry: bool
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from modulith.builtin import discovery
+
+    entered = threading.Event()
+    resume = threading.Event()
+    original = discovery.import_application_package
+
+    def paused_import(package: str) -> Any:
+        entered.set()
+        assert resume.wait(5)
+        return original(package)
+
+    make_fake_app(
+        {"orders": ""},
+        extra_files={
+            "__init__.py": """
+                import os
+                from modulith import configure
+                configure(contracts_module="package_default")
+                if os.getenv("STARTUP_FAILS"):
+                    raise RuntimeError("retry me")
+            """
+        },
+    )
+    monkeypatch.setattr(discovery, "import_application_package", paused_import)
+    configure(package="fakeapp", contracts_module="initial")
+    if retry:
+        monkeypatch.setenv("STARTUP_FAILS", "1")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        bootstrap = pool.submit(_runtime.ensure_bootstrapped)
+        try:
+            assert entered.wait(5)
+            configure(contracts_module="latest")
+        finally:
+            resume.set()
+        if retry:
+            with pytest.raises(ConfigurationError, match="retry me"):
+                bootstrap.result(timeout=5)
+            monkeypatch.delenv("STARTUP_FAILS")
+            _runtime.ensure_bootstrapped()
+        else:
+            bootstrap.result(timeout=5)
+    assert _runtime.config is not None
+    assert _runtime.config.contracts_module == "latest"
 
 
 def test_failed_bootstrap_forgets_the_listeners_of_a_module_that_left_sys_modules(
@@ -1140,6 +1336,65 @@ class _FailingCloseRegistry(BrokerRegistry):
 
     async def close_all(self) -> None:
         raise RuntimeError("broker transport refused to close")
+
+
+@pytest.mark.parametrize("broker_fails", [False, True])
+async def test_shutdown_preserves_the_stores_own_timeout(broker_fails: bool) -> None:
+    from modulith.builtin import outbox
+
+    error = TimeoutError("driver timeout")
+
+    class TimedOut(StubStore):
+        async def wait_for_dispatch(self) -> None:
+            raise error
+
+    outbox.configure(TimedOut(), JsonEventSerializer(), start_loop=False)
+    if broker_fails:
+        _runtime._broker_registry = _FailingCloseRegistry()
+        with pytest.raises(ExceptionGroup) as group:
+            await _runtime.shutdown()
+        local, broker = group.value.exceptions
+        assert local is error
+        assert isinstance(broker, RuntimeError)
+    else:
+        with pytest.raises(TimeoutError) as driver:
+            await _runtime.shutdown()
+        assert driver.value is error
+
+
+async def test_shutdown_reports_a_store_timeout_during_cancellation(monkeypatch) -> None:
+    from modulith.builtin import outbox
+
+    class Busy(StubStore):
+        async def wait_for_dispatch(self) -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError as exc:
+                raise TimeoutError("cleanup timed out") from exc
+
+    outbox.configure(Busy(), JsonEventSerializer(), start_loop=False)
+    monkeypatch.setattr(outbox, "_shutdown_grace_seconds", 0.01)
+    with pytest.raises(TimeoutError, match="cleanup timed out"):
+        await _runtime.shutdown()
+
+
+async def test_shutdown_warns_only_when_the_drain_exceeds_grace(monkeypatch, caplog) -> None:
+    from modulith.builtin import outbox
+
+    cancelled = asyncio.Event()
+
+    class Busy(StubStore):
+        async def wait_for_dispatch(self) -> None:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+    outbox.configure(Busy(), JsonEventSerializer(), start_loop=False)
+    monkeypatch.setattr(outbox, "_shutdown_grace_seconds", 0.05)
+    await _runtime.shutdown()
+    assert cancelled.is_set()
+    assert "after-commit deliveries did not finish" in caplog.text
 
 
 async def test_shutdown_closes_brokers_even_when_local_drain_fails() -> None:

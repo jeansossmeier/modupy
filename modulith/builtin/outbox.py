@@ -538,6 +538,10 @@ _OPTIONAL_ROUTE_KEY = "optional_route"
 
 
 def _listener_id(handler: Any) -> str:
+    return _listener_names(handler)[0]
+
+
+def _listener_names(handler: Any) -> tuple[str, ...]:
     """Stable, module-qualified identity for a listener.
 
     ``__qualname__`` alone is not unique: two modules can each define a
@@ -549,12 +553,15 @@ def _listener_id(handler: Any) -> str:
     registered from two application modules would give both the same id; its
     id is prefixed with the registering module package (``orders:shared.X``)
     so each module's rows reach only that module's instance, in whichever
-    worker sweeps them. A plain function's id stays module-qualified only.
+    worker sweeps them. A function registered in its own package keeps its
+    plain qualified name. An imported helper gets the registering prefix.
 
     A ``functools.partial`` is named by the function it wraps (nested partials
     unwrapped): its ``repr`` embeds a memory address, which would give the row a
-    different id after every restart. Two partials of one function therefore
-    share an id, which ``_require_distinct_listener_ids`` refuses at publish.
+    different id after every restart. Prefix every imported binding, even
+    in the helper's own module, so a sibling never mistakes a fresh row
+    for an old unprefixed one. A shared file is its own registration site
+    regardless of which worker imported it first.
     """
     from .. import runtime as _rt
 
@@ -563,13 +570,22 @@ def _listener_id(handler: Any) -> str:
         named = named.func
     qualname = getattr(named, "__qualname__", None)
     if qualname is None:
-        return repr(named)
+        return (repr(named),)
     module = getattr(named, "__module__", None)
     base = f"{module}.{qualname}" if module else qualname
-    owner = None
-    if inspect.ismethod(handler) or getattr(handler, "__modulith_instance_listener__", False):
-        owner = _rt._runtime._listener_owners.get(handler)
-    return f"{owner}:{base}" if owner else base
+    rt = _rt._runtime
+    owner = rt._listener_owners.get(handler)
+    if owner and (
+        inspect.ismethod(handler) or getattr(handler, "__modulith_instance_listener__", False)
+    ):
+        return (f"{owner}:{base}",)
+    source = rt._listener_sources.get(handler)
+    if source and owner:
+        scope = rt._owning_module_package((source,)) or source
+        wrapped = getattr(handler, "__modulith_sync_wrapped__", handler)
+        if isinstance(wrapped, functools.partial) or not base.startswith(f"{scope}."):
+            return (f"{scope}:{base}", base)
+    return (base,)
 
 
 def _foreign_to_this_worker(listener_id: str | None) -> bool:
@@ -598,11 +614,18 @@ def _local_listener_ids() -> frozenset[str]:
     rt = _rt._runtime
     bus = rt.event_bus
     assert bus is not None  # sweeps dispatch nothing until bootstrap installs the bus
-    registered = {
-        _listener_id(handler)
-        for event_type in bus.registered_event_types()
-        for handler in rt.local_listeners(bus.listeners_for(event_type))
-    }
+    registered: set[str] = set()
+    aliases: set[str] = set()
+    current: set[str] = set()
+    for event_type in bus.registered_event_types():
+        for handler in bus.listeners_for(event_type):
+            name, *former = _listener_names(handler)
+            current.add(name)
+            if rt.local_listeners([handler]):
+                registered.add(name)
+                aliases.update(former)
+    # An alias must never claim a sibling's current, unprefixed function.
+    registered.update(aliases.difference(current, _renamed_listeners))
     renamed = {old for old, new in _renamed_listeners.items() if new in registered}
     return frozenset(registered | renamed)
 
@@ -1155,14 +1178,20 @@ def _resolve_listener(publication: EventPublication, event: Any) -> Any:
 
     bus = _rt._runtime.event_bus
     assert bus is not None and publication.listener is not None
-    handlers = {
-        _listener_id(handler): handler
-        for handler in _rt._runtime.local_listeners(bus.listeners_for(type(event)))
-    }
+    local = _rt._runtime.local_listeners(bus.listeners_for(type(event)))
+    handlers = {_listener_id(handler): handler for handler in local}
     saved_as = publication.listener
     for listener_id in (saved_as, _renamed_listeners.get(saved_as)):
         if listener_id in handlers:
             return handlers[listener_id]
+    target = _renamed_listeners.get(saved_as, saved_as)
+    legacy = [h for h in local if target in _listener_names(h)[1:]]
+    if len(legacy) == 1:
+        return legacy[0]
+    if legacy:
+        raise LookupError(
+            f"more than one listener formerly used {target!r}. {_renaming_advice(saved_as)}"
+        )
     advice = _renaming_advice(saved_as, *(handlers if len(handlers) == 1 else ()))
     raise LookupError(
         f"no registered listener {saved_as!r} for publication {publication.id}. {advice}. "

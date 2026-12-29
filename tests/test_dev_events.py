@@ -477,6 +477,66 @@ async def test_a_plugin_that_refuses_an_event_does_not_silence_the_next(
     assert len(_lines(capsys)) == 2
 
 
+async def test_wrapper_veto_restores_the_enclosing_publish(
+    make_fake_app: Callable[..., str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Guard:
+        @hookimpl(wrapper=True)
+        def modulith_before_event_published(self, event: object) -> Iterator[None]:
+            yield
+            if getattr(event, "order_id", "") == "bad":
+                raise PermissionError
+
+    payments = """
+        from modulith import listener, publish
+        from fakeapp.contracts import OrderCreated, PaymentReceived
+
+        @listener
+        async def charge(event: OrderCreated) -> None:
+            try:
+                await publish(PaymentReceived("bad"))
+            except PermissionError:
+                pass
+            await publish(PaymentReceived(event.order_id))
+    """
+    make_fake_app({**_SHOP, "payments": payments})
+    configure(package="fakeapp")
+    _runtime._extra_plugins.append(Guard())
+    from fakeapp.orders import create
+
+    with pytest.raises(PermissionError):
+        await create("bad")
+    await create("good")
+    assert _lines(capsys) == [
+        "event:    OrderCreated from orders → payments.charge N ms",
+        "event:      PaymentReceived from payments → orders.on_payment N ms",
+    ]
+
+
+async def test_cancelled_after_wrapper_does_not_swallow_this_or_the_next_event(
+    make_fake_app: Callable[..., str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Observer:
+        @hookimpl(wrapper=True)
+        def modulith_after_event_published(self, event: object) -> Iterator[None]:
+            if getattr(event, "order_id", "") == "first":
+                raise asyncio.CancelledError
+            yield
+
+    make_fake_app(_SHOP)
+    configure(package="fakeapp")
+    _runtime._extra_plugins.append(Observer())
+    from fakeapp.orders import create
+
+    await create("first")
+    await create("second")
+    expected = [
+        "event:    OrderCreated from orders → payments.charge N ms",
+        "event:      PaymentReceived from payments → orders.on_payment N ms",
+    ]
+    assert _lines(capsys) == expected * 2
+
+
 async def test_a_closed_stdout_does_not_fail_the_publish(
     make_fake_app: Callable[..., str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
