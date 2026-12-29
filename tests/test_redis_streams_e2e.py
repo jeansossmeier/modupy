@@ -153,6 +153,7 @@ def _loop_in_a_thread() -> Iterator[asyncio.AbstractEventLoop]:
 
 @contextlib.contextmanager
 def _no_resource_warning() -> Iterator[None]:
+    gc.collect()  # flush cyclic garbage from earlier tests before recording
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", ResourceWarning)
         yield
