@@ -17,6 +17,12 @@ from ..event_bus import attempt_note, listener_exc_info, log_listener_failure, w
 RECLAIMED_MID_DISPATCH = "reclaimed without completing (consumer crashed or wedged mid-dispatch)"
 
 
+class ClaimBatch(list[dict[str, Any]]):
+    """Claimed rows, with progress on stale dispatches withheld from the list."""
+
+    charged: int = 0
+
+
 def log_dead_letter(
     logger: logging.Logger,
     *,

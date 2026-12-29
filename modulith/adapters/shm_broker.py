@@ -520,6 +520,30 @@ class ShmBroker:
         the database broker applies, needed because a consumer that crashes
         mid-dispatch never reaches ``fail()`` to run the cap itself.
         """
+        return await self._claim_filtered(
+            group,
+            batch_size=batch_size,
+            consumer_name=consumer_name,
+            reclaim_stale_seconds=reclaim_stale_seconds,
+            max_attempts=max_attempts,
+            targets=targets,
+            exclude_ids=exclude_ids,
+            skip_interrupted_at=None,
+        )
+
+    async def _claim_filtered(
+        self,
+        group: str,
+        *,
+        batch_size: int,
+        consumer_name: str,
+        reclaim_stale_seconds: float,
+        max_attempts: int | None,
+        targets: list[str] | tuple[str, ...] | None,
+        exclude_ids: list[str] | None,
+        skip_interrupted_at: int | None,
+        dispatch_slots: int | None = None,
+    ) -> list[dict[str, Any]]:
         batch_size = _bounded_positive_int(
             batch_size,
             "batch_size",
@@ -534,6 +558,8 @@ class ShmBroker:
             max_attempts=max_attempts,
             targets=targets,
             exclude=running,
+            skip_interrupted_at=skip_interrupted_at,
+            dispatch_slots=dispatch_slots,
         )
 
     async def renew_claims(

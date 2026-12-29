@@ -186,7 +186,12 @@ from ..config import (
     _validate_sql_schema,
     retry_backoff_s,
 )
-from ._consumer_protocol import RECLAIMED_MID_DISPATCH, log_charged_reclaim, log_dead_letter
+from ._consumer_protocol import (
+    RECLAIMED_MID_DISPATCH,
+    ClaimBatch,
+    log_charged_reclaim,
+    log_dead_letter,
+)
 from ._dead_letter import DeadLetter
 from ._polling_consumer import PollingConsumer
 from ._state_path import default_state_directory, resolve_state_file
@@ -281,6 +286,9 @@ _SQLITE_BUSY_TOTAL_BUDGET_S = 2.0
 # Longest a SQLite write waits for a connection from the broker's pool, kept
 # apart from the lock budget above (see _write); SQLAlchemy's own pool_timeout.
 _SQLITE_CONNECTION_WAIT_S = 30.0
+# An injected SQLite StaticPool hands every checkout the same connection.
+# Its users, including brokers sharing that pool, must take turns until checkin.
+_sqlite_static_locks: weakref.WeakKeyDictionary[Any, asyncio.Lock] = weakref.WeakKeyDictionary()
 # Schema create is startup-only and may wait on a peer's create_all; allow a
 # longer wall budget / retry count than the hot-path write retries.
 _SQLITE_SCHEMA_BUSY_BUDGET_S = 15.0
@@ -1828,6 +1836,20 @@ class DatabaseBroker:
         sync_engine.dispose(close=False)
         _terminate_idle_connections(abandoned, sync_engine.dialect)
 
+    async def _checkout(
+        self, stack: AsyncExitStack, connection: AbstractAsyncContextManager[Any]
+    ) -> Any:
+        if self._is_sqlite:
+            from sqlalchemy.pool import StaticPool
+
+            pool = getattr(self._engine, "pool", None)
+            if isinstance(pool, StaticPool):
+                # Even a reader can roll back another checkout's transaction
+                # when it closes. Release only after the connection has closed.
+                lock = _sqlite_static_locks.setdefault(pool, asyncio.Lock())
+                await stack.enter_async_context(lock)
+        return await stack.enter_async_context(connection)
+
     @asynccontextmanager
     async def _opened(self, connection: AbstractAsyncContextManager[Any]) -> AsyncIterator[Any]:
         """Enter ``engine.connect()`` or ``engine.begin()`` within the call limit,
@@ -1842,7 +1864,7 @@ class DatabaseBroker:
         try:
             async with AsyncExitStack() as stack:
                 async with self._answer_within(self._call_timeout_s):
-                    conn = await stack.enter_async_context(connection)
+                    conn = await self._checkout(stack, connection)
                 sync_connection = getattr(conn, "sync_connection", None)
                 pooled = None if sync_connection is None else sync_connection.connection
                 try:
@@ -1948,7 +1970,10 @@ class DatabaseBroker:
         """
         if self._schema_is_ready():
             return
-        async with self._schema_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
+        async with (
+            self._answer_within(self._call_timeout_s),
+            self._schema_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock()),
+        ):
             if self._schema_is_ready():
                 return
             metadata, _, _ = broker_schema()
@@ -2162,7 +2187,7 @@ class DatabaseBroker:
                     queued_at = loop.time()
                     try:
                         async with asyncio.timeout(_SQLITE_CONNECTION_WAIT_S):
-                            conn = await stack.enter_async_context(self._engine.begin())
+                            conn = await self._checkout(stack, self._engine.begin())
                     except (TimeoutError, PoolTimeoutError) as exc:
                         raise TimeoutError(
                             "the SQLite database broker is still busy with earlier writes "
@@ -2682,13 +2707,16 @@ class DatabaseBroker:
         # publish to the target waits for one page, not the whole replay. A
         # crash between pages leaves the committed pages in place; the next
         # start replays the rest and the ledger skips what was delivered.
-        backlog = await self._write_target_locked(ordered_targets, register)
+        # Give each transaction its own deadline so a long replay can progress.
+        async with self._answer_within(self._call_timeout_s):
+            backlog = await self._write_target_locked(ordered_targets, register)
         for target, source_ids in backlog.items():
             for start in range(0, len(source_ids), _RETAINED_ID_CHUNK):
                 page = source_ids[start : start + _RETAINED_ID_CHUNK]
-                await self._write_target_locked(
-                    [target], functools.partial(self._replay_page, target, group, page)
-                )
+                async with self._answer_within(self._call_timeout_s):
+                    await self._write_target_locked(
+                        [target], functools.partial(self._replay_page, target, group, page)
+                    )
 
     async def _replay_page(self, target: str, group: str, page: list[str], conn: Any) -> None:
         """Fan one page of retained sources out to the replay groups.
@@ -2752,7 +2780,6 @@ class DatabaseBroker:
 
         return insert(subscription).values(rows)
 
-    @_on_owning_loop
     async def claim_batch(
         self,
         group: str,
@@ -2810,6 +2837,31 @@ class DatabaseBroker:
         one file run one at a time — see ``_supports_skip_locked`` and the
         module docstring.
         """
+        return await self._claim_filtered(
+            group,
+            batch_size=batch_size,
+            consumer_name=consumer_name,
+            reclaim_stale_seconds=reclaim_stale_seconds,
+            max_attempts=max_attempts,
+            targets=targets,
+            exclude_ids=exclude_ids,
+            skip_interrupted_at=None,
+        )
+
+    @_on_owning_loop
+    async def _claim_filtered(
+        self,
+        group: str,
+        *,
+        batch_size: int,
+        consumer_name: str,
+        reclaim_stale_seconds: float,
+        max_attempts: int | None,
+        targets: list[str] | tuple[str, ...] | None,
+        exclude_ids: list[str] | None,
+        skip_interrupted_at: int | None,
+        dispatch_slots: int | None = None,
+    ) -> list[dict[str, Any]]:
         await self._ensure_schema()
         server_version = await self._mysql_server_version()
         _require_skip_locked(self._engine, server_version)
@@ -2844,6 +2896,14 @@ class DatabaseBroker:
                     stmt = stmt.where(message.c.target.in_(list(targets)))
                 if exclude_ids:
                     stmt = stmt.where(message.c.id.not_in(exclude_ids))
+                if skip_interrupted_at is not None:
+                    stmt = stmt.where(
+                        or_(
+                            message.c.last_error.is_(None),
+                            message.c.last_error != RECLAIMED_MID_DISPATCH,
+                            message.c.attempts < skip_interrupted_at,
+                        )
+                    )
                 if _supports_skip_locked(self._engine, server_version):
                     stmt = stmt.with_for_update(skip_locked=True)
                 return [dict(row._mapping) for row in await conn.execute(stmt)]
@@ -2873,6 +2933,8 @@ class DatabaseBroker:
                 for row in rows
                 if row["status"] != "claimed" or not row["dispatch_started"]
             ]
+            if dispatch_slots is not None:
+                del uncharged_ids[dispatch_slots:]
 
             if uncharged_ids:
                 await conn.execute(
@@ -2924,7 +2986,8 @@ class DatabaseBroker:
                 )
 
             claimed_ids = set(uncharged_ids)
-            claimed_rows = [row for row in rows if row["id"] in claimed_ids]
+            claimed_rows = ClaimBatch(row for row in rows if row["id"] in claimed_ids)
+            claimed_rows.charged = len(charged)
             for row in claimed_rows:
                 row["dispatch_started"] = False
             return claimed_rows
@@ -2980,24 +3043,35 @@ class DatabaseBroker:
         """
         if not row_ids:
             return 0
-        from sqlalchemy import update
+        from sqlalchemy import func, select, text, update
 
         _, _, message = broker_schema()
+        owned = (
+            message.c.id.in_(row_ids),
+            message.c.status == "claimed",
+            message.c.claimed_by == consumer_name,
+        )
 
         async def op(conn: Any) -> int:
-            now = await self._now(conn)
-            values: dict[str, Any] = {"claimed_at": now}
+            # Take the write lock on every attempt before reading the clock.
+            # A wait longer than the lease would otherwise expire it on arrival.
+            if self._is_sqlite:
+                await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            else:
+                await conn.execute(select(message.c.id).where(*owned).with_for_update())
+            # Read server time in the UPDATE itself. PostgreSQL now() is
+            # fixed at transaction start, before the lock.
+            dialect = self._engine.dialect.name
+            values: dict[str, Any] = {}
+            if dialect == "postgresql":
+                values["claimed_at"] = func.clock_timestamp()
+            elif dialect in _MYSQL_FAMILY_DIALECTS:
+                values["claimed_at"] = text("UTC_TIMESTAMP(6)")
+            else:
+                values["claimed_at"] = await self._now(conn)
             if start_dispatch:
                 values["dispatch_started"] = True
-            result = await conn.execute(
-                update(message)
-                .where(
-                    message.c.id.in_(row_ids),
-                    message.c.status == "claimed",
-                    message.c.claimed_by == consumer_name,
-                )
-                .values(**values)
-            )
+            result = await conn.execute(update(message).where(*owned).values(**values))
             return int(result.rowcount or 0)
 
         async with self._answer_within(self._call_timeout_s):
@@ -3564,7 +3638,8 @@ class DatabaseBroker:
                 stale[str(target)] = int(count)
             return dict(sorted(stale.items()))
 
-        result: dict[str, int] = await self._write(op)
+        async with self._answer_within(self._call_timeout_s):
+            result: dict[str, int] = await self._write(op)
         return result
 
     @_on_owning_loop

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import threading
 import weakref
@@ -12,6 +13,8 @@ from functools import partial
 from typing import Any
 
 from ._shm_store import SqliteQueueStore
+
+logger = logging.getLogger("modulith.adapters.shm")
 
 
 class SerialStoreExecutor:
@@ -65,7 +68,32 @@ class SerialStoreExecutor:
             loop = asyncio.get_running_loop()
             operation = partial(self._invoke, method, args)
             future = loop.run_in_executor(self._executor, operation)
-            return await _await_settled(future)
+            try:
+                return await _await_settled(future)
+            except asyncio.CancelledError:
+                # A cancelled poll never receives the tokens of a claim that
+                # committed on the worker. Reconcile it before unlocking for close.
+                if method == "claim" and not future.cancelled() and future.exception() is None:
+                    await self._release_cancelled_claim(future.result())
+                raise
+
+    async def _release_cancelled_claim(self, rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            return
+        # Use the ordinary owner, generation and dispatch_started fences. A
+        # peer can already have reclaimed one of these rows in the meantime.
+        args = ([row["id"] for row in rows], rows[0]["claimed_by"])
+        loop = asyncio.get_running_loop()
+        try:
+            release = loop.run_in_executor(self._executor, self._invoke, "release_claims", args)
+            await _await_settled(release)
+        except Exception:
+            logger.warning(
+                "could not release %d rows from a cancelled claim; "
+                "another consumer can reclaim them when their leases expire",
+                len(rows),
+                exc_info=True,
+            )
 
     def _invoke(self, method: str, args: tuple[Any, ...]) -> Any:
         self._worker_thread_id = threading.get_ident()

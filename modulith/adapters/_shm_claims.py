@@ -15,7 +15,7 @@ from ..config import (
     DEFAULT_RETRY_BACKOFF_CAP_SECONDS,
     retry_backoff_s,
 )
-from ._consumer_protocol import RECLAIMED_MID_DISPATCH, log_charged_reclaim
+from ._consumer_protocol import RECLAIMED_MID_DISPATCH, ClaimBatch, log_charged_reclaim
 from ._shm_schema import immediate_transaction
 from ._shm_types import ClaimToken, require_consumer_name
 
@@ -80,12 +80,18 @@ def _target_filter(
 def _claim_filter(
     targets: list[str] | tuple[str, ...] | None,
     excluded: tuple[int, ...],
+    skip_interrupted_at: int | None,
 ) -> tuple[str, tuple[str | int, ...]]:
-    """``_target_filter``, also skipping the ``excluded`` deliveries."""
+    """Apply identical eligibility rules before each size and payload LIMIT."""
     clause, names = _target_filter(targets)
-    if not excluded:
-        return clause, names
-    return f"{clause} AND d.id NOT IN ({','.join('?' * len(excluded))})", (*names, *excluded)
+    params: tuple[str | int, ...] = names
+    if excluded:
+        clause += f" AND d.id NOT IN ({','.join('?' * len(excluded))})"
+        params += excluded
+    if skip_interrupted_at is not None:
+        clause += " AND (d.last_error IS NOT ? OR d.attempts < ?)"
+        params += (RECLAIMED_MID_DISPATCH, skip_interrupted_at)
+    return clause, params
 
 
 def claim(
@@ -100,6 +106,8 @@ def claim(
     backoff_base: float = DEFAULT_RETRY_BACKOFF_BASE_SECONDS,
     backoff_cap: float = DEFAULT_RETRY_BACKOFF_CAP_SECONDS,
     exclude: list[ClaimToken | str] | tuple[ClaimToken | str, ...] = (),
+    skip_interrupted_at: int | None = None,
+    dispatch_slots: int | None = None,
 ) -> list[dict[str, Any]]:
     """Atomically claim due pending work and abandoned stale claims.
 
@@ -121,17 +129,18 @@ def claim(
     backoff, with ``RECLAIMED_MID_DISPATCH`` as its ``last_error``.
     """
     consumer_name = require_consumer_name(consumer_name)
-    now = time.time()
-    cutoff = now - reclaim_stale_seconds
     excluded = tuple(ClaimToken.decode(value).delivery_id for value in exclude)
-    claimed: list[dict[str, Any]] = []
+    clause, params = _claim_filter(targets, excluded, skip_interrupted_at)
+    claimed = ClaimBatch()
     charged: list[tuple[sqlite3.Row, int, float | None]] = []
     with immediate_transaction(conn):
-        candidates = _merged_size_candidates(conn, group, now, cutoff, limit, targets, excluded)
+        now = time.time()
+        cutoff = now - reclaim_stale_seconds
+        candidates = _merged_size_candidates(conn, group, now, cutoff, limit, clause, params)
         affordable = _affordable_candidates(candidates, max_claim_bytes)
         if not affordable:
             return claimed
-        rows_by_id = _fetch_needed_rows(conn, group, now, cutoff, affordable, targets, excluded)
+        rows_by_id = _fetch_needed_rows(conn, group, now, cutoff, affordable, clause, params)
         for branch, delivery_id, _row_bytes in affordable:
             row = rows_by_id[delivery_id]
             charge = 1 if branch == "stale" and row["dispatch_started"] else 0
@@ -168,6 +177,8 @@ def claim(
                 )
                 charged.append((row, attempts, None))
                 continue
+            if dispatch_slots is not None and len(claimed) >= dispatch_slots:
+                continue
             generation = int(row["claim_generation"]) + 1
             conn.execute(
                 """
@@ -179,6 +190,7 @@ def claim(
                 (now, consumer_name, generation, attempts, delivery_id),
             )
             claimed.append(_claimed_row(row, group, consumer_name, generation, attempts))
+    claimed.charged = len(charged)
     for charged_row, charged_attempts, retry_after_s in charged:
         log_charged_reclaim(
             logger,
@@ -198,8 +210,8 @@ def _merged_size_candidates(
     now: float,
     cutoff: float,
     limit: int,
-    targets: list[str] | tuple[str, ...] | None = None,
-    excluded: tuple[int, ...] = (),
+    clause: str,
+    names: tuple[str | int, ...],
 ) -> list[tuple[str, int, int]]:
     """Merge each branch's own bounded, pre-sorted candidates into one list.
 
@@ -213,7 +225,6 @@ def _merged_size_candidates(
             row_bytes = int(row["payload_bytes"]) + int(row["headers_bytes"] or 0)
             yield (row["available_at"], int(row["delivery_id"]), branch, row_bytes)
 
-    clause, names = _claim_filter(targets, excluded)
     pending = _entries(
         conn.execute(_PENDING_SIZES_SQL.format(targets=clause), (group, now, *names, limit)),
         "pending",
@@ -253,13 +264,12 @@ def _fetch_needed_rows(
     now: float,
     cutoff: float,
     affordable: list[tuple[str, int, int]],
-    targets: list[str] | tuple[str, ...] | None = None,
-    excluded: tuple[int, ...] = (),
+    clause: str,
+    names: tuple[str | int, ...],
 ) -> dict[int, sqlite3.Row]:
     """Read full payload rows only for the exact ids the budget affords."""
     needed_pending = sum(1 for candidate in affordable if candidate[0] == "pending")
     needed_stale = len(affordable) - needed_pending
-    clause, names = _claim_filter(targets, excluded)
     rows_by_id: dict[int, sqlite3.Row] = {}
     if needed_pending:
         pending_sql = _PENDING_ROWS_SQL.format(targets=clause)
@@ -288,9 +298,10 @@ def renew_claims(
     if not tokens:
         return 0
     renewed = 0
-    now = time.time()
     started = ", dispatch_started=1" if start_dispatch else ""
     with immediate_transaction(conn):
+        # The wait for SQLite's writer can outlast the lease being renewed.
+        now = time.time()
         for token in tokens:
             cursor = conn.execute(
                 f"""

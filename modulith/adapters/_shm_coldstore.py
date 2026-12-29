@@ -129,6 +129,8 @@ class ShmColdStore(SerialStoreExecutor):
         max_attempts: int | None = None,
         targets: list[str] | tuple[str, ...] | None = None,
         exclude: list[ClaimToken | str] | None = None,
+        skip_interrupted_at: int | None = None,
+        dispatch_slots: int | None = None,
     ) -> list[dict[str, Any]]:
         if type(limit) is not int or limit < 1:
             raise ValueError("limit must be an integer >= 1")
@@ -144,6 +146,8 @@ class ShmColdStore(SerialStoreExecutor):
                 max_attempts,
                 None if targets is None else list(targets),
                 list(exclude or ()),
+                skip_interrupted_at,
+                dispatch_slots,
             ),
         )
 

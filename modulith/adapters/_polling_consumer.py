@@ -7,6 +7,7 @@ import logging
 import math
 import random
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import Any, Protocol, runtime_checkable
 
 from .._consumer import StartLock
@@ -14,7 +15,7 @@ from .._error_text import error_text, exception_text, is_store_error
 from .._health_failures import HealthFailures
 from .._shutdown import DEFAULT_STOP_TIMEOUT_S, cancel_and_wait
 from ..protocols import ConsumerHealth
-from ._consumer_protocol import OutageLog, PollingBroker
+from ._consumer_protocol import ClaimBatch, OutageLog, PollingBroker
 from ._delivery_dispatch import DeliveryDispatch, _DispatchGate
 
 _BACKOFF_BASE_S = 0.05
@@ -96,7 +97,15 @@ class PollingConsumer(DeliveryDispatch):
         self._health = ConsumerHealth(ready=False, status="stopped")
         self._health_failures = HealthFailures(completion_expiry_s=reclaim_stale_seconds)
         self._consecutive_failures = 0
-        self._gate = _DispatchGate(dispatch_concurrency, self._renew_deadline_s(), self._log_hold)
+        # Older polling brokers have no store-side retry filter. Keep the
+        # original prefetch bound and claim_batch signature for those brokers.
+        self._claim_filtered = getattr(broker, "_claim_filtered", None)
+        self._gate = _DispatchGate(
+            dispatch_concurrency,
+            self._renew_deadline_s(),
+            self._log_hold,
+            can_filter_claims=self._claim_filtered is not None,
+        )
         self._batches = set()
         self._outages = OutageLog(logger)
 
@@ -360,8 +369,26 @@ class PollingConsumer(DeliveryDispatch):
             self._consecutive_failures = 0
             self._store_call_worked("claim", self._group)
             if rows:
+                if self._should_stop():
+                    # The claim completed during drain. Hand it back here so
+                    # cancellation cannot catch a batch before its first step.
+                    await self._release_unstarted(
+                        [
+                            key
+                            for row in rows
+                            if isinstance(key := row.get("id"), str) and key.strip()
+                        ]
+                    )
+                    return
                 idle_empty_streak = 0
                 self._start_batch(rows)
+                continue
+            if isinstance(rows, ClaimBatch) and rows.charged:
+                # A whole page of stale dispatches can be charged without
+                # delivering a row. Yield and recheck stop and the gate
+                # before looking for fresh work on the next page.
+                idle_empty_streak = 0
+                await asyncio.sleep(0)
                 continue
             idle_empty_streak += 1
             delay = self._poll_interval_s
@@ -378,7 +405,17 @@ class PollingConsumer(DeliveryDispatch):
     async def _claim(self) -> list[dict[str, Any]]:
         stalled = asyncio.get_running_loop().call_later(_CLAIM_STALL_S, self._report_stalled_claim)
         try:
-            return await self._broker.claim_batch(
+            threshold = self._gate.blocked_retry_threshold(self._max_attempts)
+            claim = self._broker.claim_batch
+            if threshold is not None and self._claim_filtered is not None:
+                # Inspect a full batch for abandoned work. Only rows we
+                # actually take ownership of need a free dispatch slot.
+                claim = partial(
+                    self._claim_filtered,
+                    skip_interrupted_at=threshold,
+                    dispatch_slots=self._dispatch_concurrency - len(self._gate.running),
+                )
+            return await claim(
                 self._group,
                 batch_size=self._batch_size,
                 consumer_name=self._consumer_name,

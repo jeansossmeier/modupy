@@ -215,6 +215,8 @@ class SqliteQueueStore:
         max_attempts: int | None = None,
         targets: list[str] | None = None,
         exclude: list[ClaimToken | str] | None = None,
+        skip_interrupted_at: int | None = None,
+        dispatch_slots: int | None = None,
     ) -> list[dict[str, Any]]:
         return self._consumer_write(
             lambda: _shm_claims.claim(
@@ -229,6 +231,8 @@ class SqliteQueueStore:
                 self._retry_backoff_base_seconds,
                 self._retry_backoff_cap_seconds,
                 exclude or (),
+                skip_interrupted_at,
+                dispatch_slots,
             )
         )
 

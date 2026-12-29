@@ -30,6 +30,10 @@ _EXCLUSIVE_AFTER_ATTEMPTS = 2
 _MAX_HOLD_S = 10.0
 
 
+def _exclusive_after(max_attempts: int) -> int:
+    return min(_EXCLUSIVE_AFTER_ATTEMPTS, max_attempts - 1)
+
+
 def _describe_rows(rows: list[dict[str, Any]]) -> str:
     named = ", ".join(
         f"{row.get('event_type') or '<unknown event>'} on {row.get('target') or '<unknown>'}"
@@ -114,11 +118,14 @@ class _DispatchGate:
         limit: int,
         stuck_after_s: float,
         on_hold: Callable[[_Admission, float], None] | None = None,
+        *,
+        can_filter_claims: bool = False,
     ) -> None:
         self._limit = limit
         self._stuck_after_s = stuck_after_s
         self._hold_s = min(stuck_after_s / _MAX_LEASE_EXTENSION_FACTOR, _MAX_HOLD_S)
         self._on_hold = on_hold
+        self._can_filter_claims = can_filter_claims
         self._queue: deque[_Admission] = deque()
         self.running: set[_Admission] = set()
         self.last_start = -math.inf
@@ -148,9 +155,25 @@ class _DispatchGate:
         """How long until time alone makes room: a live suspect turning stuck or a hold ending."""
         if self._first() is not None:
             return math.inf
-        if len(self._queue) > self._limit:
+        if not self._can_filter_claims and len(self._queue) > self._limit:
             return min(self._aside_s(q) for q in self._queue)
         return self._wait_s(None)
+
+    def blocked_retry_threshold(self, max_attempts: int) -> int | None:
+        """After has_room(), every queued row waits for a different module.
+
+        Claim past those rows without accumulating more of them. An exclusive
+        retry blocks all interrupted rows, an ordinary retry only exclusive ones.
+        Once the other module releases them, _first() gives queued rows priority.
+        """
+        if not self._queue or not self._can_filter_claims:
+            return None
+        process = self._process
+        if process.next is not None or _live_s(
+            other for other in process.running - self.running if other.exclusive
+        ):
+            return 0
+        return _exclusive_after(max_attempts)
 
     async def enter(self, admission: _Admission) -> None:
         """Wait for ``admission``'s turn, then count its listener as running."""
@@ -407,8 +430,8 @@ class DeliveryDispatch:
 
     def _runs_exclusively(self, row: dict[str, Any]) -> bool:
         attempts = cast(int, row.get("attempts") or 0)
-        return row.get("last_error") == RECLAIMED_MID_DISPATCH and attempts >= min(
-            _EXCLUSIVE_AFTER_ATTEMPTS, self._max_attempts - 1
+        return row.get("last_error") == RECLAIMED_MID_DISPATCH and attempts >= _exclusive_after(
+            self._max_attempts
         )
 
     async def _dispatch_admitted(self, admissions: list[_Admission]) -> None:
@@ -441,10 +464,20 @@ class DeliveryDispatch:
         instead of leaving them to a stale reclaim ``_reclaim_stale_seconds`` later."""
         if not isinstance(self._broker, _ClaimReleaser):
             return
+        # Grace can expire even before the release acquires the store lock
+        # or a connection. Keep the entire operation alive and join it before
+        # stop() returns and the broker can close.
+        release = asyncio.create_task(
+            self._broker.release_claims(row_ids, consumer_name=self._consumer_name)
+        )
+        cancelled = None
+        while not release.done():
+            try:
+                await asyncio.wait({release})
+            except asyncio.CancelledError as exc:
+                cancelled = exc
         try:
-            await self._broker.release_claims(row_ids, consumer_name=self._consumer_name)
-        except asyncio.CancelledError:
-            raise
+            release.result()
         except Exception:
             self._logger.warning(
                 "could not release %d claimed rows the stop kept from their listeners; "
@@ -453,6 +486,8 @@ class DeliveryDispatch:
                 self._reclaim_stale_seconds,
                 exc_info=True,
             )
+        if cancelled is not None:
+            raise cancelled
 
     async def _release_interrupted(self, row_id: str, ran_s: float) -> None:
         """Hand back, uncharged, a row whose listener a stop cancelled.

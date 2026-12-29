@@ -42,7 +42,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import NullPool, StaticPool
 
 from modulith import (
     Broker,
@@ -1185,6 +1185,34 @@ async def test_claimed_row_not_redelivered_to_second_claim_same_group(engine: An
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("shared_engine", [False, True])
+async def test_concurrent_dispatch_starts_on_injected_sqlite_static_pool(
+    shared_engine: bool,
+) -> None:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
+    try:
+        broker = DatabaseBroker(engine=engine)
+        peer = DatabaseBroker(engine=engine) if shared_engine else broker
+        await broker.subscribe(["A"], "g")
+        for _ in range(2):
+            await broker.publish("A", b"{}", {"event_type": "A"})
+        rows = await broker.claim_batch("g", batch_size=2, consumer_name="worker")
+        assert len(rows) == 2
+        starts = await asyncio.gather(
+            *(
+                owner.renew_claims([row["id"]], consumer_name="worker", start_dispatch=True)
+                for owner, row in zip((broker, peer), rows, strict=True)
+            ),
+            return_exceptions=True,
+        )
+        assert starts == [1, 1]
+        ids = [row["id"] for row in rows]
+        assert await broker.release_claims(ids, consumer_name="worker") == 0
+        assert await broker.renew_claims(ids, consumer_name="worker") == 2
+    finally:
+        await engine.dispose()
+
+
 async def test_renew_claims_is_owner_guarded(engine: Any) -> None:
     """Only the claiming consumer can extend its own claims; a peer's renewal
     is a no-op (returns 0), exactly like the ack/fail owner-guards."""
@@ -1200,6 +1228,37 @@ async def test_renew_claims_is_owner_guarded(engine: Any) -> None:
     assert await broker.renew_claims(ids, consumer_name="c2") == 0  # not the owner
     assert await broker.renew_claims(ids, consumer_name="c1") == 1  # owner extends
     assert await broker.renew_claims([], consumer_name="c1") == 0  # empty = no-op
+
+
+@pytest.mark.parametrize(
+    ("dialect", "clock"),
+    [
+        ("postgresql", "clock_timestamp()"),
+        ("mysql", "UTC_TIMESTAMP(6)"),
+        ("mariadb", "UTC_TIMESTAMP(6)"),
+    ],
+)
+async def test_server_renewal_locks_the_rows_before_reading_the_clock(
+    dialect: str, clock: str
+) -> None:
+    statements: list[str] = []
+
+    async def execute(statement: Any) -> Any:
+        statements.append(str(statement))
+        return SimpleNamespace(rowcount=1)
+
+    @contextlib.asynccontextmanager
+    async def begin() -> AsyncIterator[Any]:
+        yield SimpleNamespace(execute=execute)
+
+    broker = DatabaseBroker(
+        engine=SimpleNamespace(dialect=SimpleNamespace(name=dialect), begin=begin)
+    )
+    assert await broker.renew_claims(["r1"], consumer_name="a", start_dispatch=True) == 1
+    lock, renewal = statements
+    assert "FOR UPDATE" in lock
+    assert clock in renewal
+    assert all("claimed_by" in stmt and "status" in stmt for stmt in statements)
 
 
 async def test_release_claims_hands_an_unstarted_claim_to_a_peer_at_once(engine: Any) -> None:
@@ -7230,6 +7289,61 @@ async def test_the_first_call_of_a_process_times_out_on_a_frozen_server(
 
     with pytest.raises(TimeoutError, match=r"did not answer within 0\.05s"):
         task.result()
+
+
+@pytest.mark.parametrize("operation", ["cold-publish", "warm-publish", "subscribe", "start"])
+async def test_server_timeout_covers_statements_after_connecting(
+    unanswering_broker: DatabaseBroker, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    broker = unanswering_broker
+    broker._schema_ready = operation != "cold-publish"
+    entered = asyncio.Event()
+
+    async def blocked(*args: Any) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    @contextlib.asynccontextmanager
+    async def begin() -> AsyncIterator[Any]:
+        yield SimpleNamespace(run_sync=blocked, execute=blocked)
+
+    monkeypatch.setattr(broker.engine, "begin", begin)
+    consumer = _inventory_consumer(broker)
+    if operation == "start":
+        call = consumer.start()
+    elif operation == "subscribe":
+        call = broker.subscribe(["t"], "g")
+    else:
+        call = broker.publish("t", b"{}", {"event_type": "t"})
+    task = asyncio.create_task(call)
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        done, _ = await asyncio.wait({task}, timeout=2)
+        assert done, f"{operation} never timed out"
+        with pytest.raises(TimeoutError, match=r"did not answer within 0\.05s"):
+            task.result()
+        assert broker._schema_ready == (operation != "cold-publish")
+        if operation == "start":
+            assert not consumer.health().ready
+            assert consumer._task is None
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await consumer.stop()
+
+
+async def test_cancelling_initial_schema_work_leaves_it_retryable() -> None:
+    engine = _BlockedSchemaEngine("postgresql")
+    broker = DatabaseBroker(engine=engine)
+    publish = asyncio.create_task(broker.publish("t", b"{}"))
+    await asyncio.wait_for(engine.conn.entered.wait(), 5)
+    publish.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await publish
+    assert not broker._schema_ready
+    engine.conn.release.set()
+    await asyncio.wait_for(broker._ensure_schema(), 5)
+    assert broker._schema_ready
 
 
 async def test_asking_who_subscribes_times_out_on_a_server_that_stops_in_a_statement(

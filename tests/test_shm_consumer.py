@@ -787,6 +787,44 @@ async def test_stopping_consumer_skips_claim_without_completing_it(broker: ShmBr
     assert await broker.renew_claims([row["id"]], consumer_name="worker-1") == 1
 
 
+@pytest.mark.parametrize("cancel_poll", [False, True], ids=["drain", "cancel"])
+async def test_stop_releases_a_claim_that_commits_during_shutdown(
+    broker: ShmBroker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_poll: bool
+) -> None:
+    consumer = _consumer(broker, InMemoryEventBus(), JsonEventSerializer())
+    consumer._stop_drain_grace_s = 0.01 if cancel_poll else 5
+    await broker.subscribe([TARGET], GROUP)
+    await broker.publish(TARGET, b"payload", {"event_type": EVENT_TYPE})
+    writer = sqlite3.connect(tmp_path / "consumer.db")
+    claiming = asyncio.Event()
+    claim = broker.claim_batch
+
+    async def blocked_claim(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        writer.execute("BEGIN IMMEDIATE")
+        claiming.set()
+        return await claim(*args, **kwargs)
+
+    monkeypatch.setattr(broker, "claim_batch", blocked_claim)
+    try:
+        await consumer.start()
+        await asyncio.wait_for(claiming.wait(), 5)
+        poll = consumer._task
+        assert poll is not None
+        stop = asyncio.create_task(consumer.stop())
+        await _until(lambda: consumer._stopping, timeout=5)
+        if cancel_poll:
+            await _until(lambda: poll.cancelling() > 0, timeout=5)
+        writer.rollback()
+        await asyncio.wait_for(stop, 5)
+    finally:
+        writer.close()
+        await consumer.stop()
+
+    assert _delivery_state(broker) == [("pending", 0)]
+    [row] = await claim(GROUP, batch_size=1, consumer_name="peer", reclaim_stale_seconds=3600)
+    assert row["claim_generation"] == 2
+
+
 async def test_stop_mid_batch_hands_the_deliveries_it_never_started_to_a_peer_at_once(
     broker: ShmBroker,
 ) -> None:
