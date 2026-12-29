@@ -57,6 +57,7 @@ import inspect
 import itertools
 import json
 import logging
+import math
 import operator
 import os
 import re
@@ -154,6 +155,8 @@ def _read_int(wire: Any, strict: bool) -> Any:
     if isinstance(wire, int):
         return wire
     if isinstance(wire, float):
+        if not math.isfinite(wire):
+            raise ValueError(f"cannot convert {wire!r} to int")
         return int(wire) if wire.is_integer() else wire
     if strict:
         return wire
@@ -766,6 +769,25 @@ _tie_lock = threading.RLock()
 _collecting: tuple[int, threading.Event] | None = None
 
 
+def _subclass_tags(base: type) -> frozenset[str]:
+    """Every ``_hint_tag`` currently carried by a subclass of ``base``.
+
+    Keeps only the tag strings, never references to the classes, so a ``gc.collect()``
+    inside ``_subclass_for_tag`` can still collect lingering subclasses.
+    """
+    tags: set[str] = set()
+    seen: set[type] = set()
+    pending: list[type] = type.__subclasses__(base)
+    while pending:
+        candidate = pending.pop()
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        tags.add(_hint_tag(candidate))
+        pending.extend(type.__subclasses__(candidate))
+    return frozenset(tags)
+
+
 def _tagged_subclasses(base: type, tag: str) -> list[type]:
     """Every class in ``base``'s subclass tree whose ``_hint_tag`` is ``tag``."""
     matches: list[type] = []
@@ -1081,6 +1103,7 @@ class _Reader:
         self.fitted: _Fitted = {}
         self.schemas: dict[int, _Schema] = {}
         self._subclasses: dict[tuple[int, str], type | None] = {}
+        self._subclass_tags: dict[int, frozenset[str]] = {}
 
     def event(self, cls: type, raw: Any, *, stored_as: str | None = None) -> Any:
         """Rebuild an event of class ``cls`` from its parsed JSON.
@@ -1167,10 +1190,14 @@ class _Reader:
         return wire
 
     def subclass(self, base: type, tag: str) -> type | None:
-        """``_subclass_for_tag``, which a payload that repeats a tag needs once."""
+        """``_subclass_for_tag``, indexed once per ``base`` for this decode."""
         key = id(base), tag
         if key not in self._subclasses:
-            self._subclasses[key] = _subclass_for_tag(base, tag)
+            base_id = id(base)
+            tags = self._subclass_tags.get(base_id)
+            if tags is None:
+                tags = self._subclass_tags[base_id] = _subclass_tags(base)
+            self._subclasses[key] = _subclass_for_tag(base, tag) if tag in tags else None
         return self._subclasses[key]
 
     def reason(self, exc: Exception) -> str:
@@ -1741,6 +1768,8 @@ class _LiteralShape(_ChoiceShape):
     def read(self, wire: Any, r: _Reader) -> Any:
         if _is_tagged(wire):
             return self._untagged(wire, r)
+        if id(type(wire)) not in self.forms:
+            return wire
         return self.values.get(repr(wire), wire)
 
     def read_key(self, text: str, r: _Reader) -> Any:
@@ -1759,6 +1788,17 @@ class _EnumShape(_ChoiceShape):
         self.choices = tuple(self.cls.__members__.values())
         self.forms = _ids(*(type(wire) for wire, _ in self.sent))
         self.exact = id(self.cls)
+        self._custom_lookup = type(self.cls) is not EnumType or getattr(
+            getattr(self.cls, "_missing_", None), "__func__", None
+        ) is not getattr(getattr(Enum, "_missing_", None), "__func__", None)
+        self._numeric_forms = bool(self.forms & _ids(int, float, bool))
+        if not self._custom_lookup:
+            maybe = self.forms
+            if self._numbered:
+                maybe |= _STR
+            if self._numeric_forms:
+                maybe |= _ids(int, float, bool)
+            self.maybe = maybe
         if issubclass(self.cls, (str, int, float)) and all(m == m.value for m in self.choices):
             self.as_is = self.bare = _NULL | _ids(self.cls)  # each is its own value
         elif all(id(type(m._value_)) in _AS_IS and m._value_ is m.value for m in self.choices):
@@ -1770,13 +1810,20 @@ class _EnumShape(_ChoiceShape):
         return self.encode(value) if type(value) is self.cls else self._write_other(value, w)
 
     def read(self, wire: Any, r: _Reader) -> Any:
-        if type(self.cls) is EnumType:  # the class's own first lookup, with no call
+        if type(self.cls) is EnumType and not (type(wire) is list or type(wire) is dict):
             try:
                 return self.cls._value2member_map_[wire]
             except (KeyError, TypeError):  # not a member's value, or unhashable
                 pass
         if _is_tagged(wire):
             return self._untagged(wire, r)
+        if not self._custom_lookup and id(type(wire)) not in self.forms:
+            if isinstance(wire, str) and self._numbered and not r.strict:
+                return self._call(wire, int(wire), r)
+            if not (isinstance(wire, (int, float)) and self._numeric_forms):
+                raise ValueError(
+                    f"expected {self.cls.__qualname__} value, got {type(wire).__name__}"
+                )
         try:
             return self._call(wire, wire, r)
         except ValueError:
@@ -1787,7 +1834,7 @@ class _EnumShape(_ChoiceShape):
                 except ValueError:
                     pass
             # A member value JSON lacks (a tuple, a Decimal) is stored in its JSON form.
-            if repr(wire) not in self.values:
+            if id(type(wire)) not in self.forms or repr(wire) not in self.values:
                 raise
             return self.values[repr(wire)]
 
@@ -2468,6 +2515,16 @@ class _UnionShape(_Shape):
             self.fitting |= _NULL
         self.maybe = _JSON - self.fitting
         self._certain: dict[int, bool] = {}
+        sole: dict[int, _Shape] = {}
+        if self.loop is None:
+            # Only container JSON types (dict, list) bypass the two-pass loop here;
+            # scalar strings can still parse leniently into int/float/bool members
+            # whose ``maybe`` omits ``str``.
+            for container in (dict, list):
+                matches = [leaf for leaf in leaves if id(container) in (leaf.fitting | leaf.maybe)]
+                if len(matches) == 1:
+                    sole[id(container)] = matches[0]
+        self._sole = sole
 
     def _flatten(
         self,
@@ -2621,6 +2678,8 @@ class _UnionShape(_Shape):
             # may carry list[int]: take the member its items have, else the tagged one.
             members = [member.real for member in found]
             lenient, ends, loop = members[:1], {}, None
+        elif (sole := self._sole.get(id(type(wire)))) is not None:
+            return sole.read(wire, r)
         nested = type(wire) is list or type(wire) is dict
         dry, strict = r.dry, r.strict
         tried: list[_Try] = []

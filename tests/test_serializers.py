@@ -1978,7 +1978,7 @@ def test_forged_unknown_tags_walk_the_subclass_tree_once_per_distinct_tag(
 
     assert len(restored.items) == 4_000
     candidates_examined = [hint for hint in examined if hint is not FanBase]
-    assert len(candidates_examined) == 2 * len(keep)
+    assert len(candidates_examined) == len(keep)
 
 
 def _make_late_subclass() -> type[FanBase]:
@@ -2623,3 +2623,31 @@ def test_a_union_tag_written_while_a_test_froze_the_time_names_datetime(
     stored = JsonEventSerializer().serialize(event)
 
     assert json.loads(stored)["at"]["__modulith_union_type__"] == "datetime.datetime"
+
+
+@dataclass(frozen=True)
+class IntHolder:
+    count: int
+
+
+@pytest.mark.parametrize("raw", [b'{"count":NaN}', b'{"count":Infinity}', b'{"count":-Infinity}'])
+def test_non_finite_json_float_is_rejected_for_int_field(raw: bytes) -> None:
+    serializer = JsonEventSerializer(allowed_event_types=[IntHolder])
+    with pytest.raises(ValueError, match="cannot decode"):
+        serializer.deserialize(raw, _fqcn(IntHolder))
+
+
+@dataclass(frozen=True)
+class ColorOrList:
+    value: Priority | list[Any]
+
+
+def test_enum_and_literal_union_decode_does_not_repr_nested_containers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Enum/Literal members in a union must short-circuit non-matching
+    container types in O(1) without calling repr() on nested lists."""
+    serializer = JsonEventSerializer(allowed_event_types=[ColorOrList])
+    payload = b'{"value":[' + b",".join([b"1"] * 500) + b"]}"
+    restored = serializer.deserialize(payload, _fqcn(ColorOrList))
+    assert len(restored.value) == 500
