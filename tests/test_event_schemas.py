@@ -572,7 +572,8 @@ def test_version_2_lists_sets_and_rich_enums_can_be_refreshed(shop) -> None:
     original = RECORD.read_bytes()
     result = shop.run("verify")
     assert result.exit_code == 0, result.output
-    assert "modulith events --update-schemas" in " ".join(result.stdout.split())
+    assert "modulith events --migrate-schemas" in " ".join(result.stdout.split())
+    assert "--update-schemas" not in result.stdout
     assert RECORD.read_bytes() == original
 
     shop.release(source.replace("    PAID =", "    EXTRA = 'extra'\n    PAID ="))
@@ -583,7 +584,7 @@ def test_version_2_lists_sets_and_rich_enums_can_be_refreshed(shop) -> None:
     shop.release(source.replace("    PAID = (1, 'x')\n", ""))
     assert "`status` no longer accepts" in _breaking(shop.run("verify"))
     shop.release(source)
-    updated = shop.run("events", "--update-schemas")
+    updated = shop.run("events", "--migrate-schemas")
     assert updated.exit_code == 0, updated.output
     assert "accepted:" not in updated.stdout
     assert json.loads(RECORD.read_bytes())["version"] == 3

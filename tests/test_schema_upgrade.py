@@ -94,6 +94,8 @@ def test_v2_projection_matches_the_original_writer(release, source, fields, row)
     original = _v2(fields)
     checked = _run("verify")
     assert checked.exit_code == 0, checked.output
+    assert "--migrate-schemas" in checked.stdout
+    assert "--update-schemas" not in checked.stdout
     assert RECORD.read_bytes() == original
     serializer = JsonEventSerializer(allowed_event_types=[PLACED])
     assert serializer.serialize(serializer.deserialize(row, PLACED)) == row
@@ -142,6 +144,8 @@ def test_missing_v2_key_precedence_is_unknown_even_if_the_types_match(release) -
     checked = _run("verify")
     assert checked.exit_code == 0, checked.output
     assert "compatibility is unknown" in " ".join(checked.stdout.split())
+    assert "--migrate-schemas" in checked.stdout
+    assert "--update-schemas" not in checked.stdout
     assert "stored events survive" not in checked.stdout
     assert RECORD.read_bytes() == original
     serializer = JsonEventSerializer(allowed_event_types=[PLACED])

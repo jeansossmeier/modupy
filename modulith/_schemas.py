@@ -763,8 +763,7 @@ def compare(recorded: dict[str, _Fields], events: EventClasses) -> list[SchemaCh
             if legacy and not unknown:
                 notes.append(
                     f"The version 2 record of {short} cannot distinguish lists from sets or "
-                    "some enum values from strings. Run `modulith events --migrate-schemas` "
-                    "on unchanged definitions."
+                    "some enum values from strings. Check representative stored events."
                 )
             if unknown:
                 record = "version 2 record" if legacy else "record"
@@ -781,7 +780,12 @@ def compare(recorded: dict[str, _Fields], events: EventClasses) -> list[SchemaCh
                         )
             changes.append(
                 SchemaChange(
-                    name, f"{name} unrecorded", " ".join(notes), False, location, bool(unknown)
+                    name,
+                    f"{name} unrecorded",
+                    " ".join(notes),
+                    False,
+                    location,
+                    legacy or bool(unknown),
                 )
             )
     for name in sorted(new):

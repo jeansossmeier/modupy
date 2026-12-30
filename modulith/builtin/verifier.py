@@ -893,23 +893,25 @@ def _check_event_schemas(all_modules: list[ModuleInfo]) -> list[Violation]:
         )
         for failure in events.not_imported
     ]
-    violations += [
-        _finding(
-            _owning_module(change.event, all_modules) or nowhere,
-            rule="event-schema",
-            message=change.message,
-            advice=(
-                f"If no such event is left, accept the change with {update}."
-                if change.breaking
-                else f"Run {update} and commit {path.name}."
-            ),
-            subjects=[change.subject],
-            severity=ViolationSeverity.ERROR if change.breaking else ViolationSeverity.WARNING,
-            location=change.location,
-            known=False,
+    for change in compare(recorded, events):
+        if change.breaking:
+            advice = f"If no such event is left, accept the change with {update}."
+        elif change.uncertain:
+            advice = "On unchanged definitions, run `modulith events --migrate-schemas`."
+        else:
+            advice = f"Run {update} and commit {path.name}."
+        violations.append(
+            _finding(
+                _owning_module(change.event, all_modules) or nowhere,
+                rule="event-schema",
+                message=change.message,
+                advice=advice,
+                subjects=[change.subject],
+                severity=ViolationSeverity.ERROR if change.breaking else ViolationSeverity.WARNING,
+                location=change.location,
+                known=False,
+            )
         )
-        for change in compare(recorded, events)
-    ]
     return violations
 
 
