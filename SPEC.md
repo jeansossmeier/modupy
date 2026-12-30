@@ -348,8 +348,11 @@ The comma-separated `publisher_module` header records work already done.
 With only package names, skip each named module's listeners, including
 listeners it registered from shared files. When the list contains
 `@listeners`, skip module-local registrations by package and shared
-registrations by the listener ids in the list. Older mixed lists of
-package and listener names use this same rule. Run all listeners if the
+registrations by the listener ids in the list. Older mixed lists used
+the defining module of each function. For those lists, match the old
+listener names before inferring packages, including a listener defined
+in the application root. An unscoped helper name alone cannot establish
+that a different module ran its own binding. Run all listeners if the
 header is absent. Acknowledge once the remaining listeners succeed.
 
 **`HealthAwareConsumer`** — optional capability layered on `Consumer`:
@@ -839,7 +842,9 @@ An event outlives the code that published it: rows wait in the outbox, messages 
 | a new field with a default; `None`, an enum value or a union member newly accepted; a new event | warning until it is recorded. It adds which new forms a process still running the old version cannot read: a new enum value, union member or subclass, or a new field of a nested value |
 | field order, another default, a method, another name for the same type | nothing |
 
-Running `modulith events --update-schemas` again accepts the change, and prints each breaking one it accepts. The rule has the usual ways out: an ignore comment on the `class` line, the baseline and `disabled_rules`. The record is the opt-in: without the file nothing is compared. An event class that another distribution defines is not recorded; that project keeps its own.
+Use `modulith events --migrate-schemas` on unchanged definitions to upgrade an existing record. The command reports unknown compatibility and refuses to replace the record on a known breaking change. Running `modulith events --update-schemas` again accepts the change and prints each breaking one it accepts.
+
+The `event-schema` rule honors an ignore comment on the `class` line, the baseline and `disabled_rules`. Without a record there is nothing to compare. Each distribution keeps its own record of the events it defines.
 
 An event may be defined in a file that startup does not import, such as one only `main.py` loads. Once there is a record, `verify` and `doctor` import such a file to compare its events, as `modulith events --update-schemas` does to record them, and leave out any listener it registers. When that import fails, `verify` warns with the file and the reason, and the events keep their recorded fields. A starting application imports nothing for this check.
 

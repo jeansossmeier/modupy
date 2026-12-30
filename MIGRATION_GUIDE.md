@@ -435,12 +435,21 @@ that a saved one could not survive. `modulith outbox log <order id>` shows what
 happened to one order, and `modulith doctor` says before a deploy whether the
 outbox can work.
 
-If you already record schemas, run `modulith verify` on the unchanged
-application after upgrading. Review the diff from
-`modulith events --update-schemas` before changing event types. Version 2
-records still load, but cannot tell you the original order of untagged
-union members or distinguish a set from a list. Upgrade CI before
-committing the new version 3 record.
+If you already record schemas, upgrade CI and your development environment
+first. Keep the event definitions unchanged and run
+
+```bash
+modulith verify
+modulith events --migrate-schemas
+git diff -- .modulith-event-schemas.json
+```
+
+Migration leaves the file untouched if it detects a breaking change.
+Review warnings before committing the version 3 record. Version 2 cannot
+tell you the original order of untagged union members or distinguish a
+set from a list. Check representative stored payloads for those cases.
+Reserve `--update-schemas` for creating the first record or accepting
+changes you have reviewed, including breaking ones.
 
 Now `publish()` calls inside a transaction are atomically persisted.
 A crash after the commit does not lose the event. Rolled-back transactions
@@ -712,6 +721,12 @@ flowchart LR
     E -->|"no, --force<br>cannot help"| X
 ```
 
+Extraction checks the listeners loaded by the application entry point as
+well as the ones found by module discovery. If only `main.py` imports
+`mail.handlers`, move that import into `mail/__init__.py` so the worker
+registers the same listeners. Give the service its production broker URL
+at deployment time. The generated template leaves it blank.
+
 Extraction imports the configured application and module packages, so run it
 only against trusted source. It stages output before publishing it and rejects
 non-empty targets, output symlinks, output inside the source package, and
@@ -931,7 +946,23 @@ reads a matching tag as a union value. A bare `dict` preserves the raw
 dictionary. Keep the original union annotation until old messages have
 drained if you are narrowing a union to a bare dictionary.
 
+### Enum keys in stored events
+
+JSON object keys are strings. If an enum has both `TEXT = "1"` and
+`ONE = 1`, older writers could store the same key for either member.
+The reader keeps the selection made by release 0.13.2. A development
+build that picked the first matching member could read the same row
+differently. Compare affected rows with the original business records
+before upgrading. A schema refresh cannot recover the missing distinction.
+Use unique wire values for keys, including across enums in a union.
+
 ### Partials of shared functions
+
+When workers run different versions, an old broker header can name
+the helper without naming the file that registered its partial. If the
+header omits this worker's package, its independent binding still runs.
+This can repeat a shared registration during a rolling upgrade. Keep
+listeners idempotent and drain old messages before relying on scoped ids.
 
 If `shop.orders` calls `listener(partial(notify, ...))` for a function
 defined in `shop.shared`, new outbox rows name
@@ -939,6 +970,13 @@ defined in `shop.shared`, new outbox rows name
 imported function directly, and to partials of a function in orders itself.
 A worker with one matching binding can still deliver rows saved as
 `shop.shared.notify` unless another current listener owns that id.
+
+If billing binds a function defined inside the orders module, its worker
+may never load the orders manifest. The unprefixed name could still
+identify a current orders listener. A worker without the sibling's
+registration inventory leaves that name to its owner. Use an explicit
+mapping to the scoped billing id only after confirming which rows belong
+to billing and that no current listener uses the old id.
 
 If several modules bind the same function, the old id cannot identify
 the intended binding across workers. Drain those rows before upgrading.

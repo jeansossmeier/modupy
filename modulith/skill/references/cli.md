@@ -226,7 +226,9 @@ payments:
 ### `modulith events`
 
 ```text
-modulith events [NAME] [--json] [--update-schemas]
+modulith events [NAME] [--json]
+modulith events --update-schemas
+modulith events --migrate-schemas
 ```
 
 Shows, for every event, each place that builds it (`from`) and each listener that receives it (`to`), with module, function and `file:line`. It reads the source and the listeners registered at startup, so it needs no manifest, database or broker.
@@ -235,7 +237,8 @@ Shows, for every event, each place that builds it (`from`) and each listener tha
 |---|---|---|
 | `NAME` | all events | only this event, or only the events this module publishes or receives |
 | `--json` | off | one JSON object on stdout: `events` (each with `name`, `type`, `location`, `externalized`, `publishers`, `listeners`) and `not_connected` (each with `problem`, `event`, `message`, `location`, `fix`) |
-| `--update-schemas` | off | records every event's fields in `.modulith-event-schemas.json`, here or beside `pyproject.toml`; commit it. Not with `NAME` or `--json` |
+| `--update-schemas` | off | creates `.modulith-event-schemas.json` or accepts reviewed changes, including breaking changes. Use alone and commit the record |
+| `--migrate-schemas` | off | upgrades an existing record on unchanged event definitions. Use alone. A known break leaves the file untouched and exits 1. Review warnings against stored events |
 
 ```text
 $ modulith events

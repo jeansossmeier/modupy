@@ -89,8 +89,8 @@ Register a listener for a specific event type.
 
 The event type is inferred from the function's first argument
 annotation. Listeners may be ``async def`` (preferred) or ``def``.
-Sync listeners run in the event loop's default executor so they never
-block the event loop. Note that multiple sync listeners for the same
+Sync listeners run in the event loop's default executor or in a dedicated
+listener pool on the persistent sync loop. Multiple sync listeners for the same
 event run concurrently on separate executor threads — see
 ``modulith.sync.wrap_sync_listener`` for the sharp edges around shared
 sessions/resources.
@@ -191,7 +191,7 @@ Detection strategy:
 
 In async listeners prefer ``await publish(event)``. When synchronous code
 called via ``asyncio.to_thread`` publishes again, the daemon loop uses its
-listener pool for that dispatch's thread work. A custom default executor
+own separate pool for that dispatch's thread work. A custom default executor
 or another level of nesting can exhaust the available workers. In these
 cases an unbounded nested wait raises RuntimeError.
 

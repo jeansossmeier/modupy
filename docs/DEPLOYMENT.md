@@ -545,6 +545,11 @@ imported is named with the reason, and its events stay recorded as they were:
 Then accept the change with `modulith events --update-schemas` and commit the
 file with it. The command prints each breaking change it accepts.
 
+When upgrading modupy with the same application code, use
+`modulith events --migrate-schemas`. A known breaking change stops migration
+before the record is written. Review warnings about older records against
+samples of stored messages before rolling out.
+
 ### Reference: outbox details
 
 **Stored listener ids.** Each outbox row names its listener. A plain function
@@ -553,6 +558,10 @@ application module is stored as `<module package>:<class module>.<ClassName>`,
 for example `myapp.orders:myapp.shared.Notifier`, and a bound method as
 `<module package>:<class module>.<ClassName>.<method>`, so one class used by
 two modules is delivered per module.
+
+If the registration itself lives in a shared file, the id uses that file's
+module as its prefix. This keeps one shared instance or bound method from
+running again when another worker imports the same file.
 
 A module registering an imported function or a `functools.partial` gets its
 own prefix, for example `myapp.orders:myapp.shared.notify`. For partials

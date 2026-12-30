@@ -777,6 +777,7 @@ Every single-value setting under `[tool.modulith]` can also come from an environ
 | `modulith dev myapp.main:app` | runs with auto-reload and prints one line per event | local development |
 | `modulith events` | shows who publishes each event, who listens, and what is not connected; name an event or a module to see only that | finding your way, before changing an event |
 | `modulith events --update-schemas` | records the fields of every event, so `verify` can guard them | once you use the outbox or a broker |
+| `modulith events --migrate-schemas` | upgrades an existing record and stops on known breaking changes | after upgrading modupy, before editing event classes |
 | `modulith info` | shows the detected package, modules and settings | finding your way |
 | `modulith verify` | checks module boundaries, listeners nothing imports and recorded events | CI, and AI agents |
 | `modulith doctor` | says whether the app can start, the broker and the outbox answer, and how healthy both are | before a deploy, in incidents |

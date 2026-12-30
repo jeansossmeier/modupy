@@ -125,6 +125,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 #### Events that were lost or stuck
 
+- Workers recognize failed partials in older mixed broker headers and keep shared listener bindings distinct. A worker importing a helper from a sibling no longer treats the sibling's own outbox row as its legacy alias
+- Database claims cancelled at commit return unstarted rows. SQLite lease renewals wait for readers that would otherwise block commit
 - Orders and billing can each register a partial of the same shared function. Delivering to orders no longer silently acknowledges billing's copy. Consumers also recognize older module-only headers when replaying stored events
 - A savepoint opened before the outbox was configured can roll back without its events resurfacing at the next commit. A worker whose claim was taken over can no longer complete the new owner's delivery
 - Database and shared-memory workers keep taking fresh deliveries when retries pile up. Lease renewal accounts for time spent waiting on a SQLite writer, and stopping a shared-memory worker releases claims still being acquired
@@ -151,6 +153,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 #### Hangs and crashes
 
+- A listener cancelling itself no longer stops the outbox sweep. Shutdown requests cancellation on each delivery's own loop and reports work still running
+- Nested `publish_sync()` calls use a separate pool for thread work and respect one timeout across thread startup and dispatch
 - An event that keeps killing a worker that several modules share no longer uses up the attempts of the other modules' events. When it has killed the worker twice, it runs with nothing beside it: the other modules wait up to 10 seconds, and a WARNING names the event and its listener
 - The first `publish()` could freeze the whole process when another thread was importing one of the application's modules at that moment
 - `publish_sync()` calls no longer block one another under load, and one listener that called `sys.exit()` no longer breaks every later call. On Python 3.11, a `def` listener whose `next()` found nothing made `publish()` wait for ever
@@ -166,6 +170,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 #### Proxy and commands
 
+- `modulith events --migrate-schemas` upgrades existing records without accepting known breaking changes. Verification now checks nested union members, enum key selection and recursive references
+- Extraction checks listeners imported by the application entry point and accounts for dependency markers and multiple declarations of modupy extras
 - `modulith verify` checks key precedence, collection semantics, required constructor arguments and the JSON values of enums. Recursive named tuples and aliases can be recorded
 - Ratchet baselines distinguish private imports by their full path. Verification and audit follow three-argument `getattr`, production packages named `tests` and FastAPI dependency aliases
 - `modulith extract` checks that the staged worker registers the module's listeners, applies its manifest settings and has a compatible Python image. The module's verification errors block extraction unless explicitly overridden
@@ -264,9 +270,11 @@ Then update the processes that listen to events, and after them the ones that pu
 
 ```bash
 modulith verify --update-baseline   # only if you have a baseline; commit it. 0.13.2 cannot read the new format
-modulith events --update-schemas    # only with the outbox or a broker; commit .modulith-event-schemas.json
+modulith events --update-schemas    # first record only, for the outbox or a broker
 rm -f .modulith-schemas.json        # the cache of the old doctor
 ```
+
+If you already have `.modulith-event-schemas.json`, keep the definitions unchanged and use `modulith events --migrate-schemas` instead. Review warnings and commit the record.
 
 **Going back to 0.13.2.** It runs on the migrated tables and delivers the events that wait there, except those that hold one of the [new forms](MIGRATION_GUIDE.md#from-0132-event-values). Restore `.modulith-baseline.json` and the listeners you changed in step 4 from git. Only its `modulith migrate` fails, with `Can't locate revision identified by '0010_outbox_sqlite_pending'`. If your deploy runs it, run this SQL first (after `modulith migrate --schema orders`, the table is `orders.modulith_alembic_version`):
 

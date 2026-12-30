@@ -451,8 +451,10 @@ retries.
   See [DEPLOYMENT.md](DEPLOYMENT.md): "Durable Single-Process (Outbox Pattern)"
   for the outbox and "A. SQLite Database Broker (Zero Infrastructure)" for the
   database broker.
-- **Sync listeners** run in the event loop's default executor
-  (`wrap_sync_listener`). Two sharp edges: only *synchronous* SQLAlchemy
+- **Sync listeners** run in the event loop's default executor. The persistent
+  `publish_sync()` loop gives listeners their own pool and uses a separate
+  pool for nested thread work so a caller waiting on a publish cannot take
+  the last worker needed to dispatch it. Only *synchronous* SQLAlchemy
   sessions work in an executor thread (an `AsyncSession` needs the greenlet
   bridge), and multiple sync listeners for one event run concurrently on
   separate threads with copies of the same context — share only thread-safe

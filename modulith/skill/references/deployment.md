@@ -123,6 +123,7 @@ overall: warn (1 warning)
 
 Good to know:
 
+- To upgrade an existing event record, keep the definitions unchanged, run `modulith events --migrate-schemas` and review the diff. Check warnings against stored rows. The command refuses known breaking changes.
 - `doctor` records nothing. To have `schema drift` compare the events, run `modulith events --update-schemas` once and commit `.modulith-event-schemas.json`; `modulith verify` then checks the same thing in CI ([cli.md](cli.md)). Do it as soon as the outbox or a broker is on: their rows and messages outlive a deploy.
 - A check that raises is reported as an error for that check; the others still run.
 - It connects to the broker and to the outbox database, gives up on each after 5 seconds, and prints their URLs without passwords. It creates no table and no database file.
