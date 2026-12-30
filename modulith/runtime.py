@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib.machinery
+import inspect
 import logging
 import os
 import pkgutil
@@ -25,7 +26,7 @@ from contextvars import ContextVar
 from dataclasses import fields, replace
 from datetime import UTC, datetime
 from functools import partial, wraps
-from types import FunctionType, ModuleType
+from types import CodeType, FunctionType, ModuleType
 from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import uuid4
 
@@ -321,11 +322,36 @@ class ImportTimeCall(NamedTuple):
     module: ModuleType
     repeat: Callable[[], object]
     is_setting: bool  # a configure() call, as opposed to a listener or a manifest
+    application: str | None = None
 
     @property
     def is_current(self) -> bool:
         """Whether ``module`` is still the copy that an import of its name gives."""
         return sys.modules.get(self.module.__name__) is self.module
+
+
+class _HookRegistration(NamedTuple):
+    application: str
+    after_discovery: bool
+    event_type: type
+    site: tuple[tuple[CodeType, int], ...]
+
+
+def _hook_site() -> tuple[tuple[CodeType, int], ...]:
+    """The calls from the hook through any helpers that registered a listener.
+
+    A retry can construct a fresh handler, and two instances of the same
+    class can register the same method through a shared helper. Keep only
+    code locations, never the frames or the failed attempt's locals.
+    """
+    site = []
+    frame: Any = sys._getframe(1)
+    while frame is not None and frame.f_code is not Runtime._bootstrap.__code__:
+        site.append((frame.f_code, frame.f_lasti))
+        if frame.f_code.co_name.startswith("modulith_"):
+            break
+        frame = frame.f_back
+    return tuple(site)
 
 
 def _module_being_imported() -> ModuleType | None:
@@ -353,6 +379,7 @@ def _imported_binding(handler: Callable[..., Any]) -> Callable[..., Any]:
     async def deliver(event: Any) -> None:
         await handler(event)
 
+    deliver.__modulith_sync_wrapped__ = handler  # type: ignore[attr-defined]
     return deliver
 
 
@@ -445,6 +472,8 @@ class Runtime:
         # thread can still change the process overrides while the import runs.
         self._importing_package: tuple[int, str] | None = None
         self._package_settings: dict[str, list[tuple[ModuleType, dict[str, Any]]]] = {}
+        self._applied_defaults: set[str] = set()
+        self._application: str | None = None
         # Whether the current bootstrap has resolved the configuration, after
         # which a configure() call comes too late.
         self._configuration_read = False
@@ -461,7 +490,10 @@ class Runtime:
         # into the real event bus once it exists.
         self._pending_listeners: list[tuple[type, Callable[..., Any]]] = []
         # Queue positions, since a hook and an import can register the same handler.
-        self._hook_registrations: set[int] = set()
+        self._package_registrations: dict[int, ModuleType] = {}
+        self._hook_registrations: dict[int, _HookRegistration] = {}
+        self._retry_hooks: dict[_HookRegistration, list[Callable[..., Any]]] = {}
+        self._after_discovery = False
 
         # Module package whose import registered each listener (see
         # _owning_module_package), and the module packages a process-topology
@@ -615,15 +647,23 @@ class Runtime:
                 overrides["disable_plugins"] = list(disable)
             if module is not None:
                 repeat = partial(self.configure, **overrides)
-                self._import_time_calls.append(ImportTimeCall(module, repeat, is_setting=True))
                 active = self._importing_package
                 if active is not None and active[0] == threading.get_ident():
                     self._package_settings.setdefault(active[1], []).append((module, overrides))
+                    self._import_time_calls.append(ImportTimeCall(module, repeat, True, active[1]))
                     return
+                self._import_time_calls.append(ImportTimeCall(module, repeat, is_setting=True))
             if "disable_plugins" in overrides:
                 self._disabled_plugins = overrides.pop("disable_plugins")
                 self._disable_plugins_configured = True
+            self._applied_defaults.difference_update(overrides)
             self._config_overrides.update(overrides)
+
+    def _registration_application(self) -> str | None:
+        thread = threading.get_ident()
+        if self._importing_package is not None and self._importing_package[0] == thread:
+            return self._importing_package[1]
+        return self._application if self._bootstrapping_thread == thread else None
 
     def remember_import_time_call(
         self, repeat: Callable[[], object], *, is_setting: bool = False
@@ -631,7 +671,9 @@ class Runtime:
         """Record that a module made this call while it was imported, if one did."""
         module = _module_being_imported()
         if module is not None:
-            self._import_time_calls.append(ImportTimeCall(module, repeat, is_setting))
+            self._import_time_calls.append(
+                ImportTimeCall(module, repeat, is_setting, self._registration_application())
+            )
 
     def repeat_import_time_calls(self, calls: Iterable[ImportTimeCall]) -> None:
         """Set up again what the modules of ``calls`` had set up while they were imported."""
@@ -659,29 +701,45 @@ class Runtime:
         # confusing failure when the queued listener is flushed at bootstrap.
         _require_async_handler(event_type, handler)
         importing = _importing_module_names()
+        module = _module_being_imported()
         if (
             importing
             and isinstance(handler, FunctionType)
             and handler.__module__ != importing[0]
-            and _module_being_imported() is not None
+            and not hasattr(handler, "__modulith_sync_wrapped__")
+            and module is not None
         ):
             handler = _imported_binding(handler)
-        self._register(event_type, handler, importing)
-        self.remember_import_time_call(partial(self._register, event_type, handler, importing))
+        self._register(event_type, handler, importing, module)
+        if module is not None:
+            repeat = partial(self._register, event_type, handler, importing, module)
+            self._import_time_calls.append(
+                ImportTimeCall(module, repeat, False, self._registration_application())
+            )
 
     def _register(
-        self, event_type: type, handler: Callable[..., Any], importing: tuple[str, ...]
+        self,
+        event_type: type,
+        handler: Callable[..., Any],
+        importing: tuple[str, ...],
+        module: ModuleType | None,
     ) -> None:
         with self._lock:
-            if (
-                self._event_bus is None
-                and self._bootstrapping_thread == threading.get_ident()
-                and _module_being_imported() is None
-            ):
-                # Bootstrap itself (e.g. a plugin hook) will run again on retry.
-                # An outer module that started bootstrap doesn't own this listener.
-                self._hook_registrations.add(len(self._pending_listeners))
-                importing = ()
+            application = self._registration_application()
+            if self._event_bus is None and application is not None:
+                index = len(self._pending_listeners)
+                if module is not None:
+                    self._package_registrations[index] = module
+                else:
+                    # A hook can create a fresh closure each time. Replace one
+                    # retained occurrence, keeping intentional duplicates.
+                    key = _HookRegistration(
+                        application, self._after_discovery, event_type, _hook_site()
+                    )
+                    if previous := self._retry_hooks.get(key):
+                        previous.pop()
+                    self._hook_registrations[index] = key
+                    importing = ()
             owner = self._owning_module_package(importing)
             if importing:
                 self._listener_sources[handler] = importing[0]
@@ -875,9 +933,66 @@ class Runtime:
         # A partial registered in orders and another registered in billing
         # can wrap the same function. Only a registration *in* a shared file
         # can represent the same listener in both workers.
+        return owner if owner and owner == self._listener_home(handler) else _listener_id(handler)
+
+    def _listener_home(self, handler: Callable[..., Any]) -> str | None:
+        """The module with the registration, regardless of where the helper was defined."""
         source = self._listener_sources.get(handler) or getattr(handler, "__module__", None)
-        home = self._owning_module_package((source or "",))
-        return owner if owner is not None and owner == home else _listener_id(handler)
+        return self._owning_module_package((source or "",))
+
+    def _legacy_publisher_name(self, handler: Callable[..., Any]) -> str:
+        """Reconstruct the name used before headers carried a listener marker.
+
+        Older publishers compared the defining module with the owner. In
+        particular, an async partial was registered directly and therefore
+        belonged to functools, even when its function was defined locally.
+        """
+        from .builtin.outbox import _listener_names
+
+        owner = self._listener_owners.get(handler)
+        original = getattr(handler, "__modulith_sync_wrapped__", handler)
+        named = (
+            original
+            if isinstance(original, partial) and inspect.iscoroutinefunction(original)
+            else handler
+        )
+        if owner and owner == self._owning_module_package(
+            (getattr(named, "__module__", None) or "",)
+        ):
+            return owner
+        return _listener_names(handler, for_header=True)[-1]
+
+    def _remaining_listeners(
+        self, handlers: list[Callable[..., Any]], publishers: set[str]
+    ) -> list[Callable[..., Any]]:
+        """Skip only the deliveries acknowledged in this header's format."""
+        if _SELECTIVE_PUBLISHER in publishers:
+            return [h for h in handlers if self._publisher_name(h) not in publishers]
+
+        # A root-level listener such as shop.audit looks like a module package.
+        # Recognize the listener before falling back to a packages-only header.
+        app = (self._hosted_module or "").rpartition(".")[0]
+        legacy = [(h, self._legacy_publisher_name(h)) for h in handlers]
+        if any(name.rpartition(".")[0] != app for name in publishers) or any(
+            name in publishers and name != self._listener_owners.get(h) for h, name in legacy
+        ):
+            # Old unscoped names cannot distinguish two independent bindings
+            # of the same helper, even in two different shared files. Prefer
+            # a possible repeat to dropping the other worker's delivery.
+            return [
+                h
+                for h, name in legacy
+                if name not in publishers
+                or (
+                    self._listener_owners.get(h) not in publishers
+                    and name != self._publisher_name(h)
+                )
+            ]
+        return [
+            h
+            for h in handlers
+            if self._listener_owners.get(h, self._hosted_module) not in publishers
+        ]
 
     def bind_configured_outbox(self, bus: Any = None) -> None:
         """Bind a ``PostgresPublicationStore`` on ``outbox_url`` when none is bound.
@@ -1478,25 +1593,7 @@ class Runtime:
             return
         handlers = self.local_listeners(bus.listeners_for(type(event)))
         if publisher_module:
-            publishers = set(publisher_module.split(","))
-            # Before the marker, a header could already hold both packages
-            # and shared listener ids. Module packages are direct children
-            # of the application package, even for a dotted application.
-            app = (self._hosted_module or "").rpartition(".")[0]
-            if _SELECTIVE_PUBLISHER in publishers or any(
-                name.rpartition(".")[0] != app for name in publishers
-            ):
-                # An older unscoped helper id cannot prove that a specific
-                # module's binding ran. Only its package can establish that.
-                handlers = [h for h in handlers if self._publisher_name(h) not in publishers]
-            else:
-                # A pre-upgrade broker message or outbox route only named
-                # modules. It includes shared listeners run by each owner.
-                handlers = [
-                    h
-                    for h in handlers
-                    if self._listener_owners.get(h, self._hosted_module) not in publishers
-                ]
+            handlers = self._remaining_listeners(handlers, set(publisher_module.split(",")))
         if not handlers:
             return
         trace_context = {"traceparent": traceparent} if traceparent else None
@@ -1928,6 +2025,15 @@ class Runtime:
         Does nothing with ``auto_discover`` off, and leaves a package that cannot be
         found for discovery to report.
         """
+        with self._lock:
+            switching = self._application is not None and self._application != package
+            # Between attempts a caller can unload a previously cached module.
+            if switching or any(
+                call.application == package and not call.is_current
+                for call in self._import_time_calls
+            ):
+                self._rollback_registrations(switching=switching)
+            self._application = package
         if not self.explicit_settings().get("auto_discover", True):
             return
         if find_module_spec(package) is None:
@@ -1937,6 +2043,11 @@ class Runtime:
         with self._lock:
             self._importing_package = (threading.get_ident(), package)
         try:
+            if switching:
+                # A return to an earlier failed package finds its imports cached.
+                for call in self._import_time_calls:
+                    if call.application == package and not call.is_setting and call.is_current:
+                        call.repeat()
             import_application_package(package)
         except BaseException:
             with self._lock:
@@ -1956,11 +2067,12 @@ class Runtime:
                 ]
         with self._lock:
             defaults: dict[str, Any] = {}
-            for _, values in self._package_settings.pop(package):
+            for _, values in self._package_settings[package]:
                 defaults.update(values)
             disabled = defaults.pop("disable_plugins", None)
             if disabled is not None and not self._disable_plugins_configured:
                 self._disabled_plugins = disabled
+            self._applied_defaults.update(defaults.keys() - self._config_overrides.keys())
             self._config_overrides = defaults | self._config_overrides
 
     def _bootstrap(self) -> None:
@@ -2071,6 +2183,7 @@ class Runtime:
             # into the local bus. The queue is NOT cleared until the very end:
             # a failure below must leave it intact for the next attempt.
             flushed = self._flush_pending_listeners(event_bus, 0)
+            self._after_discovery = True
 
             # 6.5. Verify manifests against observed reality. Iterates the LOCAL
             # bus: until the commit point every registration queues instead, so
@@ -2213,7 +2326,14 @@ class Runtime:
             self._consumer_registry = consumer_registry
             self._modules = modules
             self._pending_listeners.clear()
+            self._package_registrations.clear()
             self._hook_registrations.clear()
+            self._retry_hooks.clear()
+            self._package_settings.clear()
+            self._applied_defaults.clear()
+            self._import_time_calls = [
+                call for call in self._import_time_calls if call.application in (None, package)
+            ]
 
         # 7.5. Friendly startup banner so users see what's active.
         self._log_banner()
@@ -2256,12 +2376,23 @@ class Runtime:
         later needs it whole for the retry.
         """
         with self._lock:
+            # Hooks that guard installation did not register again. Restore
+            # their remaining entries in time for verification or outbox binding.
+            for key in list(self._retry_hooks):
+                if (
+                    key.application != self._application
+                    or key.after_discovery != self._after_discovery
+                ):
+                    continue
+                for handler in self._retry_hooks.pop(key):
+                    self._hook_registrations[len(self._pending_listeners)] = key
+                    self._pending_listeners.append((key.event_type, handler))
             for event_type, handler in self._pending_listeners[flushed:]:
                 self._register_on(event_bus, event_type, handler)
             return len(self._pending_listeners)
 
-    def _rollback_registrations(self) -> None:
-        """Forget registrations that a retried hook or a fresh import will repeat.
+    def _rollback_registrations(self, *, switching: bool = False) -> None:
+        """Keep the failed application's cached imports and guarded hooks for its retry.
 
         Python removes a module whose import raised, so the retry imports it
         again and registers its listeners a second time. Handlers from modules
@@ -2271,17 +2402,37 @@ class Runtime:
         Dropped handlers also lose their ownership entries and import-time
         calls, which would otherwise pin the dead module's namespace.
         """
+        for name in self._applied_defaults:
+            self._config_overrides.pop(name, None)
+        self._applied_defaults.clear()
+        if not self._disable_plugins_configured:
+            self._disabled_plugins = []
+        self._after_discovery = False
+        if manifest := sys.modules.get("modulith.manifest"):
+            for call in self._import_time_calls:
+                if (
+                    call.application is not None
+                    and call.application == self._application
+                    and (switching or not call.is_current)
+                ):
+                    manifest._manifests.pop(call.module.__name__.removesuffix("._manifest"), None)
         self._import_time_calls = [c for c in self._import_time_calls if c.is_current]
         kept: list[tuple[type, Callable[..., Any]]] = []
         retained_origins: dict[int, tuple[str, ...]] = {}
+        retained_modules: dict[int, ModuleType] = {}
         dropped: set[Callable[..., Any]] = set()
         for index, (event_type, handler) in enumerate(self._pending_listeners):
             importing = self._queued_listener_modules.get(index)
-            if index in self._hook_registrations or (
-                importing is not None and importing[0] not in sys.modules
-            ):
+            module = self._package_registrations.get(index)
+            if key := self._hook_registrations.get(index):
+                self._retry_hooks.setdefault(key, []).append(handler)
+            elif (
+                module is not None and (switching or sys.modules.get(module.__name__) is not module)
+            ) or (importing is not None and importing[0] not in sys.modules):
                 dropped.add(handler)
             else:
+                if module is not None:
+                    retained_modules[len(kept)] = module
                 if importing:
                     retained_origins[len(kept)] = importing
                     self._listener_sources[handler] = importing[0]
@@ -2290,6 +2441,7 @@ class Runtime:
             self._listener_owners.pop(handler, None)
             self._listener_sources.pop(handler, None)
         self._queued_listener_modules = retained_origins
+        self._package_registrations = retained_modules
         self._pending_listeners[:] = kept
         self._hook_registrations.clear()
 
@@ -2532,8 +2684,13 @@ class Runtime:
         self._bootstrapped = False
         self._config_overrides = {}
         self._package_settings.clear()
+        self._applied_defaults.clear()
+        self._application = None
         self._disable_plugins_configured = False
+        self._package_registrations.clear()
         self._hook_registrations.clear()
+        self._retry_hooks.clear()
+        self._after_discovery = False
         self._config = None
         self._plugin_manager = None
         if self._dev_events is not None:

@@ -12,6 +12,7 @@ code: a class whose file was not imported goes by the name its import spells.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import sys
@@ -518,27 +519,29 @@ class _Collector:
                     continue
                 name, cls = _class(definition.parameter, file)
                 flow = self._flow(name, cls)
-                if live.pop((name, file.module, definition.qualname), None) is not None:
+                key = (name, file.module, definition.qualname)
+                if live.get(key):
+                    live[key].pop(0)
                     flow.listeners.append(self._site(file, definition))
                 else:
                     renamed.append((name, file, definition))
         for name, file, definition in renamed:
             same = [
                 key
-                for key, site in live.items()
-                if key[0] == name and _loaded_at_startup(file.module)
+                for key, sites in live.items()
+                if sites and key[:2] == (name, file.module) and _loaded_at_startup(file.module)
             ]
             if same:
-                live.pop(same[0])
+                live[same[0]].pop(0)
                 self.flows[name].listeners.append(self._site(file, definition))
             else:
                 self.flows[name].listeners.append(self._unregistered(file, definition))
-        for (name, _module, _function), site in live.items():
-            self.flows[name].listeners.append(site)
+        for (name, _module, _function), sites in live.items():
+            self.flows[name].listeners.extend(sites)
 
-    def _registered(self) -> dict[tuple[str, str, str], Site]:
-        """The listeners on the event bus by event, module and function."""
-        sites: dict[tuple[str, str, str], Site] = {}
+    def _registered(self) -> dict[tuple[str, str, str], list[Site]]:
+        """Keep every binding, including repeat registrations of one helper."""
+        sites: dict[tuple[str, str, str], list[Site]] = {}
         bus = _runtime.event_bus
         if bus is None:
             return sites
@@ -546,14 +549,20 @@ class _Collector:
             self._flow(type_name(cls), cls)
             for handler in bus.listeners_for(cls):
                 function = getattr(handler, "__modulith_sync_wrapped__", handler)
+                while isinstance(function, functools.partial):
+                    function = function.func
                 named = function if hasattr(function, "__qualname__") else type(function)
-                key = (type_name(cls), named.__module__, named.__qualname__)
-                location = _listener_location(named)
-                sites[key] = Site(
-                    self._module(named.__module__),
-                    named.__qualname__.replace(".<locals>", ""),
-                    self._portable(location) if location else None,
-                    "registered",
+                source = _runtime._listener_sources.get(handler, named.__module__)
+                key = (type_name(cls), source, named.__qualname__)
+                location = getattr(handler, "__modulith_registration_location__", None)
+                location = location or _listener_location(named)
+                sites.setdefault(key, []).append(
+                    Site(
+                        self._module(source),
+                        named.__qualname__.replace(".<locals>", ""),
+                        self._portable(location) if location else None,
+                        "registered",
+                    )
                 )
         return sites
 

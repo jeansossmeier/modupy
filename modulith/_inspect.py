@@ -97,7 +97,7 @@ def _event_consumers(rt: Runtime, names: list[str]) -> dict[str, list[str]]:
             owner = rt._listener_owners.get(handler)
             if owner is None:
                 continue
-            home = rt._owning_module_package((getattr(handler, "__module__", None) or "",))
+            home = rt._listener_home(handler)
             modules.update([owner.rpartition(".")[2]] if home == owner else names)
         if modules:
             consumers[f"{event_type.__module__}.{event_type.__qualname__}"] = sorted(modules)

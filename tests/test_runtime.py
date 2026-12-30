@@ -177,6 +177,62 @@ async def test_retry_repeats_hook_registration_but_keeps_cached_imports(make_fak
     assert calls == ["o-retry"]
 
 
+async def test_retry_keeps_guarded_hooks_and_replaces_repeated_registrations(make_fake_app) -> None:
+    """A later hook fails twice. The guarded hook installs once, the other on every run."""
+    calls: list[str] = []
+
+    class Recorder:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        async def record(self, evt: Any) -> None:
+            calls.append(self.source)
+
+    class Plugin:
+        installed = False
+        attempts = 0
+
+        @hookimpl
+        def modulith_register_brokers(self, registry: Any) -> None:
+            from fakeapp.orders import OrderCreated
+
+            def install(source: str) -> None:
+                _runtime.register_listener(OrderCreated, Recorder(source).record)
+
+            install("always")
+            if not self.installed:
+                self.installed = True
+                install("once")
+
+        @hookimpl
+        def modulith_after_module_load(self, module: Any) -> None:
+            from fakeapp.orders import OrderCreated
+
+            self.attempts += 1
+            attempt = self.attempts
+
+            @listener
+            async def every_time(evt: OrderCreated) -> None:
+                calls.append(f"attempt {attempt}")
+
+            if attempt < 3:
+                raise RuntimeError("retry startup")
+
+    make_fake_app({"orders": _LISTENER_MODULE})
+    configure(package="fakeapp")
+    _runtime._extra_plugins.append(Plugin())
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="retry startup"):
+            _runtime.ensure_bootstrapped()
+
+    from fakeapp import orders
+
+    evt = orders.OrderCreated("o-retry")
+    await _runtime.publish(evt)
+    assert orders.received == [evt]
+    assert sorted(calls) == ["always", "attempt 3", "once"]
+
+
 def test_register_brokers_hook_sees_resolved_config_during_bootstrap() -> None:
     """Making bootstrap atomic
     must NOT hide the resolved configuration from the broker-registration
@@ -522,6 +578,84 @@ def test_cached_settings_from_a_failed_package_do_not_apply_to_its_replacement(
     assert _runtime.config is not None
     assert _runtime.config.contracts_module == "contracts"
     assert _runtime.plugin_manager.has_plugin("modulith.observe-shield")
+
+
+@pytest.mark.parametrize("scenario", ["retry", "reload", "replace", "return"])
+async def test_discovery_failure_keeps_listeners_and_defaults_only_for_that_application(
+    make_fake_app, monkeypatch, scenario: str
+) -> None:
+    from importlib import import_module
+
+    from modulith.manifest import get_manifest
+
+    make_fake_app({"contracts": _RETRY_APP["contracts"]}, package_name="shared")
+    contracts = import_module("shared.contracts")
+
+    async def process_listener(evt: Any) -> None:
+        contracts.received.append("process")
+
+    _runtime.register_listener(contracts.OrderCreated, process_listener)
+
+    handler = """
+        from modulith import listener
+        from shared.contracts import OrderCreated, received
+
+        @listener
+        async def on_created(evt: OrderCreated) -> None:
+            received.append(__name__)
+    """
+    make_fake_app(
+        {
+            "billing": handler,
+            "orders": """
+                import os
+                if os.getenv("STARTUP_FAILS"):
+                    raise RuntimeError("discovery failed")
+            """,
+        },
+        extra_files={
+            "__init__.py": """
+                from modulith import configure
+                configure(contracts_module="events", strict_boundaries=True,
+                          disable_plugins=["modulith.observe-shield"])
+            """,
+            "billing/_manifest.py": """
+                from modulith import declare_module
+                from . import on_created
+                declare_module(listeners=[on_created])
+            """,
+        },
+    )
+    make_fake_app(
+        {"billing": handler, "orders": "raise RuntimeError('broken')"}, package_name="second"
+    )
+    make_fake_app({"billing": handler}, package_name="replacement")
+    configure(package="fakeapp", strict_boundaries=False)
+    monkeypatch.setenv("STARTUP_FAILS", "1")
+    with pytest.raises(ConfigurationError, match="discovery failed"):
+        _runtime.ensure_bootstrapped()
+    assert "fakeapp.billing" in sys.modules
+
+    monkeypatch.delenv("STARTUP_FAILS")
+    if scenario == "reload":
+        del sys.modules["fakeapp.billing._manifest"]
+        del sys.modules["fakeapp.billing"]
+    if scenario == "return":
+        configure(package="second")
+        with pytest.raises(ConfigurationError, match="broken"):
+            _runtime.ensure_bootstrapped()
+        configure(package="fakeapp")
+    replacement = scenario == "replace"
+    if replacement:
+        configure(package="replacement")
+    await _runtime.publish(contracts.OrderCreated("o-retry"))
+    expected = "replacement.billing" if replacement else "fakeapp.billing"
+    assert sorted(contracts.received) == sorted(["process", expected])
+    assert (get_manifest("fakeapp.billing") is None) is replacement
+    assert _runtime.config is not None
+    assert _runtime.config.strict_boundaries is False
+    assert _runtime.config.contracts_module == ("contracts" if replacement else "events")
+    assert _runtime.plugin_manager.has_plugin("modulith.observe-shield") is replacement
 
 
 def test_retry_tracks_the_import_for_each_registration_of_the_same_handler(

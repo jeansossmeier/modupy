@@ -541,7 +541,7 @@ def _listener_id(handler: Any) -> str:
     return _listener_names(handler)[0]
 
 
-def _listener_names(handler: Any) -> tuple[str, ...]:
+def _listener_names(handler: Any, *, for_header: bool = False) -> tuple[str, ...]:
     """Stable, module-qualified identity for a listener.
 
     ``__qualname__`` alone is not unique: two modules can each define a
@@ -575,15 +575,32 @@ def _listener_names(handler: Any) -> tuple[str, ...]:
     base = f"{module}.{qualname}" if module else qualname
     rt = _rt._runtime
     owner = rt._listener_owners.get(handler)
+    source = rt._listener_sources.get(handler)
+    scope = (rt._owning_module_package((source,)) or source) if source else owner
     if owner and (
         inspect.ismethod(handler) or getattr(handler, "__modulith_instance_listener__", False)
     ):
+        # A shared file creates the same logical instance on every worker.
+        # Its original owner-prefixed rows still belong to that worker.
+        if scope != owner:
+            return (f"{scope}:{base}", f"{owner}:{base}")
         return (f"{owner}:{base}",)
-    source = rt._listener_sources.get(handler)
     if source and owner:
-        scope = rt._owning_module_package((source,)) or source
         wrapped = getattr(handler, "__modulith_sync_wrapped__", handler)
         if isinstance(wrapped, functools.partial) or not base.startswith(f"{scope}."):
+            # A worker imports its own manifest only. A helper from a sibling
+            # may also be the sibling's current, unprefixed listener. Without
+            # discovery its absence from this bus is no proof to the contrary.
+            # An old broker header still spells the helper's name this way.
+            home = rt._owning_module_package((module or "",))
+            if (
+                not for_header
+                and home
+                and rt._hosted_module
+                and home not in (rt._hosted_module, *rt._cohosted_modules)
+                and not any(info.package == home for info in rt.modules)
+            ):
+                return (f"{scope}:{base}",)
             return (f"{scope}:{base}", base)
     return (base,)
 
@@ -1186,9 +1203,9 @@ def _resolve_listener(publication: EventPublication, event: Any) -> Any:
             return handlers[listener_id]
     target = _renamed_listeners.get(saved_as, saved_as)
     legacy = [h for h in local if target in _listener_names(h)[1:]]
-    if len(legacy) == 1:
+    if len(legacy) == 1 and not _foreign_to_this_worker(saved_as):
         return legacy[0]
-    if legacy:
+    if len(legacy) > 1:
         raise LookupError(
             f"more than one listener formerly used {target!r}. {_renaming_advice(saved_as)}"
         )

@@ -454,8 +454,8 @@ def listener(
 
     The event type is inferred from the function's first argument
     annotation. Listeners may be ``async def`` (preferred) or ``def``.
-    Sync listeners run in the event loop's default executor so they never
-    block the event loop. Note that multiple sync listeners for the same
+    Sync listeners run in the event loop's default executor or in a dedicated
+    listener pool on the persistent sync loop. Multiple sync listeners for the same
     event run concurrently on separate executor threads — see
     ``modulith.sync.wrap_sync_listener`` for the sharp edges around shared
     sessions/resources.
@@ -524,12 +524,17 @@ def listener(
             )
         registered: Callable[..., Any]
 
-        # A bound method rejects attribute assignment, so it registers through
-        # the adapter, which carries the broker targets and listener markers.
+        # The subscription belongs to this registration. An imported helper
+        # or partial can be reused elsewhere with a different set of targets.
+        caller = sys._getframe(2 if func is not None else 1)
+        site = f"{caller.f_code.co_filename}:{caller.f_lineno}"
+        local = getattr(handler, "__module__", None) == caller.f_globals.get("__name__")
         if (
             target_is_async
             and inspect.iscoroutinefunction(handler)
-            and not inspect.ismethod(handler)
+            and isinstance(handler, types.FunctionType)
+            and local
+            and not hasattr(handler, "__modulith_broker_targets__")
         ):
             registered = handler
         elif target_is_async:
@@ -576,6 +581,7 @@ def listener(
                 registered.__modulith_instance_listener__ = True  # type: ignore[union-attr]
 
         registered.__modulith_broker_targets__ = normalized_targets  # type: ignore[union-attr]
+        registered.__modulith_registration_location__ = site  # type: ignore[union-attr]
         _runtime.register_listener(event_type, registered)
         return handler
 
