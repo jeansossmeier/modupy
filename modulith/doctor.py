@@ -838,9 +838,9 @@ def _outbox_backlog(rt: Runtime) -> HealthCheck:
     # connection pool) must not hang `doctor` forever.
     store = outbox._store
     try:
-        counts = _within(
+        counts, unknown = _within(
             _OUTBOX_HEALTH_TIMEOUT,
-            outbox.status(),
+            outbox._status_with_listeners(),
             outbox.shutdown if built else _nothing_to_close,
         )
     except TimeoutError:
@@ -879,8 +879,10 @@ def _outbox_backlog(rt: Runtime) -> HealthCheck:
             [f"dead-letter backlog exceeds {_DEAD_LETTER_ERROR_THRESHOLD}"],
             fix=list_dead,
         )
-    if dead > 0 or incomplete > _INCOMPLETE_BACKLOG_THRESHOLD:
-        details: list[str] = []
+    details = outbox._unresolved_aliases(unknown or {})
+    if details:
+        list_dead = list_dead or "modulith outbox status"
+    if dead > 0 or incomplete > _INCOMPLETE_BACKLOG_THRESHOLD or details:
         if incomplete > _INCOMPLETE_BACKLOG_THRESHOLD:
             details.append(
                 f"{incomplete} incomplete publications — the retry loop may be falling behind"
@@ -894,10 +896,7 @@ def _check_listener_registration(rt: Runtime, baseline_path: Path) -> HealthChec
     from . import manifest as manifest_module
 
     bus = rt.event_bus
-    registered: set[Callable[..., Any]] = set()
-    if bus is not None:
-        for handlers in bus._handlers.values():
-            registered.update(handlers)
+    registered = rt.manifest_listeners(bus) if bus is not None else {}
 
     unimported = _violations(rt, {_UNIMPORTED}, baseline_path)
     certain = any(violation.severity is ViolationSeverity.ERROR for violation in unimported)
@@ -905,7 +904,8 @@ def _check_listener_registration(rt: Runtime, baseline_path: Path) -> HealthChec
     manifests = manifest_module.all_manifests()
     errors: list[str] = []
     for pkg, m in manifests.items():
-        errors.extend(f"[{pkg}] {e}" for e in manifest_module.verify_manifest(m, registered))
+        issues = manifest_module.verify_manifest(m, registered.get(pkg, ()))
+        errors.extend(f"[{pkg}] {e}" for e in issues)
 
     if errors or unimported:
         findings = [*(violation.message for violation in unimported), *errors]
@@ -913,7 +913,8 @@ def _check_listener_registration(rt: Runtime, baseline_path: Path) -> HealthChec
         return HealthCheck(
             "listener registration", status, f"{len(findings)} issue(s)", findings[:5]
         )
-    summary = f"{len(registered)} listener(s) registered"
+    count = sum(map(len, registered.values()))
+    summary = f"{count} listener(s) registered"
     if declared := sum(len(m.listeners) for m in manifests.values()):
         summary += f", {declared} of them declared in a manifest"
     return HealthCheck("listener registration", "ok", summary)

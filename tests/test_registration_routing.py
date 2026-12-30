@@ -40,7 +40,9 @@ def _worker(*names: str) -> None:
     _load_worker_modules("fakeapp", list(names), None)
 
 
-def _restart() -> None:
+async def _restart() -> None:
+    # The synchronous reset cannot close a worker's brokers on a running loop.
+    await _runtime.shutdown()
     _runtime._reset_for_testing()
     for module in list(sys.modules):
         if module == "fakeapp" or module.startswith("fakeapp."):
@@ -187,7 +189,7 @@ async def test_worker_cannot_use_its_legacy_alias_for_another_modules_row(
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
     (row,) = await outbox.persist(source.Placed())
     assert row.listener == "fakeapp.orders.send"
-    _restart()
+    await _restart()
     if discover:
         configure(package="fakeapp")
         _runtime.ensure_bootstrapped()
@@ -343,7 +345,7 @@ async def test_shared_instance_is_one_registration_across_workers(make_fake_app,
     name = _runtime.publisher_modules(event_type=source.Placed)
     assert name
     payload = JsonEventSerializer().serialize(source.Placed())
-    _restart()
+    await _restart()
     _worker("billing")
     import fakeapp.contracts as other
 

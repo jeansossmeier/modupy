@@ -6462,12 +6462,21 @@ def test_broker_dead_letter_retry_all_reports_a_redis_timeout_in_one_line(
     redis TimeoutError traceback, although Redis went on to finish it."""
     import redis
 
+    from modulith.adapters.redis_broker import RedisStreamsBroker
+
     separator = "&" if "?" in redis_url else "?"
     monkeypatch.setenv("REDIS_URL", f"{redis_url}{separator}socket_timeout=0.3")
     client = redis.Redis.from_url(redis_url)
-    try:
-        # Reads still answer; the retry's script waits out the pause.
+    resubmit = RedisStreamsBroker._resubmit
+
+    async def pause_writes(broker, *args, **kwargs):
+        # CLI startup and discovery can outlast the pause on a busy machine.
+        # Pause only when the real retry is ready to read and run its script.
         client.execute_command("CLIENT", "PAUSE", 3000, "WRITE")
+        return await resubmit(broker, *args, **kwargs)
+
+    monkeypatch.setattr(RedisStreamsBroker, "_resubmit", pause_writes)
+    try:
         result = runner.invoke(app, ["broker", "dead-letter", "--retry-all"])
     finally:
         client.execute_command("CLIENT", "UNPAUSE")

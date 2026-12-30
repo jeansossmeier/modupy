@@ -458,12 +458,13 @@ Details: [processes-and-brokers.md](processes-and-brokers.md).
 ### `modulith extract`
 
 ```text
-modulith extract MODULE [--output PATH] [--force]
+modulith extract MODULE [--app MODULE:OBJECT] [--output PATH] [--force]
 ```
 
 Writes a standalone service built from one module into `--output` (default `<module>-service`): the module, the contracts package, a `pyproject.toml`, a `Dockerfile`, a `.env.example` and a `README.md`.
 Exit 1 on an unknown module (`error: unknown module 'nope'. Available modules: ...`), and on boundary violations, shared tables or imports of other modules unless `--force`.
-Exit 1 whatever `--force` says when the extracted module does not import on its own, or when `--output` exists and is not empty. Warns on stderr about what `main.py` sets up for the module that the service does not run. See [deployment.md](deployment.md).
+Use `--app myapp.server:create_app` when the source app or factory lives outside the usual `main.py` or `app.py`. Extraction checks the source registrations against the staged worker without running the app lifespan.
+Even with `--force`, a missing listener, failed worker import or manifest check, or nonempty output directory exits 1. Check stderr for setup that the service skips. See [deployment.md](deployment.md).
 
 ### `modulith k8s-manifest`
 

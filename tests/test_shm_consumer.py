@@ -1294,7 +1294,12 @@ async def test_renew_failure_degrades_health_until_renewal_recovers(tmp_path: Pa
         assert delivered == []
 
         instance.fail_renewals = False
-        await consumer._dispatch_batch([row])
+        # The failed start handed the row back. Only a fresh claim can deliver it.
+        [retry] = await instance.claim_batch(GROUP, batch_size=1, consumer_name="worker-1")
+        assert retry["id"] != row["id"]
+        assert retry["attempts"] == 0
+        assert await instance.renew_claims([row["id"]], consumer_name="worker-1") == 0
+        await consumer._dispatch_batch([retry])
         assert delivered == [ConsumerEvent("renew")]
         assert consumer.health() == ConsumerHealth(ready=True, status="ready")
     finally:

@@ -560,6 +560,7 @@ def listener(
         if seconds is not None:
             registered = _bounded(registered, seconds)
             registered.__modulith_sync_wrapped__ = handler  # type: ignore[attr-defined]
+            registered.__modulith_listener_timeout__ = seconds  # type: ignore[attr-defined]
 
         if inspect.ismethod(handler):
             # outbox._listener_id adds the owning module package to a bound

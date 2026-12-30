@@ -19,8 +19,10 @@ import difflib
 import importlib
 import importlib.metadata
 import logging
-from collections.abc import Generator
-from typing import Any
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import AbstractContextManager
+from functools import wraps
+from typing import Any, NamedTuple
 
 import pluggy
 
@@ -59,6 +61,74 @@ BUILTIN_PLUGINS = (
 # switched off like any other plugin (the escape hatch for debugging a
 # misbehaving observability plugin by letting its exceptions propagate).
 OBSERVE_SHIELD_NAME = "modulith.observe-shield"
+
+
+class BootstrapHook(NamedTuple):
+    """One plugin's invocation, including scope arguments the implementation omits."""
+
+    plugin: str
+    instance: int
+    hook: str
+    module: str | None
+    app_package: str | None
+
+
+_HookScope = Callable[[BootstrapHook], AbstractContextManager[None]]
+
+
+def _tracked(impl: pluggy.HookImpl, hook: BootstrapHook, scope: _HookScope) -> pluggy.HookImpl:
+    """Enter the scope only if pluggy actually calls this implementation."""
+    function: Callable[..., Any] = impl.function
+
+    @wraps(function)
+    def invoke(*args: Any, **kwargs: Any) -> Any:
+        with scope(hook):
+            return function(*args, **kwargs)
+
+    @wraps(function)
+    def wrap(*args: Any, **kwargs: Any) -> Generator[Any, Any, Any]:
+        with scope(hook):
+            return (yield from function(*args, **kwargs))
+
+    # Leave the registered implementation intact, including its identity for
+    # unregistration. Pluggy still controls ordering, wrappers and firstresult.
+    return pluggy.HookImpl(
+        impl.plugin,
+        impl.plugin_name,
+        wrap if impl.wrapper or impl.hookwrapper else invoke,
+        impl.opts,
+    )
+
+
+class _PluginManager(pluggy.PluginManager):
+    bootstrap_scope: _HookScope | None = None
+
+    def _hookexec(
+        self,
+        hook_name: str,
+        methods: Sequence[pluggy.HookImpl],
+        kwargs: Mapping[str, object],
+        firstresult: bool,
+    ) -> object:
+        scope = self.bootstrap_scope
+        if scope is not None:
+            module = getattr(kwargs.get("module"), "package", None)
+            app_package = kwargs.get("app_package")
+            methods = [
+                _tracked(
+                    impl,
+                    BootstrapHook(
+                        impl.plugin_name,
+                        id(impl.plugin),
+                        hook_name,
+                        module,
+                        app_package if isinstance(app_package, str) else None,
+                    ),
+                    scope,
+                )
+                for impl in methods
+            ]
+        return super()._hookexec(hook_name, methods, kwargs, firstresult)
 
 
 class _ObserveContractShield:
@@ -223,7 +293,7 @@ def create_plugin_manager(
     disable: list[str] | tuple[str, ...] = (),
     load_entrypoints: bool = True,
     load_builtins: bool = True,
-) -> pluggy.PluginManager:
+) -> _PluginManager:
     """Construct a configured PluginManager for a modulith application.
 
     Args:
@@ -249,7 +319,7 @@ def create_plugin_manager(
             ``modulith_verfy_module``). Surfacing this at startup beats a
             plugin that silently never fires.
     """
-    pm = pluggy.PluginManager(ENTRY_POINT_GROUP)
+    pm = _PluginManager(ENTRY_POINT_GROUP)
 
     # Register the hookspec module so pluggy knows the contract. pluggy
     # validates hookimpl *signatures* against the spec at registration

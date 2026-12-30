@@ -510,9 +510,9 @@ class _Collector:
 
     def _listeners(self) -> None:
         live = self._registered()
-        # A listener wrapped by another decorator registers under the wrapper's
-        # name; it is then recognized by its event.
-        renamed: list[tuple[str, SourceFile, Definition]] = []
+        # A decorator can change the function's name. Only the wrapper bound
+        # at this definition can account for it on the bus.
+        renamed: dict[tuple[str, str, int], list[tuple[SourceFile, Definition]]] = {}
         for file in self.files:
             for definition in filter(_is_listener, file.decorated):
                 if definition.parameter is None:
@@ -524,46 +524,48 @@ class _Collector:
                     live[key].pop(0)
                     flow.listeners.append(self._site(file, definition))
                 else:
-                    renamed.append((name, file, definition))
-        for name, file, definition in renamed:
-            same = [
-                key
-                for key, sites in live.items()
-                if sites and key[:2] == (name, file.module) and _loaded_at_startup(file.module)
-            ]
-            if same:
-                live[same[0]].pop(0)
-                self.flows[name].listeners.append(self._site(file, definition))
-            else:
+                    bound = _loaded(f"{file.module}.{definition.qualname}")
+                    if bound is None or not _loaded_at_startup(file.module):
+                        flow.listeners.append(self._unregistered(file, definition))
+                    else:
+                        renamed.setdefault((name, file.module, id(bound)), []).append(
+                            (file, definition)
+                        )
+        for (name, module, _function), sites in live.items():
+            for target, site in sites:
+                matches = renamed.get((name, module, id(target)))
+                self.flows[name].listeners.append(self._site(*matches.pop(0)) if matches else site)
+        for (name, _, _), definitions in renamed.items():
+            for file, definition in definitions:
                 self.flows[name].listeners.append(self._unregistered(file, definition))
-        for (name, _module, _function), sites in live.items():
-            self.flows[name].listeners.extend(sites)
 
-    def _registered(self) -> dict[tuple[str, str, str], list[Site]]:
+    def _registered(self) -> dict[tuple[str, str, str], list[tuple[object, Site]]]:
         """Keep every binding, including repeat registrations of one helper."""
-        sites: dict[tuple[str, str, str], list[Site]] = {}
+        sites: dict[tuple[str, str, str], list[tuple[object, Site]]] = {}
         bus = _runtime.event_bus
         if bus is None:
             return sites
         for cls in bus.registered_event_types():
             self._flow(type_name(cls), cls)
             for handler in bus.listeners_for(cls):
-                function = getattr(handler, "__modulith_sync_wrapped__", handler)
+                target = getattr(handler, "__modulith_sync_wrapped__", handler)
+                function = target
                 while isinstance(function, functools.partial):
                     function = function.func
                 named = function if hasattr(function, "__qualname__") else type(function)
                 source = _runtime._listener_sources.get(handler, named.__module__)
-                key = (type_name(cls), source, named.__qualname__)
+                # The wrapped function names a partial for display only. It
+                # might share a name with a different listener in this module.
+                key = (type_name(cls), source, getattr(target, "__qualname__", ""))
                 location = getattr(handler, "__modulith_registration_location__", None)
                 location = location or _listener_location(named)
-                sites.setdefault(key, []).append(
-                    Site(
-                        self._module(source),
-                        named.__qualname__.replace(".<locals>", ""),
-                        self._portable(location) if location else None,
-                        "registered",
-                    )
+                site = Site(
+                    self._module(source),
+                    named.__qualname__.replace(".<locals>", ""),
+                    self._portable(location) if location else None,
+                    "registered",
                 )
+                sites.setdefault(key, []).append((target, site))
         return sites
 
     def _portable(self, location: str) -> str:

@@ -822,6 +822,46 @@ async def _pause_sqlite(
         resume.set()
 
 
+@pytest.mark.parametrize("committed", [False, True], ids=["before-write", "lost-response"])
+async def test_failed_dispatch_start_preserves_the_only_attempt(
+    broker: Any, monkeypatch: pytest.MonkeyPatch, committed: bool
+) -> None:
+    delivered: list[str] = []
+
+    async def deliver(ticket: Ticket) -> None:
+        delivered.append(ticket.name)
+
+    bus = InMemoryEventBus()
+    bus.register(Ticket, deliver)
+    consumer = _consumer(broker, bus, "worker", max_attempts=1)
+    peer = _consumer(broker, bus, "peer", max_attempts=1)
+    await broker.subscribe([TARGET], GROUP)
+    await _publish(broker, "one")
+    rows = await broker.claim_batch(GROUP, batch_size=1, consumer_name="worker", max_attempts=1)
+    renew = broker.renew_claims
+    writes: list[int] = []
+
+    async def missing_response(*args: Any, **kwargs: Any) -> int:
+        if not kwargs.get("start_dispatch"):
+            return int(await renew(*args, **kwargs))
+        if committed:
+            writes.append(await renew(*args, **kwargs))
+        raise TimeoutError("no response to dispatch start")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(broker, "renew_claims", missing_response)
+        await consumer._dispatch_batch(rows)
+    assert writes == ([1] if committed else [])
+    assert delivered == []
+    [row] = await broker.claim_batch(
+        GROUP, batch_size=1, consumer_name="peer", reclaim_stale_seconds=3600, max_attempts=1
+    )
+    assert (row["attempts"], row["last_error"]) == (0, None)
+    await peer._dispatch_batch([row])
+    assert delivered == ["one"]
+    assert await broker.list_dead_letters() == []
+
+
 @pytest.mark.parametrize(
     ("memory", "at_commit"),
     [(False, True), (True, True), (True, False)],
@@ -882,6 +922,42 @@ async def test_stop_during_sqlite_claim_returns_the_row_and_allows_restart(
         await engine.dispose()
 
 
+@pytest.mark.parametrize("at_commit", [False, True], ids=["update", "commit"])
+async def test_cancelling_dispatch_start_preserves_the_injected_memory_database(
+    at_commit: bool,
+) -> None:
+    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+    broker = _CrashableDatabase(engine=engine)
+    delivered: list[str] = []
+
+    async def deliver(ticket: Ticket) -> None:
+        delivered.append(ticket.name)
+
+    bus = InMemoryEventBus()
+    bus.register(Ticket, deliver)
+    consumer = _consumer(broker, bus, "worker", max_attempts=1, dispatch_concurrency=1)
+    consumer._stop_drain_grace_s = 0
+    try:
+        await broker.subscribe([TARGET], GROUP)
+        await _publish(broker, "queued")
+        async with _pause_sqlite(broker, "SET claimed_at=", at_commit=at_commit) as reached:
+            await consumer.start()
+            await asyncio.wait_for(reached.wait(), 5)
+            [batch] = consumer._batches
+            stop = asyncio.create_task(consumer.stop())
+            await _until(lambda: batch.cancelling() > 0, timeout=5)
+            assert not stop.done()
+        await asyncio.wait_for(stop, 5)
+        assert delivered == []
+        [row] = await broker.claim_batch(
+            GROUP, batch_size=1, consumer_name="peer", reclaim_stale_seconds=3600, max_attempts=1
+        )
+        assert (row["attempts"], row["last_error"]) == (0, None)
+    finally:
+        await consumer.stop()
+        await engine.dispose()
+
+
 @pytest.mark.parametrize("broker", ["single_connection"], indirect=True)
 async def test_claim_can_be_cancelled_while_waiting_for_the_only_connection(broker: Any) -> None:
     await broker.subscribe([TARGET], GROUP)
@@ -895,6 +971,67 @@ async def test_claim_can_be_cancelled_while_waiting_for_the_only_connection(brok
         assert done and claim.cancelled()
     [row] = await broker.claim_batch(GROUP, batch_size=1, consumer_name="peer")
     assert row["attempts"] == 0
+
+
+@pytest.mark.parametrize("late_result", ["cancel", "rows"])
+async def test_abandoned_poll_cannot_dispatch_or_cancel_work_after_restart(
+    broker: Any, monkeypatch: pytest.MonkeyPatch, late_result: str
+) -> None:
+    entered, resume = asyncio.Event(), asyncio.Event()
+    running, finish = asyncio.Event(), asyncio.Event()
+    delivered: list[str] = []
+    claim = broker.claim_batch
+
+    async def delayed_claim(*args: Any, **kwargs: Any) -> Any:
+        rows = await claim(*args, **kwargs)
+        entered.set()
+        while not resume.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await resume.wait()
+        if late_result == "cancel":
+            raise asyncio.CancelledError
+        return rows
+
+    async def deliver(ticket: Ticket) -> None:
+        delivered.append(ticket.name)
+        running.set()
+        await finish.wait()
+
+    bus = InMemoryEventBus()
+    bus.register(Ticket, deliver)
+    consumer = _consumer(broker, bus, "worker", dispatch_concurrency=1)
+    consumer._stop_drain_grace_s = 0
+    consumer._stop_timeout_s = 0.05
+    await broker.subscribe([TARGET], GROUP)
+    if late_result == "rows":
+        await _publish(broker, "old")
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(broker, "claim_batch", delayed_claim)
+            await consumer.start()
+            await asyncio.wait_for(entered.wait(), 5)
+            old = consumer._task
+            assert old is not None
+            await asyncio.wait_for(consumer.stop(), 2)
+            assert not old.done()
+        await _publish(broker, "new")
+        await consumer.start()
+        await asyncio.wait_for(running.wait(), 5)
+        [current] = consumer._batches
+        resume.set()
+        await _until(old.done, timeout=2)
+        assert not current.done() and not current.cancelling()
+        assert consumer.health().ready
+        assert delivered == ["new"]
+        finish.set()
+        await _until(lambda: broker.acked >= 1, timeout=5)
+        if late_result == "rows":
+            await _until(lambda: broker.acked == 2, timeout=5)
+            assert delivered == ["new", "old"]
+    finally:
+        resume.set()
+        finish.set()
+        await consumer.stop()
 
 
 @pytest.mark.parametrize("broker", ["shm", "single_connection"], indirect=True)
@@ -1077,6 +1214,51 @@ async def test_a_stop_hands_back_uncharged_every_row_no_listener_failed(
     )
     assert [(row["attempts"], row["last_error"]) for row in rows] == [(0, None)] * len(published)
     assert delivered == delivered_before_stop
+
+
+@pytest.mark.parametrize("broker", ["shm", "single_connection"], indirect=True)
+@pytest.mark.parametrize("start_dispatch", [True, False], ids=["start", "heartbeat"])
+async def test_consumer_refreshes_a_lease_that_expired_during_commit(
+    broker: Any, monkeypatch: pytest.MonkeyPatch, start_dispatch: bool
+) -> None:
+    lease_s = 0.3
+    ready, finish = asyncio.Event(), asyncio.Event()
+
+    async def deliver(ticket: Ticket) -> None:
+        ready.set()
+        await finish.wait()
+
+    bus = InMemoryEventBus()
+    bus.register(Ticket, deliver)
+    consumer = _consumer(broker, bus, "worker", reclaim_stale_seconds=lease_s, max_attempts=1)
+    await broker.subscribe([TARGET], GROUP)
+    await _publish(broker, "work")
+    [row] = await broker.claim_batch(GROUP, batch_size=1, consumer_name="worker")
+    admission = _delivery_dispatch._Admission(row, time.monotonic())
+    in_flight = {row["id"]: admission}
+    if not start_dispatch:
+        await broker.renew_claims([row["id"]], consumer_name="worker", start_dispatch=True)
+        monkeypatch.setattr(consumer, "_store_call_worked", lambda *args: ready.set())
+
+    # Run the start and heartbeat independently so one cannot refresh the other's stamp.
+    async with asyncio.TaskGroup() as tasks:
+        async with _pause_sqlite(broker, "SET claimed_at=") as committing:
+            task = tasks.create_task(
+                consumer._dispatch_guarded(admission, in_flight)
+                if start_dispatch
+                else consumer._renew_loop(in_flight)
+            )
+            await asyncio.wait_for(committing.wait(), 5)
+            await asyncio.sleep(lease_s + 0.05)
+            assert not ready.is_set()
+        await asyncio.wait_for(ready.wait(), 5)
+        assert not await broker.claim_batch(
+            GROUP, batch_size=1, consumer_name="peer", reclaim_stale_seconds=lease_s, max_attempts=1
+        )
+        assert await broker.list_dead_letters() == []
+        finish.set()
+        if not start_dispatch:
+            task.cancel()
 
 
 @pytest.mark.parametrize("broker", ["shm", "single_connection"], indirect=True)

@@ -792,11 +792,12 @@ def _make_polling_consumer(
     max_attempts: int,
     idle_wait: Any,
     bus: InMemoryEventBus | None = None,
+    serializer: JsonEventSerializer | None = None,
 ) -> PollingConsumer:
     return PollingConsumer(
         broker=broker,
         bus=bus or InMemoryEventBus(),
-        serializer=JsonEventSerializer(),
+        serializer=serializer if serializer is not None else JsonEventSerializer(),
         consumer_name="worker-1",
         group="workers",
         targets=["t"],

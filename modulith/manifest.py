@@ -260,7 +260,11 @@ def declare_module(
 
     from .runtime import _runtime
 
-    _runtime.remember_import_time_call(lambda: _manifests.update({package: manifest}))
+    def forget() -> None:
+        if _manifests.get(package) is manifest:
+            del _manifests[package]
+
+    _runtime.remember_import_time_call(lambda: _manifests.update({package: manifest}), undo=forget)
 
 
 def get_manifest(package: str) -> Manifest | None:
@@ -296,7 +300,16 @@ def _listener_location(func: Callable[..., Any]) -> str | None:
     return f"{source_file}:{line}"
 
 
-def verify_manifest(manifest: Manifest, registered_listeners: set[Callable[..., Any]]) -> list[str]:
+def _listener_identity(handler: Callable[..., Any]) -> tuple[int, int | None]:
+    """A fresh lookup of a bound method still denotes the same receiver and function."""
+    if inspect.ismethod(handler):
+        return id(handler.__self__), id(handler.__func__)
+    return id(handler), None
+
+
+def verify_manifest(
+    manifest: Manifest, registered_listeners: Iterable[Callable[..., Any]]
+) -> list[str]:
     """Check a manifest against observed reality.
 
     Scope is deliberately narrow — the two checks that are cheap and need no
@@ -314,12 +327,14 @@ def verify_manifest(manifest: Manifest, registered_listeners: set[Callable[..., 
 
     # Listener adapters register async wrappers, while manifests reference the
     # original returned handlers. Fold the established origin marker into the
-    # identity set so adapted listeners still verify.
-    effective_listeners: set[Callable[..., Any]] = set(registered_listeners)
+    # identity set. Callable instances can be unhashable, and two instances
+    # comparing equal can still represent different subscriptions.
+    effective_listeners = set()
     for registered in registered_listeners:
+        effective_listeners.add(_listener_identity(registered))
         original = getattr(registered, "__modulith_sync_wrapped__", None)
         if original is not None:
-            effective_listeners.add(original)
+            effective_listeners.add(_listener_identity(original))
 
     func: Any
     for func in manifest.listeners:
@@ -329,7 +344,7 @@ def verify_manifest(manifest: Manifest, registered_listeners: set[Callable[..., 
                 f"{type(func).__name__}, not a function: listeners takes the functions "
                 "themselves, such as listeners=[handlers.on_order]"
             )
-        elif func not in effective_listeners:
+        elif _listener_identity(func) not in effective_listeners:
             qualname = getattr(func, "__qualname__", repr(func))
             location = _listener_location(func)
             where = f" ({location})" if location else ""

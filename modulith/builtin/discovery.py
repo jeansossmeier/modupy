@@ -3,8 +3,8 @@
 Every direct subpackage that doesn't start with an underscore becomes a
 module. Single-file modules (.py files at the top level) are not modules
 in the modulith sense — modules are packages with their own internal
-structure. A ``tests`` or ``test`` package that holds a pytest suite is test
-code, not a module, and is never imported.
+structure. A ``tests`` or ``test`` package that holds a pytest suite is skipped
+unless its production files define a manifest, listener or router.
 
 This implementation is registered as a built-in plugin. Users who want
 custom discovery (namespace packages, multi-root projects, manifest
@@ -142,7 +142,7 @@ def modulith_discover_modules(app_package: str) -> list[ModuleInfo]:
     """Discover modules as direct subpackages of `app_package`.
 
     Subpackages starting with underscore are private and skipped, as is
-    a ``tests`` or ``test`` package that holds a pytest suite.
+    a ``tests`` or ``test`` package that holds only a pytest suite.
     Each surviving subpackage is imported eagerly so any @listener
     decorators it contains register against the event bus.
 

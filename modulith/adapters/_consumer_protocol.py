@@ -23,6 +23,25 @@ class ClaimBatch(list[dict[str, Any]]):
     charged: int = 0
 
 
+class RenewalCount(int):
+    """Owned rows renewed, with a local clock reading just before the store stamp.
+
+    The consumer can bound the age of the lease without counting time waiting
+    for a connection or a write lock, or comparing clocks across hosts.
+    """
+
+    stamped_at: float
+
+    def __new__(cls, count: int, stamped_at: float) -> RenewalCount:
+        result = super().__new__(cls, count)
+        result.stamped_at = stamped_at
+        return result
+
+    @property
+    def age_s(self) -> float:
+        return time.monotonic() - self.stamped_at
+
+
 def log_dead_letter(
     logger: logging.Logger,
     *,

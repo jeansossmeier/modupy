@@ -23,6 +23,7 @@ import sys
 import typing
 from collections import defaultdict
 from collections.abc import Collection, Iterator
+from enum import Enum
 from pathlib import Path
 from types import ModuleType, UnionType
 from typing import Any, NamedTuple, TypeGuard
@@ -183,6 +184,9 @@ class _Mode(NamedTuple):
     key: bool = False
     legacy: bool = False
     raw: bool = False
+    # Can a sibling force a raw collection to read every item?
+    may_convert: bool = False
+    recorded: Collection[str] | None = None
 
 
 def event_fields(cls: type, *, legacy: bool = False) -> _Fields:
@@ -198,12 +202,22 @@ def _add_fields(cls: Any, path: str, fields: _Fields, inside: dict[Any, str], mo
         # v2 stopped at a repeated object, not an alias leading back to it.
         # Keep the cycle guard within a field for purely recursive aliases.
         inside = {t: inside[t] for t in inside if isinstance(t, type) and not issubclass(t, tuple)}
-    for name, key, optional, keyword in _declared(cls, legacy=mode.legacy):
+    # V2 recorded declaration defaults. Only existing fields need that
+    # projection. A row missing a new field must satisfy today's constructor.
+    defaults = (
+        {field.key: field.optional for field in _declared(cls, legacy=True)}
+        if mode.recorded is not None and dataclasses.is_dataclass(cls)
+        else {}
+    )
+    projection = mode.legacy and mode.recorded is None
+    for name, key, optional, keyword in _declared(cls, legacy=projection):
         at = f"{path}.{key}" if path else key
         if name is None:
             fields[at] = {"type": "constructor input"}
             continue
         _add(_Shape(hints.get(name)), at, fields, inside, mode)
+        if mode.recorded is not None and at in mode.recorded:
+            optional = defaults.get(key, optional)
         if optional:
             fields[at]["optional"] = True
         if not keyword:
@@ -298,7 +312,13 @@ def _add(shape: _Shape, path: str, fields: _Fields, inside: dict[Any, str], mode
             names = _member_names(shape.args, mode)
             fields[path] = _union_spec(shape, names, mode)
             for name, member in zip(names, shape.args, strict=True):
-                _add(member, f"{path}<{name}>", fields, inside, mode)
+                child = mode
+                if mode.raw and any(
+                    other is not member and not other.real.forms <= other.real.fitting
+                    for other in shape.args
+                ):
+                    child = mode._replace(may_convert=True)
+                _add(member, f"{path}<{name}>", fields, inside, child)
         if nullable:
             fields[path]["nullable"] = True
     elif kind == "scalar":
@@ -310,7 +330,10 @@ def _add(shape: _Shape, path: str, fields: _Fields, inside: dict[Any, str], mode
         unordered = not mode.legacy and shape.build in (set, frozenset)
         fields[path] = {"type": "set" if unordered else "list"}
         assert isinstance(shape, _ListShape)
-        mode = mode._replace(raw=shape.raw or (mode.raw and cls is list))
+        mode = mode._replace(
+            raw=shape.raw or (mode.raw and cls is list),
+            may_convert=not shape.raw and mode.may_convert,
+        )
         _add(shape.args[0] if shape.args else _PLAIN, f"{path}[]", fields, inside, mode)
     elif kind in ("list", "namedtuple"):
         members = shape.args if kind == "list" else _positions(cls)
@@ -320,19 +343,24 @@ def _add(shape: _Shape, path: str, fields: _Fields, inside: dict[Any, str], mode
     elif isinstance(shape, _DictShape):
         fields[path] = {"type": "dict"}
         key, value = shape.args if len(shape.args) == 2 else (_PLAIN, _PLAIN)
-        if not mode.legacy and _can_escape(shape, mode):
-            fields[path]["envelope"] = shape.tag
+        if not mode.legacy:
+            fields[path]["envelope"] = shape.tag if _can_escape(shape, mode) else None
         at = f"{path}{{key}}"
         _add(key, at, fields, inside, mode._replace(tags=False, key=True, raw=False))
-        if not mode.legacy and _can_keep_text(key.real):
-            fields[at]["keep_text"] = shape.raw
-        if not mode.legacy and isinstance(key.real, _UnionShape):
-            fields[at].update(_enum_key_rules(key.real))
-        # An integer key, for example, forces even a raw Mapping to read every value.
+        # A containing Sequence can keep even a concrete dict as parsed JSON.
+        # Any key or value that does not fit forces conversion of the entire map.
         raw = (shape.raw or (mode.raw and cls is dict)) and (
             shape.texts or id(str) in key.real.fitting
         )
-        _add(value, f"{path}{{}}", fields, inside, mode._replace(raw=raw))
+        # A Mapping can make its own decision even when its enclosing
+        # Sequence has to read every item (for example, a sibling Decimal).
+        may_convert = not shape.raw and mode.may_convert
+        if not mode.legacy and _can_keep_text(key.real):
+            fields[at]["raw_keys"] = raw and _fits_json(shape.value)
+        if not mode.legacy and isinstance(key.real, _UnionShape):
+            always_raw = raw and not may_convert and shape.value.forms <= shape.value.fitting
+            fields[at].update(_enum_key_rules(key.real, always_raw))
+        _add(value, f"{path}{{}}", fields, inside, mode._replace(raw=raw, may_convert=may_convert))
     elif kind in ("dataclass", "typeddict"):
         fields[path] = {"type": "object" if kind == "dataclass" else "typed dict"}
         if cls in inside:
@@ -342,8 +370,13 @@ def _add(shape: _Shape, path: str, fields: _Fields, inside: dict[Any, str], mode
             subclasses = _subclasses(cls) if kind == "dataclass" else {}
             inside = {**inside, cls: path}
             inside.update({subclass: f"{path}<{name}>" for name, subclass in subclasses.items()})
-            mode = mode._replace(raw=kind == "typeddict")
+            mode = mode._replace(raw=kind == "typeddict", may_convert=False)
+            count = len(fields)
             _add_fields(cls, path, fields, inside, mode)
+            if not mode.legacy and len(fields) == count:
+                # Older records could not distinguish an empty leaf from
+                # a recursive edge. The event itself has target "", not null.
+                fields[path]["target"] = None
             for name, subclass in sorted(subclasses.items()):
                 fields[f"{path}<{name}>"] = {"type": "object"}
                 _add_fields(subclass, f"{path}<{name}>", fields, inside, mode)
@@ -358,23 +391,54 @@ def _union_spec(shape: _Shape, names: list[str], mode: _Mode) -> _Spec:
     assert isinstance(union, _UnionShape)
     # _UnionShape._must_name protects both dataclasses and competing dictionaries,
     # even where a collection suppresses ordinary tags. Keys never carry tags.
-    mandatory = (
-        not mode.key
-        and union.has_dataclass
-        and all(m.target.kind in ("dataclass", "dict") for m in union.args)
-    )
-    if mode.tags or mandatory:
+    bare = [
+        (name, member.real)
+        for name, member in zip(names, union.args, strict=True)
+        if mode.key or not union.has_dataclass or member.target.kind not in ("dataclass", "dict")
+    ]
+    if mode.tags or not bare:
         return {"type": "union", "tagged": True}
-    spec: _Spec = {"type": "union", "tagged": False, "precedence": names}
+    spec: _Spec = {"type": "union", "tagged": False, "precedence": [name for name, _ in bare]}
     if mode.raw:
         # A raw collection returns its JSON unchanged when every item fits.
         # A new member can make an older member's wire form fit without decoding.
         spec["raw"] = sorted(
             name
-            for name, member in zip(names, union.args, strict=True)
-            if member.real.forms & (union.fitting - member.real.fitting)
+            for name, member in bare
+            if any(_can_skip(member, other) for _, other in bare if other is not member)
         )
     return spec
+
+
+def _can_skip(
+    source: _Shape, other: _Shape, seen: frozenset[tuple[int, int]] = frozenset()
+) -> bool:
+    """Can another alternative accept JSON that the source would convert?"""
+    pair = source.serial, other.serial
+    if pair in seen:
+        return False
+    seen = seen | {pair}
+    if isinstance(source, _UnionShape):
+        return any(_can_skip(leaf, other, seen) for leaf in source.leaves)
+    if isinstance(other, _UnionShape):
+        return any(_can_skip(source, leaf, seen) for leaf in other.leaves)
+    if isinstance(source, _ChoiceShape):
+        return any(not source.fits(v, {}) and other.fits(v, {}) for v, _ in source.sent)
+    if source.forms & (other.fitting - source.fitting):
+        return True
+    if isinstance(other, _ChoiceShape) and source.kind == "scalar":
+        for value in other.choices:
+            if id(type(value)) in source.forms and not source.fits(value, {}):
+                with contextlib.suppress(ValueError, TypeError, ArithmeticError):
+                    if source.fits(source.read(value, _Reader()), {}):
+                        return True
+    if isinstance(source, _ListShape) and isinstance(other, _ListShape):
+        if source.item and other.item and (other.cls is list or other.raw):
+            return _can_skip(source.item, other.item, seen)
+    if isinstance(source, _DictShape) and isinstance(other, _DictShape):
+        if (other.cls is dict or other.raw) and id(str) in other.key.fitting:
+            return id(str) not in source.key.fitting or _can_skip(source.value, other.value, seen)
+    return False
 
 
 def _can_escape(shape: _DictShape, mode: _Mode) -> bool:
@@ -384,6 +448,15 @@ def _can_escape(shape: _DictShape, mode: _Mode) -> bool:
     return shape.value.fits(shape.tag, {}) and all(
         shape.key.fits(key, {}) for key in (_UNION_TAG, "value")
     )
+
+
+def _fits_json(shape: _Shape) -> bool:
+    """Can a nonempty mapping contain a value that fits without decoding?"""
+    if shape.fitting or shape.kind in ("list", "dict", "typeddict"):
+        return True
+    if isinstance(shape, _UnionShape):
+        return any(_fits_json(leaf) for leaf in shape.leaves)
+    return isinstance(shape, _ChoiceShape) and any(shape.fits(v, {}) for v, _ in shape.sent)
 
 
 def _can_keep_text(key: _Shape) -> bool:
@@ -402,10 +475,10 @@ def _can_keep_text(key: _Shape) -> bool:
     return False
 
 
-def _enum_key_rules(key: _UnionShape) -> _Spec:
+def _enum_key_rules(key: _UnionShape, always_raw: bool) -> _Spec:
     """An earlier enum can claim another member's keys, even padded integers."""
     enums = [m for m in key.leaves if isinstance(m, _EnumShape)]
-    if not enums:
+    if not enums or always_raw:
         return {}
     fallback = {}
     for member in key.leaves:
@@ -417,16 +490,57 @@ def _enum_key_rules(key: _UnionShape) -> _Spec:
     choices = [m for m in key.leaves if isinstance(m, _ChoiceShape)]
     # Use the codec's order for finite competing keys. Never run an enum's
     # custom _missing_ hook merely to record or verify an annotation.
-    competing = len(choices) > 1 or any(m.cls is str for m in key.leaves)
-    if competing and not any(m._custom_lookup for m in enums):
-        texts = {text for choice in choices for text in choice.keys}
-        rules["enum_keys"] = {
-            text: _member(type(key.read_key(text, _Reader()))) for text in sorted(texts)
+    scalars = [m for m in key.leaves if m.kind in ("scalar", "plain")]
+    if (len(choices) > 1 or scalars) and not any(m._custom_lookup for m in enums):
+        texts = sorted({text for choice in choices for text in choice.keys})
+        rules["enum_keys"] = {text: _member(type(key.read_key(text, _Reader()))) for text in texts}
+        # Include the owner before an enum gained this spelling. In particular
+        # Text = str and Number = int have no useful name in the outer union.
+        rules["scalar_keys"] = {
+            text: owner for text in texts if (owner := _scalar_key(scalars, text)) is not None
         }
     return rules
 
 
-def _enum_readers(shape: _EnumShape, values: list[Any], key: bool) -> dict[str, str | None]:
+def _scalar_key(scalars: list[_Shape], text: str) -> str | None:
+    for member in scalars:
+        with contextlib.suppress(ValueError, TypeError, ArithmeticError):
+            value = member.read_key(text, _Reader())
+            if _key_text(value) == text:
+                return _member(type(value))
+    return None
+
+
+def _value_shape(value: Any) -> Any:
+    """Types erased by JSON, down to the leaves of a rich enum value."""
+    name = _member(type(value))
+    if isinstance(value, (tuple, list, set, frozenset)):
+        return [name, [_value_shape(item) for item in value]]
+    if isinstance(value, dict):
+        return [
+            name,
+            {_key_text(k): [_value_shape(k), _value_shape(v)] for k, v in value.items()},
+        ]
+    if isinstance(value, Enum):
+        return [name, _value_shape(value.value)]
+    return name
+
+
+def _literal_readers(shape: _ChoiceShape, key: bool) -> _Spec:
+    """The first literal for each spelling wins, including across enum classes."""
+    readers: _Spec = {}
+    for wire, choice in shape.sent:
+        if key:
+            if isinstance(wire, (list, dict)):
+                continue
+            choice = shape.keys.get(_key_text(wire), choice)
+        # A key's text alone cannot distinguish a member with value 1 from "1".
+        selected = [_value_shape(choice), _key_text(choice) if key else wire]
+        readers.setdefault(_dumps(wire), selected)
+    return dict(sorted(readers.items()))
+
+
+def _enum_readers(shape: _EnumShape, values: list[Any], key: bool) -> _Spec:
     """Which Python values are reconstructed from otherwise identical JSON.
 
     Ordinary enum values need no extra data. An actual JSON value can beat
@@ -435,7 +549,7 @@ def _enum_readers(shape: _EnumShape, values: list[Any], key: bool) -> dict[str, 
     """
     # Only record values that need reconstruction. A null reader means a
     # matching native value takes priority, including inside arrays or objects.
-    readers: dict[str, str | None] = {}
+    readers: _Spec = {}
     native = set()
     for value, (_, member) in zip(values, shape.sent, strict=True):
         if key and isinstance(value, (list, dict)):
@@ -448,7 +562,7 @@ def _enum_readers(shape: _EnumShape, values: list[Any], key: bool) -> dict[str, 
             selected = shape.ambiguous_keys.get(_key_text(value), member)
             readers[wire] = None if selected.value == value else _member(type(selected.value))
         else:
-            readers.setdefault(wire, _member(type(member.value)))
+            readers.setdefault(wire, _value_shape(member.value))
     if not key:
         for wire in native.intersection(readers):
             readers[wire] = None
@@ -469,6 +583,8 @@ def _choices(shape: _ChoiceShape, mode: _Mode) -> _Spec:
     spec: _Spec = {"type": "enum", "values": [distinct[k] for k in sorted(distinct)]}
     if shape.hints:
         spec["literal"] = True
+        if not mode.legacy:
+            spec["enum_readers"] = _literal_readers(shape, mode.key)
     if not mode.legacy and isinstance(shape, _EnumShape):
         readers = _enum_readers(shape, values, mode.key)
         # A rich key can also displace a native key. Record the empty case
@@ -525,7 +641,11 @@ def _structural_name(hint: Any) -> str:
 
 def _member(hint: Any) -> str:
     """The name of a union's member, the same on every Python version."""
-    tag = _hint_tag(hint)
+    return _compact_name(_hint_tag(hint))
+
+
+def _compact_name(tag: str) -> str:
+    """The spelling used before generic arguments were disambiguated."""
     if re.search(r"\||typing\.(Optional|Union)", tag):
         tag = " ".join(_tag_words(tag))
     return tag.removeprefix("builtins.")
@@ -599,8 +719,18 @@ def _is_v2(fields: _Fields) -> bool:
 
 
 def _unloaded_paths(fields: _Fields, events: EventClasses) -> dict[str, str]:
-    """Each path we cannot inspect, and the unloaded class that owns it."""
-    return {at: tag for at in fields for tag in _TAG.findall(at) if events.is_unloaded(tag)}
+    """Only a discovered subclass can disappear because an import is missing.
+
+    An explicit union alternative belongs to its annotation even when the
+    module defining the former alternative has not been imported.
+    """
+    return {
+        at: tag.group(1)
+        for at in fields
+        for tag in _TAG.finditer(at)
+        if fields.get(at[: tag.start()], {}).get("type") == "object"
+        and events.is_unloaded(tag.group(1))
+    }
 
 
 def write_record(path: Path, events: EventClasses, recorded: dict[str, _Fields]) -> int:
@@ -616,6 +746,11 @@ def write_record(path: Path, events: EventClasses, recorded: dict[str, _Fields])
         # Paths can differ between formats. Upgrade the whole hierarchy together.
         legacy = bool(missing) and _is_v2(before)
         fields = event_fields(found.cls, legacy=legacy)
+        if any(_parent(at) not in fields and _parent(at) not in missing for at in missing):
+            # A moved ancestor would strand the retained branch and its
+            # recursive references. Refresh this event once it is complete.
+            entries[name] = before
+            continue
         fields.update((at, before[at]) for at in missing)
         if legacy:
             _mark_v2(fields)
@@ -660,14 +795,48 @@ def _extra_values(one: _Spec, other: _Spec) -> list[Any]:
     return [v for v in one.get("values", ()) if _json(v) not in known]
 
 
-def _changed_enum_keys(old: _Spec, now: _Spec) -> Iterator[str]:
+def _raw_keys(fields: _Fields, at: str) -> bool | None:
+    """Whether this reader could keep text keys. Older v3 recorded only Mapping itself."""
+    key = fields[at]
+    if "raw_keys" in key:
+        return bool(key["raw_keys"])
+    mapping = _parent(at)
+    value = fields.get(mapping + "{}", {})
+    if not value.get("nullable") and value.get("type") in ("Decimal", "UUID", "date", "datetime"):
+        return False
+    if not key.get("keep_text"):
+        parent = fields.get(_parent(mapping), {})
+        # Sequence and list both recorded "list", and an enclosing
+        # Mapping and dict both recorded "dict". Neither can be recovered.
+        if parent.get("type") in ("list", "dict"):
+            return None
+        if parent.get("type") != "typed dict" and "raw" not in parent:
+            return False
+    if "str" in key.get("precedence", ()) and (
+        value.get("nullable") or value.get("type") in ("int", "str", "float", "bool")
+    ):
+        return True
+    return None
+
+
+def _changed_enum_keys(before: _Fields, at: str, now: _Spec) -> Iterator[str]:
     """An added member can also take over a previously unambiguous key."""
+    old = before[at]
     if "enum_keys" in old:
         # A trailing str also owns every spelling absent from the old enum.
-        text_keys = "str" in old["precedence"] and old.get("keep_text") is False
+        text_keys = "str" in old["precedence"] and _raw_keys(before, at) is False
         for text, owner in now.get("enum_keys", {}).items():
-            previous = old["enum_keys"].get(text, "str" if text_keys else owner)
+            fallback = now.get("scalar_keys", {}).get(text, "str" if text_keys else owner)
+            previous = old["enum_keys"].get(text, fallback)
             if previous != owner:
+                yield text
+    elif "enum_keys" in now and old.get("precedence") == now.get("precedence"):
+        # Some v3 writers omitted ownership for an enum competing with int
+        # or for a dict inside a raw collection. A spelling absent from the
+        # recorded choices belonged to the unchanged scalar reader.
+        known = {text for _, text in _enum_inputs(before, at, "{key}")}
+        for text, owner in now["enum_keys"].items():
+            if text not in known and now.get("scalar_keys", {}).get(text, owner) != owner:
                 yield text
     if "key_precedence" not in old or not now.get("key_precedence"):
         return
@@ -688,8 +857,79 @@ def _changed_enum_values(old: _Spec, now: _Spec) -> Iterator[Any]:
     readers = now.get("enum_readers", {})
     for value in old["values"]:
         wire = _dumps(value)
-        if wire in current and old["enum_readers"].get(wire) != readers.get(wire):
+        previous, selected = old["enum_readers"].get(wire), readers.get(wire)
+        if isinstance(previous, str) and isinstance(selected, list):
+            selected = selected[0]  # Earlier records knew only the outer type.
+        if wire in current and previous != selected:
             yield value
+
+
+def _wire_kinds(spec: _Spec) -> set[str]:
+    """Disjoint JSON forms used to rule out competing untagged readers."""
+    kind = spec.get("type")
+    if kind in ("str", "date", "datetime", "UUID"):
+        forms = {"text"}
+    elif kind == "Decimal":
+        forms = {"text", "number"}  # the reader also accepts JSON numbers
+    elif kind in ("int", "float", "bool"):
+        forms = {"number"}
+    elif kind in ("list", "set") or str(kind).startswith("tuple of "):
+        forms = {"array"}
+    elif kind in ("dict", "typed dict", "object"):
+        forms = {"object"}
+    else:
+        forms = {"text", "number", "array", "object"}
+    if spec.get("nullable"):
+        forms.add("null")
+    return forms
+
+
+_EnumInput = tuple[str, str | int | float]
+
+
+def _enum_inputs(fields: _Fields, at: str, position: str = "") -> Iterator[_EnumInput]:
+    """Finite inputs that can select an untagged branch, by position on the wire."""
+    spec = fields.get(at, {})
+    if spec.get("type") == "enum":
+        for value in spec["values"]:
+            if position.endswith("{key}"):
+                if not isinstance(value, (dict, list)):
+                    yield position, _key_text(value)
+            else:
+                yield position, _json(value)
+                # Enum(value) also tests Python numeric equality (True == 1 == 1.0).
+                # Literal readers and dictionary key spellings remain type-specific.
+                if not spec.get("literal") and isinstance(value, (int, float)):
+                    yield position, value
+    elif spec.get("type") == "union":
+        for name in _bare_order(fields, at):
+            yield from _enum_inputs(fields, f"{at}<{name}>", position)
+    elif spec.get("type") == "list":
+        yield from _enum_inputs(fields, at + "[]", position + "[]")
+    elif str(spec.get("type")).startswith("tuple of "):
+        # A tuple trial must accept the other positions as well. Keep the
+        # hole at this index so two different positions never compete.
+        kinds: list[str] = []
+        while (part := f"{at}[{len(kinds)}]") in fields:
+            kinds.append("|".join(sorted(_wire_kinds(fields[part]))))
+        for index in range(len(kinds)):
+            others = [*kinds[:index], "*", *kinds[index + 1 :]]
+            yield from _enum_inputs(fields, f"{at}[{index}]", position + f"[{','.join(others)}]")
+    elif spec.get("type") == "dict":
+        # A newly accepted key cannot select this dictionary if the stored
+        # value fails the same branch's trial read.
+        for form in _wire_kinds(fields.get(at + "{}", {})):
+            yield from _enum_inputs(fields, at + "{key}", position + form + "{key}")
+        yield from _enum_inputs(fields, at + "{}", position + "{}")
+
+
+def _enum_owners(fields: _Fields, at: str, order: list[str]) -> dict[_EnumInput, str]:
+    """The first alternative accepting each enum spelling wins a trial read."""
+    owners: dict[_EnumInput, str] = {}
+    for name in order:
+        for wire in _enum_inputs(fields, f"{at}<{name}>"):
+            owners.setdefault(wire, name)
+    return owners
 
 
 def _ambiguous_enum_keys(spec: _Spec) -> Iterator[str]:
@@ -712,8 +952,53 @@ def _missing_precedence(before: _Fields, current: _Fields) -> set[str]:
         at
         for at in before.keys() & current.keys()
         if before[at]["type"] == current[at]["type"]
-        and rules.intersection(current[at]).difference(before[at])
+        and (
+            (
+                not before[at].get("tagged")
+                and rules.intersection(current[at]).difference(before[at])
+            )
+            or (
+                "keep_text" in before[at]
+                and "raw_keys" in current[at]
+                and _raw_keys(before, at) is None
+            )
+            or any(
+                isinstance(reader, str)
+                and isinstance(current[at].get("enum_readers", {}).get(wire), list)
+                for wire, reader in before[at].get("enum_readers", {}).items()
+            )
+        )
     }
+
+
+def _missing_history(before: _Fields, current: _Fields) -> dict[str, set[str]]:
+    """Facts whose absence in an older record cannot be interpreted as a change."""
+    missing = {"reader precedence": _missing_precedence(before, current)}
+    targets, envelopes, order = set(), set(), set()
+    parents = {_parent(at) for at in before}
+    for at in before.keys() & current.keys():
+        old, now = before[at], current[at]
+        # Early object records stopped at a recursive edge without saying why.
+        # A new definition can expand it into fields and have no target itself.
+        if (
+            "target" not in old
+            and at not in parents
+            and ("target" in now or old["type"] == now["type"] in ("object", "typed dict"))
+        ):
+            targets.add(at)
+        if "envelope" in now and "envelope" not in old and old["type"] == "dict":
+            # An envelope contains two text keys and a text tag. A map
+            # of integers, for example, could never have written one.
+            text = {"str", "any", "union", "enum"}
+            if all(before.get(at + part, {}).get("type") in text for part in ("{key}", "{}")):
+                envelopes.add(at)
+        names = old.get("precedence", ())
+        if len(names) != len(set(names)):
+            order.add(at)
+    missing["recursive targets"] = targets
+    missing["dictionary envelope information"] = envelopes
+    missing["distinct names for generic alternatives in reader precedence"] = order
+    return missing
 
 
 def compare(recorded: dict[str, _Fields], events: EventClasses) -> list[SchemaChange]:
@@ -729,29 +1014,40 @@ def compare(recorded: dict[str, _Fields], events: EventClasses) -> list[SchemaCh
         cls, location = classes[name]
         short = name.rpartition(".")[2]
         legacy = _is_v2(before)
-        if missing := _unloaded_paths(before, events):
+        if legacy:
+            before = {
+                at: {k: v for k, v in spec.items() if k != "version"} for at, spec in before.items()
+            }
+        after = event_fields(cls, legacy=legacy)
+        if not legacy and _json(before) == _json(after):
+            continue
+        # Reconcile names before filtering unloaded descendants. Their tags
+        # still tell us whether a stored member could hold another envelope.
+        aligned = _renamed_member(before, after)
+        if legacy:
+            after = {}
+            _add_fields(cls, "", after, {cls: ""}, _Mode(legacy=True, recorded=aligned))
+        if missing := _unloaded_paths(aligned, events):
             names = ", ".join(sorted(set(missing.values())))
             message = (
                 f"{short} has an incomplete hierarchy. Unloaded classes ({names}) cannot be "
                 "checked. Their recorded fields are retained. Restore the imports and verify again."
             )
             changes.append(SchemaChange(name, f"{name} unloaded", message, False, location, True))
-            before = {at: spec for at, spec in before.items() if at not in missing}
-        if legacy:
-            before = {
-                at: {k: v for k, v in spec.items() if k != "version"} for at, spec in before.items()
-            }
-        after = event_fields(cls, legacy=legacy)
+            aligned = {at: spec for at, spec in aligned.items() if at not in missing}
+            original_missing = _unloaded_paths(before, events)
+            before = {at: spec for at, spec in before.items() if at not in original_missing}
         changed = _json(before) != _json(after)
         if not changed and not legacy:
             continue
-        breaking = _breaking(before, after)
+        breaking = _breaking(aligned, after)
         changes.extend(
             SchemaChange(name, f"{name} {at}", f"{short}{text}", True, location)
             for at, text in breaking
         )
         # A definite break already answers the question for that field.
-        uncertain = _missing_precedence(before, event_fields(cls) if legacy else after)
+        history = _missing_history(aligned, event_fields(cls) if legacy else after)
+        uncertain = set().union(*history.values())
         unknown = sorted(uncertain.difference(at for at, _ in breaking))
         if not breaking or unknown:
             notes = []
@@ -759,7 +1055,7 @@ def compare(recorded: dict[str, _Fields], events: EventClasses) -> list[SchemaCh
                 statement = "changed"
                 if not (legacy or unknown or missing):
                     statement += " in a way stored events survive"
-                notes.append(f"{short} {statement}{_news(before, after)}")
+                notes.append(f"{short} {statement}{_news(before, after, aligned)}")
             if legacy and not unknown:
                 notes.append(
                     f"The version 2 record of {short} cannot distinguish lists from sets or "
@@ -767,12 +1063,16 @@ def compare(recorded: dict[str, _Fields], events: EventClasses) -> list[SchemaCh
                 )
             if unknown:
                 record = "version 2 record" if legacy else "record"
+                facts = ", ".join(
+                    fact for fact, paths in history.items() if paths.intersection(unknown)
+                )
                 notes.append(
                     f"{short} compatibility is unknown for {', '.join(unknown)}. "
-                    f"The {record} lacks reader precedence. Check the original order and stored rows."
+                    f"The {record} lacks {facts}. Check the original annotations and representative "
+                    "stored rows before replacing the record."
                 )
                 for at in unknown:
-                    if "{key}" in at and (keys := list(_ambiguous_enum_keys(before[at]))):
+                    if "{key}" in at and (keys := list(_ambiguous_enum_keys(aligned[at]))):
                         notes.append(
                             f"Stored keys {', '.join(map(repr, keys))} in `{at}` are ambiguous. "
                             "JSON cannot identify the original enum member. Check the producer "
@@ -809,17 +1109,24 @@ def _changed(before: _Fields, after: _Fields) -> list[str]:
     ]
 
 
-def _news(before: _Fields, after: _Fields) -> str:
+def _news(before: _Fields, after: _Fields, old: _Fields) -> str:
     """The changed fields, and which of them a process running the old version cannot read.
 
     An older process ignores a new field of the event itself, and takes any key
     of a typed dict and any value of a ``Literal``.
     """
-    old = _renamed_member(before, after)
     unknown = []
     for at in _changed(old, after):
         if at not in old:
-            if old.get(_parent(at), {}).get("type") in ("object", "union"):
+            parent = _parent(at)
+            container = old.get(parent, {})
+            if container.get("type") == "union":
+                # A formerly collapsed alternative may already have been
+                # understood by older readers.
+                name = _compact_name(at[len(parent) + 1 : -1])
+                if container.get("precedence", ()).count(name) > 1:
+                    continue
+            if container.get("type") in ("object", "union"):
                 unknown.append(at)
         elif at in after and not old[at].get("literal"):
             if _extra_values(after[at], old[at]):
@@ -863,7 +1170,7 @@ def _breaking(before: _Fields, after: _Fields) -> list[tuple[str, str]]:
 
     A change to a base class is named once, not again for each subclass.
     """
-    found = list(_broken(_renamed_member(before, after), after))
+    found = list(_broken(before, after))
     return [
         (at, text)
         for at, text in found
@@ -943,7 +1250,9 @@ def _broken(before: _Fields, after: _Fields) -> Iterator[tuple[str, str]]:
                     f"Keep `{at}` as it was and add a new field with a default.",
                 )
             continue
-        if "target" in old and old["target"] != now.get("target"):
+        if old.get("target") != now.get("target") and (
+            "target" in old or any(_parent(child) == at for child in before)
+        ):
             yield (
                 at,
                 f": `{at}` no longer refers to the same enclosing type. "
@@ -962,7 +1271,12 @@ def _broken(before: _Fields, after: _Fields) -> Iterator[tuple[str, str]]:
                 f"Stored events pass it by name. Keep the keyword {_DRAINED}.",
             )
         # Version 2 did not say how unions or ambiguous keys were read.
-        if "keep_text" in old and "keep_text" in now and old["keep_text"] != now["keep_text"]:
+        if (
+            "raw_keys" in now
+            and ("raw_keys" in old or "keep_text" in old)
+            and (raw_keys := _raw_keys(before, at)) is not None
+            and raw_keys != now["raw_keys"]
+        ):
             yield (
                 at,
                 f": `{at}` changed how text keys are read. Stored keys can change type "
@@ -977,7 +1291,7 @@ def _broken(before: _Fields, after: _Fields) -> Iterator[tuple[str, str]]:
                 f": `{at}` changed numeric enum fallback. Stored keys with leading zeros can "
                 f"change type or merge. Keep the original enum order {_DRAINED}.",
             )
-        elif keys := list(_changed_enum_keys(old, now)):
+        elif keys := list(_changed_enum_keys(before, at, now)):
             yield (
                 at,
                 f": `{at}` changed which enum member reads {', '.join(map(repr, keys))}. "
@@ -989,14 +1303,18 @@ def _broken(before: _Fields, after: _Fields) -> Iterator[tuple[str, str]]:
                 f": `{at}` changed which enum member reads {', '.join(map(repr, values))}. "
                 f"Keep the original member values {_DRAINED}.",
             )
-        if "tagged" in old and _tagged(before, at) != now.get("tagged"):
+        if "tagged" in old and _tags_changed(before, after, at):
             yield (
                 at,
                 f": `{at}` changed how union values are tagged. Stored values can now be "
                 f"read as a different type. Keep the original annotation {_DRAINED}.",
             )
-        elif order := old.get("precedence"):
+        elif order := _bare_order(before, at):
             current = now.get("precedence", [])
+            # Early v3 retained all positions but only the last shape
+            # for a repeated compact name. Compare like with like.
+            repeated = len(set(order)) < len(order)
+            projected = [_compact_name(m) for m in current] if repeated else current
             if ("raw" in old or len(current) > len(order)) and any(
                 member in order and member not in old.get("raw", ())
                 for member in now.get("raw", ())
@@ -1006,7 +1324,22 @@ def _broken(before: _Fields, after: _Fields) -> Iterator[tuple[str, str]]:
                     f": `{at}` now accepts stored JSON without converting it. Stored values "
                     f"can change type. Keep the original annotation {_DRAINED}.",
                 )
-            if all(member in current for member in order) and current[: len(order)] != order:
+            if not repeated and not at.endswith("{key}") and len(current) > 1:
+                previous = _enum_owners(before, at, order)
+                owners = _enum_owners(after, at, current)
+                if any(previous[wire] != owners[wire] for wire in previous.keys() & owners.keys()):
+                    yield (
+                        at,
+                        f": `{at}` changed which untagged member reads a stored enum value. "
+                        f"Keep the original enum values and precedence {_DRAINED}.",
+                    )
+            if repeated and any(projected.count(m) < order.count(m) for m in order):
+                yield (
+                    at,
+                    f": `{at}` no longer accepts all recorded union alternatives. "
+                    f"Keep the original alternatives {_DRAINED}.",
+                )
+            elif _changed_order(after, at, order, projected):
                 yield (
                     at,
                     f": `{at}` changed the order in which untagged union members are tried. "
@@ -1065,14 +1398,68 @@ def _tagged(fields: _Fields, at: str) -> bool:
     return "object" in kinds and kinds <= {"object", "dict"}
 
 
-def _dataclasses(fields: _Fields, union: str) -> Iterator[str]:
-    """Count the same leaves as the reader, including unions behind aliases."""
+def _tags_changed(before: _Fields, after: _Fields, at: str) -> bool:
+    if _tagged(before, at):
+        # A new bare arm leaves all the old mandatory tags intact.
+        return any(f"{at}<{name}>" in before for name in after[at].get("precedence", ()))
+    return bool(after[at].get("tagged"))
+
+
+def _bare_order(fields: _Fields, at: str) -> list[str]:
+    """Older mixed unions included tagged members in their precedence list."""
+    order: list[str] = fields[at].get("precedence", [])
+    if at.endswith("{key}") or not order:
+        return order
+    kinds = {name: fields.get(f"{at}<{name}>", {}).get("type") for name in order}
+    if "object" in kinds.values():
+        return [name for name in order if kinds[name] not in ("object", "dict")]
+    return order
+
+
+def _changed_order(fields: _Fields, at: str, old: list[str], now: list[str]) -> bool:
+    if now[: len(old)] == old or not set(old).issubset(now):
+        return False
+    if at.endswith("{key}") or len(set(old)) != len(old):
+        return True  # every key is text, and early compact names can be ambiguous
+    for index, name in enumerate(old):
+        member = fields.get(f"{at}<{name}>", {})
+        for earlier in set(now[: now.index(name)]).difference(old[:index]):
+            other = fields.get(f"{at}<{earlier}>", {})
+            if member.get("type") == other.get("type") == "enum":
+                continue  # _enum_owners compares the actual finite overlap
+            if _wire_kinds(member) & _wire_kinds(other):
+                return True
+    return False
+
+
+def _sole_dataclasses(fields: _Fields) -> dict[str, str]:
+    """Which unions can resolve an unknown tag to one direct dataclass?"""
+    arms: dict[str, list[str]] = defaultdict(list)
     for at, spec in fields.items():
-        if at.endswith(">") and _parent(at) == union:
-            if spec["type"] == "object":
-                yield at
-            elif spec["type"] == "union":
-                yield from _dataclasses(fields, at)
+        if at.endswith(">") and fields.get(parent := _parent(at), {}).get("type") == "union":
+            arms[parent].append(spec.get("target", at) if spec["type"] == "reference" else at)
+
+    def leaves(union: str, seen: frozenset[str]) -> Iterator[str]:
+        if union in seen:
+            return
+        for arm in arms.get(union, ()):
+            kind = fields.get(arm, {}).get("type")
+            if kind == "object":
+                yield arm
+            elif kind == "union":
+                yield from leaves(arm, seen | {union})
+
+    sole = {}
+    ambiguous = set()
+    for union in arms:
+        members = list(leaves(union, frozenset()))
+        if len(members) == 1 and _parent(members[0]) == union:
+            sole[union] = members[0]
+        elif len(members) > 1 and fields[union].get("tagged") is False:
+            # Without an alias tag, even a recursive use of the alias resolves
+            # its class name against all the enclosing reader's leaves.
+            ambiguous.update(members)
+    return {union: arm for union, arm in sole.items() if arm not in ambiguous}
 
 
 def _expanded_names(fields: _Fields, other: _Fields) -> Iterator[tuple[str, str]]:
@@ -1084,11 +1471,13 @@ def _expanded_names(fields: _Fields, other: _Fields) -> Iterator[tuple[str, str]
         name = full[len(union) + 1 : -1]
         if "|" not in name:
             continue
-        short = f"{union}<{' '.join(_tag_words(name))}>"
+        short = f"{union}<{_compact_name(name)}>"
         if short not in other or short in fields:
             continue
         if all(
-            other.get(short + at.removeprefix(full)) == spec
+            (previous := other.get(short + at.removeprefix(full))) is not None
+            and _kind(previous) == _kind(spec)
+            and previous.get("nullable") == spec.get("nullable")
             for at, spec in fields.items()
             if at.startswith(full)
         ):
@@ -1101,18 +1490,27 @@ def _renamed_member(before: _Fields, after: _Fields) -> _Fields:
     A stored value whose class the union does not name is read as that one.
     """
 
-    def only_dataclass(fields: _Fields, union: str) -> str | None:
-        members = list(_dataclasses(fields, union))
-        return members[0] if len(members) == 1 and _parent(members[0]) == union else None
+    # Resolve the outermost names first. Moving an arm also changes the
+    # enclosing path of a union that refers back to that same arm.
+    previous = _sole_dataclasses(before)
+    current = _sole_dataclasses(after)
+    for union in sorted(current, key=len):
+        old, now = previous.get(union), current[union]
+        if old is None or old == now or now in before:
+            continue
+        # The fallback reader removes only the unknown outer tag. A subclass
+        # stored its own tag inside it, which would reach the constructor.
+        # A recursive arm lists the subclasses at its enclosing definition.
+        definition = before[old].get("target") or old
+        if any(at.startswith(f"{definition}<") for at in before):
+            continue
+        before = _rename_path(before, old, now)
+        previous = _sole_dataclasses(before)
 
     changes = dict(_expanded_names(after, before))
     # Pair at most one alternative per compact path even if their fields look alike.
     compact = dict(_expanded_names(before, after))
     changes.update((full, short) for short, full in compact.items())
-    for union in [at for at, spec in before.items() if spec["type"] == "union"]:
-        old, now = only_dataclass(before, union), only_dataclass(after, union)
-        if old is not None and now is not None and old != now and now not in before:
-            changes[old] = now
     for old, now in changes.items():
         before = _rename_path(before, old, now)
     return before
@@ -1126,23 +1524,33 @@ def _rename_path(fields: _Fields, old: str, now: str) -> _Fields:
     for at, spec in fields.items():
         if at == union:
             for key in ("precedence", "raw"):
-                if key in spec:
+                if key in spec and spec[key].count(old_name) == 1:
                     names = [new_name if m == old_name else m for m in spec[key]]
                     spec = {**spec, key: names}
-        if spec.get("target", "").startswith(old):
+        if (spec.get("target") or "").startswith(old):
             spec = {**spec, "target": now + spec["target"].removeprefix(old)}
         renamed[now + at.removeprefix(old) if at.startswith(old) else at] = spec
     return renamed
 
 
+# A member can contain <locals> or an enum repr such as <Status.A: '<'>.
+_MEMBER_TOKENS = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[<>]""")
+
+
 def _parent(at: str) -> str:
     """The path of the value that holds the one at *at*, "" for a field of the event."""
-    if at[-1] in "]}>":
-        start = at.rindex({"]": "[", "}": "{", ">": "<"}[at[-1]])
-        # A local class's qualified name contains its own angle brackets.
-        while start and at.startswith("<locals>", start):
-            start = at.rindex("<", 0, start)
+    if at.endswith(">"):
+        start = depth = 0
+        for token in _MEMBER_TOKENS.finditer(at):
+            if token[0] == "<":
+                if depth == 0:
+                    start = token.start()
+                depth += 1
+            elif token[0] == ">":
+                depth -= 1
         return at[:start]
+    if at[-1] in "]}":
+        return at[: at.rindex("[" if at[-1] == "]" else "{")]
     return at.rpartition(".")[0]
 
 

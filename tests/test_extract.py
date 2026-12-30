@@ -17,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from packaging.requirements import Requirement
 from typer.testing import CliRunner
 
 from modulith import __version__, extract
@@ -696,7 +697,12 @@ def test_extracted_worker_can_run_a_handler_requiring_a_repeated_modupy_extra(
 
     assert result.exit_code == 0, result.output
     project = tomllib.loads((output / "pyproject.toml").read_text())["project"]
-    assert project["dependencies"] == [f"modupy[cli,database,fastapi]=={__version__}"]
+    active = [
+        req
+        for req in map(Requirement, project["dependencies"])
+        if req.marker is None or req.marker.evaluate()
+    ]
+    assert active == [Requirement(f"modupy[cli,database,fastapi]=={__version__}")]
     worker = subprocess.run(
         [
             sys.executable,

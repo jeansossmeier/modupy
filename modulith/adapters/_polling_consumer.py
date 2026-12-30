@@ -93,6 +93,7 @@ class PollingConsumer(DeliveryDispatch):
         self._prune_task: asyncio.Task[None] | None = None
         self._start_lock = StartLock()
         self._stopping = False
+        self._run_stopped: Callable[[], bool] = lambda: self._should_stop()
         self._sleeping = False
         self._health = ConsumerHealth(ready=False, status="stopped")
         self._health_failures = HealthFailures(completion_expiry_s=reclaim_stale_seconds)
@@ -154,6 +155,9 @@ class PollingConsumer(DeliveryDispatch):
             if stopped_since():
                 return
             if self._targets:
+                # Each loop captures its own check. A restart resets _stopping
+                # but cannot undo a stop observed by an older loop.
+                self._run_stopped = lambda: stopped_since() or self._should_stop()
                 self._task = asyncio.create_task(self._run())
                 self._task.add_done_callback(self._on_task_done)
                 if self._prune_enabled():
@@ -226,6 +230,13 @@ class PollingConsumer(DeliveryDispatch):
                     await self._cancel(self._task, "poll")
             finally:
                 self._task = None
+                self._sleeping = False
+                # A poll that outlived both cancellation waits can still unwind
+                # after restart. Its cleanup must see only its own batches.
+                for batch in self._batches:
+                    if not batch.cancelling():
+                        batch.cancel()
+                self._batches = set()
                 try:
                     await self._cancel(self._prune_task, "prune")
                 finally:
@@ -248,9 +259,11 @@ class PollingConsumer(DeliveryDispatch):
         return self._health_failures.degraded() or self._health
 
     def _on_task_done(self, task: asyncio.Task[None]) -> None:
-        if self._stopping or task.cancelled():
+        if task.cancelled():
             return
         error = task.exception()
+        if self._stopping or task is not self._task:
+            return
         detail = exception_text(error) if error is not None else "poll loop exited unexpectedly"
         self._health = ConsumerHealth(ready=False, status="failed", detail=detail)
         if error is None:
@@ -298,7 +311,8 @@ class PollingConsumer(DeliveryDispatch):
         try:
             await wait
         finally:
-            self._sleeping = False
+            if asyncio.current_task() is self._task:
+                self._sleeping = False
 
     async def _cancel(self, task: asyncio.Task[None] | None, label: str) -> None:
         if task is None:
@@ -329,25 +343,27 @@ class PollingConsumer(DeliveryDispatch):
         return now
 
     async def _run(self) -> None:
+        batches = self._batches
         try:
             await self._poll()
             # A stop lets the batches' listeners run on through its drain grace;
             # their rows still queued see the stop and are handed back.
-            if self._batches:
-                await asyncio.wait(set(self._batches))
+            if batches:
+                await asyncio.wait(set(batches))
         finally:
-            await self._cancel_batches()
+            await self._cancel_batches(batches)
 
     async def _poll(self) -> None:
         """Claim whenever a claimed row would start at once, without waiting for
         the batches already dispatching, so one slow listener holds only its own
         dispatch slot."""
+        stopped_since = self._run_stopped
         idle_empty_streak = 0
         loop = asyncio.get_running_loop()
         touched_at = -math.inf
-        while not self._stopping:
+        while not stopped_since():
             touched_at = await self._touch_subscriptions_if_due(loop.time(), touched_at)
-            if self._should_stop():
+            if stopped_since():
                 return
             if not self._gate.has_room():
                 await self._sleep_between_claims(
@@ -359,17 +375,15 @@ class PollingConsumer(DeliveryDispatch):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if stopped_since():
+                    return
                 self._store_call_failed(
                     "claim", self._group, exc, f"claim failed for group {self._group}"
                 )
-                if self._should_stop():
-                    return
                 await self._backoff_after_failure()
                 continue
-            self._consecutive_failures = 0
-            self._store_call_worked("claim", self._group)
-            if rows:
-                if self._should_stop():
+            if stopped_since():
+                if rows:
                     # The claim completed during drain. Hand it back here so
                     # cancellation cannot catch a batch before its first step.
                     await self._release_unstarted(
@@ -379,7 +393,10 @@ class PollingConsumer(DeliveryDispatch):
                             if isinstance(key := row.get("id"), str) and key.strip()
                         ]
                     )
-                    return
+                return
+            self._consecutive_failures = 0
+            self._store_call_worked("claim", self._group)
+            if rows:
                 idle_empty_streak = 0
                 self._start_batch(rows)
                 continue
@@ -398,12 +415,12 @@ class PollingConsumer(DeliveryDispatch):
                     max(self._poll_interval_s, _IDLE_BACKOFF_CAP_S),
                 )
                 delay += random.uniform(0.0, min(0.05, delay * 0.25))
-            if self._should_stop():
-                return
             await self._wait_when_idle(delay)
 
     async def _claim(self) -> list[dict[str, Any]]:
-        stalled = asyncio.get_running_loop().call_later(_CLAIM_STALL_S, self._report_stalled_claim)
+        stalled = asyncio.get_running_loop().call_later(
+            _CLAIM_STALL_S, self._report_stalled_claim, asyncio.current_task()
+        )
         try:
             threshold = self._gate.blocked_retry_threshold(self._max_attempts)
             claim = self._broker.claim_batch
@@ -431,8 +448,10 @@ class PollingConsumer(DeliveryDispatch):
         finally:
             stalled.cancel()
 
-    def _report_stalled_claim(self) -> None:
+    def _report_stalled_claim(self, poll: asyncio.Task[Any] | None) -> None:
         """Degrade health while a claim waits for a store that has stopped answering."""
+        if poll is not self._task:
+            return
         self._store_call_failed(
             "claim",
             self._group,
@@ -440,9 +459,9 @@ class PollingConsumer(DeliveryDispatch):
             f"claim for group {self._group} is still waiting for the store",
         )
 
-    async def _cancel_batches(self) -> None:
+    async def _cancel_batches(self, running: set[asyncio.Task[None]]) -> None:
         """Cancel the batches still dispatching and wait for them to unwind."""
-        batches = set(self._batches)
+        batches = set(running)
         for batch in batches:
             batch.cancel()
         await asyncio.gather(*batches, return_exceptions=True)
@@ -472,10 +491,11 @@ class PollingConsumer(DeliveryDispatch):
             await asyncio.sleep(_PRUNE_BATCH_PAUSE_S)
 
     async def _prune_loop(self) -> None:
+        stopped_since = self._run_stopped
         interval = self._prune_interval_s or _DEFAULT_PRUNE_INTERVAL_S
         while True:
             await asyncio.sleep(interval * (0.75 + random.uniform(0.0, 0.5)))
-            if self._should_stop():
+            if stopped_since():
                 return
             try:
                 await self._prune()

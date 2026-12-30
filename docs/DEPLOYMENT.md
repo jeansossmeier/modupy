@@ -542,8 +542,10 @@ imported is named with the reason, and its events stay recorded as they were:
 - **Move or rename an event class:** its dotted name is what a stored event is
   looked up by, so keep the old class, and a listener for it, just as long.
 
-Then accept the change with `modulith events --update-schemas` and commit the
-file with it. The command prints each breaking change it accepts.
+Once every change is safe, run `modulith events --update-schemas` and commit
+the file. This accepts **all** changes in the record, including changes
+hidden from `verify` by ignores or a baseline. The command prints each
+breaking change it accepts.
 
 When upgrading modupy with the same application code, use
 `modulith events --migrate-schemas`. A known breaking change stops migration
@@ -2471,6 +2473,7 @@ exits without a shutdown. On Windows it keeps running until it is killed.
    - Each worker starts the outbox retry loop itself at startup
 
 4. **Extract microservice** — `modulith extract <module>` scaffolds a standalone service
+   - Extraction looks for `app` in the package's `main.py` or `app.py`, then in the project root. For a custom entry point, run `modulith extract payments --app myapp.server:create_app`. It checks source registrations against the staged worker without starting the app lifespan.
    - Copies the module, its contracts and every package-level helper module they import, transitively, into `--output` (default `<module>-service/`) and generates a `pyproject.toml`, `Dockerfile`, `README.md`, and `.env.example` to run it against `modulith._worker:create_app`
    - The module's verification errors, shared tables and runtime imports of another declared module from any copied file block extraction. `--force` can override these three checks and records the exceptions in the generated README. The output directory must still be empty
    - The staged worker uses the generated settings and loads only plugins covered by the service dependencies. It checks registrations without opening broker transports. If a listener disappears, import it from the module itself so it can register without a sibling. Even with `--force`, a missing registration or failed manifest check stops extraction

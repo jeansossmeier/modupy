@@ -20,6 +20,7 @@ from ._consumer_protocol import (
     RECLAIMED_MID_DISPATCH,
     OutageLog,
     PollingBroker,
+    RenewalCount,
     log_failed_attempt,
 )
 
@@ -503,7 +504,7 @@ class DeliveryDispatch:
             raise cancelled
 
     async def _release_interrupted(self, row_id: str, ran_s: float) -> None:
-        """Hand back, uncharged, a row whose listener a stop cancelled.
+        """Hand back a row whose dispatch was interrupted or never confirmed.
 
         A listener that ran past the renew deadline counts as hung: its row
         stays claimed, so the next reclaim charges the attempt and a listener
@@ -515,20 +516,22 @@ class DeliveryDispatch:
             return
         if not isinstance(self._broker, _InterruptedClaimReleaser):
             return
+        release = asyncio.create_task(
+            self._broker.release_interrupted_claims([row_id], consumer_name=self._consumer_name)
+        )
+        cancelled = await _wait_for_store_task(release)
         try:
-            await self._broker.release_interrupted_claims(
-                [row_id], consumer_name=self._consumer_name
-            )
-        except asyncio.CancelledError:
-            raise
+            release.result()
         except Exception:
             self._logger.warning(
-                "could not release row %s whose listener the stop cancelled; "
+                "could not release interrupted dispatch of row %s; "
                 "another consumer claims it after %gs and charges an attempt",
                 row_id,
                 self._reclaim_stale_seconds,
                 exc_info=True,
             )
+        if cancelled is not None:
+            raise cancelled
 
     async def _dispatch_guarded(
         self,
@@ -543,20 +546,19 @@ class DeliveryDispatch:
             await self._gate.enter(admission)
             if self._should_stop():
                 return
+            # From here the mark may have committed even if the reply is lost.
+            # Only the interrupted release can clear it, and only while we own it.
             admission.dispatch_started = True
             started_at = time.monotonic()
             try:
-                renewed = await self._broker.renew_claims(
-                    [row_id],
-                    consumer_name=self._consumer_name,
-                    start_dispatch=True,
-                )
+                renewed = await self._renew_claims([row_id], start_dispatch=True)
             except asyncio.CancelledError:
                 # The listener never ran, whether or not the mark was written.
                 await self._release_interrupted(row_id, 0.0)
                 raise
             except Exception as exc:
                 self._mark_broker_failure("renew", target, exc, started_at)
+                await self._release_interrupted(row_id, 0.0)
                 raise
             self._mark_broker_recovered("renew", target)
             if renewed == 0:
@@ -565,6 +567,9 @@ class DeliveryDispatch:
                     row_id,
                     self._consumer_name,
                 )
+                return
+            if self._should_stop():
+                await self._release_interrupted(row_id, 0.0)
                 return
             await self._dispatch_one(row)
             self._outages.recovered("dispatch", target)
@@ -579,6 +584,25 @@ class DeliveryDispatch:
         finally:
             self._gate.leave(admission)
             in_flight.pop(row_id, None)
+
+    async def _renew_claims(self, row_ids: list[str], *, start_dispatch: bool = False) -> int:
+        """Confirm the lease still covers the wait until the next heartbeat.
+
+        The store stamps before commit. A slow commit or reply can consume the
+        lease, so check ownership and refresh once before trusting a late reply.
+        A second late reply fails the start instead of dispatching on a stale
+        claim or retrying indefinitely.
+        """
+        budget = self._reclaim_stale_seconds * (2.0 / 3.0)
+        for mark in (start_dispatch, False):
+            before = time.monotonic()
+            renewed = await self._broker.renew_claims(
+                row_ids, consumer_name=self._consumer_name, start_dispatch=mark
+            )
+            age = renewed.age_s if isinstance(renewed, RenewalCount) else time.monotonic() - before
+            if not renewed or age < budget:
+                return renewed
+        raise TimeoutError(f"claim renewal twice took at least {budget:g}s")
 
     async def _renew_loop(self, in_flight: dict[str, _Admission]) -> None:
         """Renew claims for a bounded time per row so a wedged listener's row can be reclaimed.
@@ -623,10 +647,7 @@ class DeliveryDispatch:
             if not row_ids:
                 continue
             try:
-                renewed = await self._broker.renew_claims(
-                    row_ids,
-                    consumer_name=self._consumer_name,
-                )
+                renewed = await self._renew_claims(row_ids)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

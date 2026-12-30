@@ -15,7 +15,12 @@ from ..config import (
     DEFAULT_RETRY_BACKOFF_CAP_SECONDS,
     retry_backoff_s,
 )
-from ._consumer_protocol import RECLAIMED_MID_DISPATCH, ClaimBatch, log_charged_reclaim
+from ._consumer_protocol import (
+    RECLAIMED_MID_DISPATCH,
+    ClaimBatch,
+    RenewalCount,
+    log_charged_reclaim,
+)
 from ._shm_schema import immediate_transaction
 from ._shm_types import ClaimToken, require_consumer_name
 
@@ -303,6 +308,7 @@ def renew_claims(
     # Wait for it before stamping the lease. In WAL this is like IMMEDIATE.
     with conn:
         conn.execute("BEGIN EXCLUSIVE")
+        stamped_at = time.monotonic()
         now = time.time()
         for token in tokens:
             cursor = conn.execute(
@@ -319,7 +325,7 @@ def renew_claims(
                 ),
             )
             renewed += cursor.rowcount
-    return renewed
+    return RenewalCount(renewed, stamped_at)
 
 
 def release_claims(

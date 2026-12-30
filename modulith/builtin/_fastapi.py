@@ -37,6 +37,7 @@ from ._source import (
     _parse_source,
     _Scope,
     _static_truth,
+    _stored_names,
     _string_arg,
     _type_checking_names,
     _unquoted,
@@ -47,10 +48,10 @@ logger = logging.getLogger("modulith.verifier")
 
 @dataclass
 class _CalledNames:
-    runtime: set[str] = field(default_factory=set)
+    runtime: set[tuple[int, str]] = field(default_factory=set)
     # Earlier versions assumed **options never supplied a dependency. Findings
     # that rely on inspecting the unpacking must not start blocking startup.
-    unpacked: set[str] = field(default_factory=set)
+    unpacked: set[tuple[int, str]] = field(default_factory=set)
 
 
 def called_names(file: SourceFile, reader: SourceReader) -> _CalledNames | None:
@@ -289,8 +290,9 @@ class _Names(ast.NodeVisitor):
         # how often the module's own code (not a function's ``global``) binds each name
         self.module_bindings: Counter[str] = Counter()
         self.module_calls: dict[str, list[ast.Call]] = {}  # each ``name = <call>`` of the module's
-        # Single assignments of dotted names, for aliases of typing.Annotated.
+        # Single assignments of dotted names, including marker functions and instances.
         self._aliases: dict[tuple[_Scope, str], list[str]] = {}
+        self._local_calls: dict[tuple[_Scope, str], ast.Call] = {}
         # (scope, name) -> each class (the ``class`` statement) or import (its target) the
         # scope's own code binds the name to, numbered in source order
         self._bound: dict[tuple[_Scope, str], list[tuple[int, ast.ClassDef | str]]] = {}
@@ -344,49 +346,25 @@ class _Names(ast.NodeVisitor):
         found = self._lookup(parts, scope) if parts else None
         return found if isinstance(found, str) else None
 
-    def is_annotated(self, node: ast.expr, scope: _Scope) -> bool:
-        """Follow a single assignment per name in the scope that evaluated its value."""
-        parts = _dotted_name(node)
-        seen: set[tuple[_Scope, str]] = set()
-        names = self
-        outer = self.run.depth
-        try:
-            while parts:
-                # Resolve an assigned module first (``t = typing``, then ``t.Annotated``).
-                binder = scope.binder(parts[0])
-                prefix = binder is not None and (binder, parts[0]) in names._aliases
-                found = names._lookup(parts[:1] if prefix else parts, scope)
-                if not isinstance(found, tuple):
-                    return found in _ANNOTATED
-                names, scope, name = found
-                key = scope, name
-                target = names._aliases.get(key)
-                if not target or key in seen:
-                    break
-                seen.add(key)
-                self.run.at(self.run.reached)
-                parts = [*target, *parts[1:]] if prefix else target
-        finally:
-            self.run.depth = outer
-        return False
-
     def calls(
         self, node: ast.expr | None, scope: _Scope
     ) -> tuple[list[tuple[ast.Call, _Names, _Scope]], bool, int]:
         """The calls *node* may hold in *scope*, each with the names and scope
         its own names resolve in, whether it surely holds the one, and how
         many files deep their file is (see ``_Run.at``): a call is itself; a
-        name a module binds by ``name = <call>`` (chained or annotated too),
-        read as ``name`` or as an attribute of the module, holds each call it
-        is so assigned (FastAPI reads such a name in ``Annotated`` as its
-        value), surely when that module's own code binds it nowhere else."""
+        name assigned a call can also hold that marker. Follow a single
+        local assignment, or all the module's assignments of calls, the
+        latter sure only when the module binds the name exactly once."""
         if isinstance(node, ast.Call):
             return [(node, self, scope)], True, self.run.depth
         parts = None if node is None else _dotted_name(node)
         found = self._lookup(parts, scope) if parts else None
-        if not isinstance(found, tuple) or found[1] is not found[0].module:
+        if not isinstance(found, tuple):
             return [], False, 0
-        names, _, name = found
+        names, binder, name = found
+        if binder is not names.module:
+            call = names._local_calls.get((binder, name))
+            return ([(call, names, binder)], True, self.run.reached) if call else ([], False, 0)
         calls = names.module_calls.get(name, [])
         sure = bool(calls) and names.module_bindings[name] == 1
         return [(call, names, names.module) for call in calls], sure, self.run.reached
@@ -481,11 +459,22 @@ class _Names(ast.NodeVisitor):
         unless *kept* asks where it leads when the ``del`` does not run. An
         import of the app's own code, a star import too, is followed into the
         file it names (see ``_module_lookup``)."""
-        binder = scope.binder(parts[0])
-        if self._globals and self._rebinds(scope, parts[0]):
-            return None
-        if not kept and parts[0] in self._maybe_deleted and binder in (None, self.module):
-            return None
+        # Expand an assigned prefix where it was bound, including when an
+        # import or re-export just brought the lookup into this file.
+        seen: set[tuple[_Scope, str]] = set()
+        while True:
+            binder = scope.binder(parts[0])
+            if self._globals and self._rebinds(scope, parts[0]):
+                return None
+            if not kept and parts[0] in self._maybe_deleted and binder in (None, self.module):
+                return None
+            if binder is None or (target_parts := self._aliases.get((binder, parts[0]))) is None:
+                break
+            key = binder, parts[0]
+            if key in seen:
+                return None
+            seen.add(key)
+            scope, parts, kept = binder, [*target_parts, *parts[1:]], False
         if binder is None:
             star = self._from_stars(parts)
             return star[1] if star[0] else None  # else bound by no star, or maybe by none
@@ -969,6 +958,7 @@ class _Names(ast.NodeVisitor):
             self._globals.add((start, name))
             return scope
         self._aliases.pop((scope, name), None)
+        self._local_calls.pop((scope, name), None)
         if isinstance(target, str):
             scope.imported.setdefault(name, []).append(target)
         else:
@@ -1046,7 +1036,7 @@ class _Names(ast.NodeVisitor):
         aliases = [
             target.id
             for target in targets
-            if parts
+            if (parts or isinstance(node.value, ast.Call))
             and not self._type_checking
             and isinstance(target, ast.Name)
             and not self._scope.binds(target.id)
@@ -1057,9 +1047,14 @@ class _Names(ast.NodeVisitor):
                 if isinstance(target, ast.Name):
                     self.module_calls.setdefault(target.id, []).append(node.value)
         self.generic_visit(node)
+        for name in aliases:
+            self._scope.sites[name] = node.lineno
         if parts:
             for name in aliases:
                 self._aliases[self._scope, name] = parts
+        elif self._scope is not self.module and isinstance(node.value, ast.Call):
+            for name in aliases:
+                self._local_calls[self._scope, name] = node.value
 
     visit_AnnAssign = visit_Assign
 
@@ -1139,7 +1134,8 @@ class _Names(ast.NodeVisitor):
         for alias in node.names:
             self._record("load", alias.name)
             head = alias.name.partition(".")[0]
-            self._bind(alias.asname or head, alias.name if alias.asname else head)
+            local = alias.asname or head
+            self._bind(local, alias.name if alias.asname else head).sites[local] = alias.lineno
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         self._tc_aliases.update(_type_checking_names(node))
@@ -1153,7 +1149,8 @@ class _Names(ast.NodeVisitor):
                 if self._own(module):
                     self._record("from", module, alias.name, same and self._scope is self.module)
                 self._from_imports[target] = module.count(".") + 1
-                self._bind(alias.asname or alias.name, target, event=not same)
+                local = alias.asname or alias.name
+                self._bind(local, target, event=not same).sites[local] = alias.lineno
                 continue
             for origin in _IMPORT_ORIGINS:
                 if origin.rpartition(".")[0] == module:
@@ -1284,9 +1281,12 @@ class _NameUsageCollector(ast.NodeVisitor):
         )
         if refused:
             return
+        # Ordinary runtime reads were resolved in the source scan. Count only
+        # loads contributed by this annotation, in the namespace that evaluates it.
+        loads = _AnnotationLoads(scope or self._scope, self.called.runtime)
         for node in ast.walk(unquoted):
             for item in (_annotated_items(node, self._names, scope or self._scope) or [])[1:]:
-                self.visit(item)
+                loads.visit(item)
         if (
             parameter
             and scope is not None
@@ -1298,9 +1298,11 @@ class _NameUsageCollector(ast.NodeVisitor):
         ):
             target, sure = found
             if sure:
-                self.visit(target)
+                loads.visit(target)
             else:
-                self.called.unpacked.update(_names_in(target))
+                for name in _names_in(target):
+                    if (line := scope.site(name)) is not None:
+                        self.called.unpacked.add((line, name))
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         # Argument/return annotations are NOT runtime uses — skip them so an
@@ -1354,9 +1356,38 @@ class _NameUsageCollector(ast.NodeVisitor):
         if node.value is not None:
             self.visit(node.value)
 
+
+class _AnnotationLoads(ast.NodeVisitor):
+    """Runtime values in metadata or a class shortcut, keyed by binding site."""
+
+    def __init__(self, scope: _Scope, runtime: set[tuple[int, str]]) -> None:
+        self.scope = scope
+        self.runtime = runtime
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        args = node.args
+        for default in (*args.defaults, *args.kw_defaults):
+            if default is not None:
+                self.visit(default)
+        params = (*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg)
+        scope = _Scope(self.scope, block=[p.arg for p in params if p is not None])
+        _AnnotationLoads(scope, self.runtime).visit(node.body)
+
+    def _visit_comprehension(
+        self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp
+    ) -> None:
+        first, inside = _comprehension_parts(node)
+        self.visit(first)
+        names = [name for gen in node.generators for name in _stored_names(gen.target)]
+        loads = _AnnotationLoads(_Scope(self.scope, block=names), self.runtime)
+        for expr in inside:
+            loads.visit(expr)
+
+    visit_ListComp = visit_SetComp = visit_GeneratorExp = visit_DictComp = _visit_comprehension
+
     def visit_Name(self, node: ast.Name) -> None:
-        if isinstance(node.ctx, ast.Load):
-            self.called.runtime.add(node.id)
+        if isinstance(node.ctx, ast.Load) and (line := self.scope.site(node.id)) is not None:
+            self.runtime.add((line, node.id))
 
     def visit_Attribute(self, node: ast.Attribute | ast.Call) -> None:
         # ``models.Item`` too, the local name of an attribute record.
@@ -1364,9 +1395,10 @@ class _NameUsageCollector(ast.NodeVisitor):
         if (
             names
             and isinstance(base, ast.Name)
-            and (getattr_at is None or self._scope.binder("getattr") is None)
+            and (getattr_at is None or self.scope.binder("getattr") is None)
+            and (line := self.scope.site(base.id)) is not None
         ):
-            self.called.runtime.add(".".join([base.id, *names]))
+            self.runtime.add((line, ".".join([base.id, *names])))
         self.generic_visit(node)
 
     visit_Call = visit_Attribute  # ``getattr(models, "Item")``
@@ -1412,7 +1444,7 @@ def _annotated_items(node: ast.AST, names: _Names, scope: _Scope) -> list[ast.ex
         isinstance(node, ast.Subscript)
         and isinstance(node.slice, ast.Tuple)
         and node.slice.elts
-        and names.is_annotated(node.value, scope)
+        and names.origin(node.value, scope) in _ANNOTATED
     ):
         return node.slice.elts
     return None

@@ -87,9 +87,9 @@ import threading
 import time
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
-from contextvars import Context, ContextVar, Token
+from contextvars import Context, ContextVar, Token, copy_context
 from datetime import UTC, datetime, timedelta
-from typing import Any, Generic, Literal, TypeVar, overload
+from typing import Any, Generic, Literal, NamedTuple, TypeVar, overload
 from uuid import UUID, uuid4
 
 from modulith import EventPublication, PublicationStore, hookimpl
@@ -541,7 +541,9 @@ def _listener_id(handler: Any) -> str:
     return _listener_names(handler)[0]
 
 
-def _listener_names(handler: Any, *, for_header: bool = False) -> tuple[str, ...]:
+def _listener_names(
+    handler: Any, *, for_header: bool = False, for_workers: bool = False
+) -> tuple[str, ...]:
     """Stable, module-qualified identity for a listener.
 
     ``__qualname__`` alone is not unique: two modules can each define a
@@ -577,22 +579,39 @@ def _listener_names(handler: Any, *, for_header: bool = False) -> tuple[str, ...
     owner = rt._listener_owners.get(handler)
     source = rt._listener_sources.get(handler)
     scope = (rt._owning_module_package((source,)) or source) if source else owner
-    if owner and (
-        inspect.ismethod(handler) or getattr(handler, "__modulith_instance_listener__", False)
-    ):
+    instance = inspect.ismethod(handler) or getattr(
+        handler, "__modulith_instance_listener__", False
+    )
+    if owner and instance:
         # A shared file creates the same logical instance on every worker.
         # Its original owner-prefixed rows still belong to that worker.
         if scope != owner:
+            # Older cohosted workers imported all initializers before any
+            # manifest. An instance first seen through a manifest today may
+            # have belonged to a different initializer then. Do not apply
+            # that historical name to either a row or an acknowledgement.
+            if handler in rt._manifest_imports and (rt._cohosted_modules or for_workers):
+                return (f"{scope}:{base}",)
             return (f"{scope}:{base}", f"{owner}:{base}")
         return (f"{owner}:{base}",)
-    if source and owner:
+    package = rt.config.package if rt.config else None
+    if source and (owner or (package and (source == package or source.startswith(f"{package}.")))):
         wrapped = getattr(handler, "__modulith_sync_wrapped__", handler)
-        if isinstance(wrapped, functools.partial) or not base.startswith(f"{scope}."):
+        # The app root owns no module. Its imported helpers are still
+        # independent bindings, even when defined under the same app prefix.
+        imported = not base.startswith(f"{scope}.") if owner else module != source
+        if instance or isinstance(wrapped, functools.partial) or imported:
             # A worker imports its own manifest only. A helper from a sibling
             # may also be the sibling's current, unprefixed listener. Without
             # discovery its absence from this bus is no proof to the contrary.
             # An old broker header still spells the helper's name this way.
             home = rt._owning_module_package((module or "",))
+            if for_workers and home and owner and home != owner:
+                # Full discovery loaded both manifests. An isolated worker
+                # cannot rule out a current listener in the helper's module.
+                separate = rt.config.own_process if rt.config else ()
+                if not separate or any(p.rpartition(".")[2] in separate for p in (home, owner)):
+                    return (f"{scope}:{base}",)
             if (
                 not for_header
                 and home
@@ -605,7 +624,7 @@ def _listener_names(handler: Any, *, for_header: bool = False) -> tuple[str, ...
     return (base,)
 
 
-def _foreign_to_this_worker(listener_id: str | None) -> bool:
+def _foreign_to_this_worker(listener_id: str | None, event_type: str | None = None) -> bool:
     """True for the rows of a listener a sibling process-topology worker owns.
 
     Workers share one outbox table, but each dispatches only its own module's
@@ -617,34 +636,95 @@ def _foreign_to_this_worker(listener_id: str | None) -> bool:
     from .. import runtime as _rt
 
     listener_id = listener_id or ""
-    if _rt._runtime._hosted_module is None or listener_id.startswith(_BROKER_ROUTE_LISTENER_PREFIX):
+    rt = _rt._runtime
+    if rt._hosted_module is None or listener_id.startswith(_BROKER_ROUTE_LISTENER_PREFIX):
         return False
-    return listener_id not in _local_listener_ids()
+    bus = rt.event_bus
+    if bus is None:
+        return True
+    if event_type is None:
+        return listener_id not in _local_listener_ids()
+    for registered in bus.registered_event_types():
+        if _event_type_name(registered) == event_type:
+            return _listener_bindings(registered).get(listener_id) is None
+    # An unknown event under a current local id still goes through the
+    # dispatcher's allowlist failure. A legacy alias alone proves nothing
+    # about ownership of an event this worker has never imported.
+    return not any(
+        listener_id == _listener_id(handler)
+        for registered in bus.registered_event_types()
+        for handler in rt.local_listeners(bus.listeners_for(registered))
+    )
 
 
-def _local_listener_ids() -> frozenset[str]:
-    """The ids of the listeners this process runs: those registered on the
-    bus that the hosted module owns (every one when no module is hosted), and
-    the old ids of those that were renamed."""
+def _listener_bindings(event_type: type, *, for_workers: bool = False) -> dict[str, Any]:
+    """Index one event's local handlers by stored id. None marks a collision."""
     from .. import runtime as _rt
 
     rt = _rt._runtime
     bus = rt.event_bus
-    assert bus is not None  # sweeps dispatch nothing until bootstrap installs the bus
+    assert bus is not None
+    handlers = bus.listeners_for(event_type)
+    names = {h: _listener_names(h, for_workers=for_workers) for h in handlers}
+    current = {ids[0] for ids in names.values()}
+    bindings: dict[str, Any] = {}
+    for handler in rt.local_listeners(handlers):
+        for key in names[handler]:
+            alias = key != names[handler][0]
+            # An alias must never claim a sibling's current function or
+            # take precedence over an explicit operator mapping.
+            if alias and (key in current or key in _renamed_listeners):
+                continue
+            other = bindings.setdefault(key, handler)
+            if other is handler:
+                continue
+            if alias or getattr(other, "__modulith_sync_wrapped__", other) is not getattr(
+                handler, "__modulith_sync_wrapped__", handler
+            ):
+                bindings[key] = None
+    bindings.update(
+        {
+            old: bindings[new]
+            for old, new in _renamed_listeners.items()
+            if old not in bindings and new in bindings
+        }
+    )
+    return bindings
+
+
+class _ListenerFilter(NamedTuple):
+    """Store-side equivalent of the event checks in _foreign_to_this_worker."""
+
+    registered: frozenset[str]
+    bindings: frozenset[tuple[str, str]]
+    current: frozenset[str]
+
+    @property
+    def ids(self) -> frozenset[str]:
+        """Fallback for stores that accept only a collection of listener ids."""
+        return frozenset(name for _, name in self.bindings)
+
+
+def _listener_filter(*, for_workers: bool = False) -> _ListenerFilter:
+    from .. import runtime as _rt
+
+    bus = _rt._runtime.event_bus
+    assert bus is not None
     registered: set[str] = set()
-    aliases: set[str] = set()
+    bindings: set[tuple[str, str]] = set()
     current: set[str] = set()
     for event_type in bus.registered_event_types():
-        for handler in bus.listeners_for(event_type):
-            name, *former = _listener_names(handler)
-            current.add(name)
-            if rt.local_listeners([handler]):
-                registered.add(name)
-                aliases.update(former)
-    # An alias must never claim a sibling's current, unprefixed function.
-    registered.update(aliases.difference(current, _renamed_listeners))
-    renamed = {old for old, new in _renamed_listeners.items() if new in registered}
-    return frozenset(registered | renamed)
+        event = _event_type_name(event_type)
+        registered.add(event)
+        handlers = _listener_bindings(event_type, for_workers=for_workers)
+        bindings.update((event, name) for name, handler in handlers.items() if handler is not None)
+        local = _rt._runtime.local_listeners(bus.listeners_for(event_type))
+        current.update(_listener_id(h) for h in local)
+    return _ListenerFilter(frozenset(registered), frozenset(bindings), frozenset(current))
+
+
+def _local_listener_ids(*, for_workers: bool = False) -> frozenset[str]:
+    return _listener_filter(for_workers=for_workers).ids
 
 
 def _renaming_advice(listener_id: str, new_id: str = "<its new id>") -> str:
@@ -664,9 +744,8 @@ def _renaming_advice(listener_id: str, new_id: str = "<its new id>") -> str:
 def _require_distinct_listener_ids(event_type: type, handlers: list[Any]) -> None:
     """Refuse to persist rows under a listener id two handlers share.
 
-    ``_resolve_listener`` hands every row stamped with that id to the first
-    matching handler, so the other would silently never run — two instances
-    of one callable class, or bound methods of two instances, collide this way.
+    Two instances of one callable class, or bound methods of two instances,
+    can collide this way. Delivery must reject the same ambiguity on old rows.
     """
     seen: dict[str, Any] = {}
     for handler in handlers:
@@ -913,7 +992,7 @@ def _ensure_retry_loop_for_publish() -> None:
         _warn_once_of_a_late_start()
 
 
-def _start_on_the_servers_loop() -> None:
+def _start_on_the_servers_loop(deadline: float | None = None) -> None:
     """Start the retry loop on the event loop a ``def`` route's server runs on.
 
     ``publish_sync()`` runs the publish, and so would start the retry loop, on
@@ -921,12 +1000,40 @@ def _start_on_the_servers_loop() -> None:
     server's async routes use the same async engines on the server's loop, and
     an async engine works on one loop only.
     """
-    if not _retry_loop_enabled or _retry_loop_alive():
+    if not _retry_loop_enabled or _retry_loop_alive() or "anyio" not in sys.modules:
         return
     try:
         from anyio import from_thread
 
-        from_thread.run_sync(_ensure_retry_loop_for_publish)
+        if deadline is None:
+            from_thread.run_sync(_ensure_retry_loop_for_publish)
+            return
+
+        # AnyIO's run_sync waits unconditionally. Use the same worker token
+        # to post a bounded callback to the asyncio server. AnyIO 4.11+
+        # wraps the native loop in an EventLoopToken.
+        token = getattr(getattr(from_thread, "threadlocals", None), "current_token", None)
+        loop = getattr(token, "native_token", token)
+        if not isinstance(loop, asyncio.AbstractEventLoop):
+            return
+
+        finished = threading.Event()
+        failure: BaseException | None = None
+
+        def start_if_current() -> None:
+            nonlocal failure
+            try:
+                if time.monotonic() < deadline:
+                    _ensure_retry_loop_for_publish()
+            except BaseException as exc:
+                failure = exc
+            finally:
+                finished.set()
+
+        loop.call_soon_threadsafe(start_if_current, context=Context())
+        # publish_sync checks the same deadline before submitting any work.
+        if finished.wait(max(0, deadline - time.monotonic())) and failure is not None:
+            raise failure
     except (ImportError, RuntimeError):
         pass  # not a server's worker thread: there is no other loop
 
@@ -1004,16 +1111,12 @@ def _on_task_loop(task: asyncio.Task[Any], callback: Callable[[], object]) -> bo
     return True
 
 
-def _run_on_retry_loop(callback: Callable[[], object]) -> bool:
-    """Run ``callback`` on the event loop of the retry loop, from any thread.
-    Returns False when no retry loop is running."""
+def _running_retry_loop() -> asyncio.AbstractEventLoop | None:
+    """Return the loop to which a synchronous commit can hand its deliveries."""
     task = _retry_task
-    return (
-        task is not None
-        and not task.done()
-        and task.get_loop().is_running()
-        and _on_task_loop(task, callback)
-    )
+    if task is not None and not task.done() and task.get_loop().is_running():
+        return task.get_loop()
+    return None
 
 
 def _request_stop(task: asyncio.Task[Any]) -> None:
@@ -1195,20 +1298,16 @@ def _resolve_listener(publication: EventPublication, event: Any) -> Any:
 
     bus = _rt._runtime.event_bus
     assert bus is not None and publication.listener is not None
-    local = _rt._runtime.local_listeners(bus.listeners_for(type(event)))
-    handlers = {_listener_id(handler): handler for handler in local}
     saved_as = publication.listener
-    for listener_id in (saved_as, _renamed_listeners.get(saved_as)):
-        if listener_id in handlers:
-            return handlers[listener_id]
-    target = _renamed_listeners.get(saved_as, saved_as)
-    legacy = [h for h in local if target in _listener_names(h)[1:]]
-    if len(legacy) == 1 and not _foreign_to_this_worker(saved_as):
-        return legacy[0]
-    if len(legacy) > 1:
+    bindings = _listener_bindings(type(event))
+    if saved_as in bindings:
+        if bindings[saved_as] is not None:
+            return bindings[saved_as]
         raise LookupError(
-            f"more than one listener formerly used {target!r}. {_renaming_advice(saved_as)}"
+            f"more than one listener matches {saved_as!r}. {_renaming_advice(saved_as)}"
         )
+    local = _rt._runtime.local_listeners(bus.listeners_for(type(event)))
+    handlers = {_listener_id(handler) for handler in local}
     advice = _renaming_advice(saved_as, *(handlers if len(handlers) == 1 else ()))
     raise LookupError(
         f"no registered listener {saved_as!r} for publication {publication.id}. {advice}. "
@@ -1261,6 +1360,38 @@ def _being_cancelled() -> bool:
     nobody did escaped from what the task awaited: a closed client, say."""
     task = asyncio.current_task()
     return task is not None and task.cancelling() > 0
+
+
+async def _observe(context: Context, hook: Callable[..., Any], **kwargs: Any) -> None:
+    """Run a synchronous observer without giving it the delivery task to cancel."""
+
+    async def call() -> None:
+        context.run(hook, **kwargs)
+
+    # The hook has no await points. Even a stop between scheduling it and
+    # its first step must let it run (in particular, to close the span).
+    task = asyncio.create_task(call())
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if _being_cancelled():
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            raise
+
+
+@contextlib.asynccontextmanager
+async def _isolated_observers(
+    scope: contextlib.AbstractContextManager[_S],
+) -> AsyncIterator[tuple[Context, _S]]:
+    """Keep hook state across tasks. OTel must detach in the context that attached."""
+    context = copy_context()
+    hooks = contextlib.ExitStack()
+    outcome = context.run(hooks.enter_context, scope)
+    try:
+        yield context, outcome
+    finally:
+        await _observe(context, hooks.close)
 
 
 async def _record_failure(publication: EventPublication, exc: BaseException) -> None:
@@ -1358,7 +1489,22 @@ async def _dead_letter_swept(publication: EventPublication) -> bool:
     return True
 
 
-async def _dispatch_publication(publication: EventPublication) -> None:
+@contextlib.contextmanager
+def _reserve_delivery(publication_id: UUID) -> Iterator[bool]:
+    """Reserve before taking or re-arming a lease, including across event loops."""
+    with _inflight_lock:
+        available = publication_id not in _inflight_ids
+        if available:
+            _inflight_ids.add(publication_id)
+    try:
+        yield available
+    finally:
+        if available:
+            with _inflight_lock:
+                _inflight_ids.discard(publication_id)
+
+
+async def _dispatch_publication(publication: EventPublication, *, reserved: bool = False) -> None:
     """Deliver one publication to its listener and complete or fail it.
 
     On success: completion mode is applied (mark_complete / delete / archive).
@@ -1372,20 +1518,20 @@ async def _dispatch_publication(publication: EventPublication) -> None:
     assert _store is not None and _serializer is not None
     assert publication.event_type is not None
 
-    with _inflight_lock:
-        if publication.id in _inflight_ids:
-            # Already being delivered by a concurrent task in this process (the
-            # after-commit dispatch racing the crash-recovery sweep, say). Skip so
-            # a publication is never delivered twice concurrently within one
-            # process — the lock makes the check+add atomic across OS threads,
-            # not just across tasks on one event loop.
+    with contextlib.nullcontext(True) if reserved else _reserve_delivery(publication.id) as held:
+        if not held:
             return
-        _inflight_ids.add(publication.id)
-    try:
         if (publication.listener or "").startswith(_BROKER_ROUTE_LISTENER_PREFIX):
             # A deferred broker send (see persist_broker_route) — no local
             # listener to resolve; the serialized payload goes to the wire.
             await _dispatch_broker_route(publication)
+            return
+
+        # After-commit delivery can reach this point without a sweep. Check
+        # ownership before even a decoding failure can spend an attempt.
+        if _foreign_to_this_worker(publication.listener, publication.event_type):
+            if publication.claim_token:
+                await _renew_swept_claim(publication, 0.0)
             return
 
         # Fail closed on unregistered event types — regardless of whether
@@ -1428,16 +1574,21 @@ async def _dispatch_publication(publication: EventPublication) -> None:
             return
         pm = _rt._runtime.plugin_manager
 
-        with _rt._runtime._listener_scope(event, publication) as outcome:
-            in_listener = _rt._in_listener.set(True)
+        scope = _rt._runtime._listener_scope(event, publication, from_publish=False)
+        async with _isolated_observers(scope) as (observers, outcome):
+            in_listener = observers.run(_rt._in_listener.set, True)
             try:
                 if pm is not None:
-                    pm.hook.modulith_on_listener_dispatch(
-                        event=event, listener_name=publication.listener, publication=publication
+                    await _observe(
+                        observers,
+                        pm.hook.modulith_on_listener_dispatch,
+                        event=event,
+                        listener_name=publication.listener,
+                        publication=publication,
                     )
                 # Isolate current_task().cancel() inside the listener. A stop
                 # of this delivery still propagates through the direct await.
-                await asyncio.create_task(invoke_listener(handler, event))
+                await observers.run(asyncio.create_task, invoke_listener(handler, event))
             except (Exception, asyncio.CancelledError) as exc:
                 outcome.exception = exc
                 if isinstance(exc, asyncio.CancelledError) and _being_cancelled():
@@ -1456,7 +1607,9 @@ async def _dispatch_publication(publication: EventPublication) -> None:
                     await _record_failure(publication, exc)
                 finally:
                     if pm is not None:
-                        pm.hook.modulith_on_listener_error(
+                        await _observe(
+                            observers,
+                            pm.hook.modulith_on_listener_error,
                             event=event,
                             listener_name=publication.listener,
                             publication=publication,
@@ -1464,7 +1617,7 @@ async def _dispatch_publication(publication: EventPublication) -> None:
                         )
                 return
             finally:
-                _rt._in_listener.reset(in_listener)
+                observers.run(_rt._in_listener.reset, in_listener)
 
             try:
                 await _complete(publication)
@@ -1484,9 +1637,6 @@ async def _dispatch_publication(publication: EventPublication) -> None:
                     publication.id,
                 )
                 await _record_failure(publication, exc)
-    finally:
-        with _inflight_lock:
-            _inflight_ids.discard(publication.id)
 
 
 async def _dispatch_broker_route(publication: EventPublication) -> None:
@@ -1523,7 +1673,9 @@ async def _dispatch_broker_route(publication: EventPublication) -> None:
         if isinstance(publisher, str) and publisher:
             headers[_rt._PUBLISHER_MODULE_HEADER] = publisher
         try:
-            await registry.publish(target, publication.payload, headers)
+            # A broker cancelling its own task fails this row. Cancelling
+            # the delivery still reaches the broker through the direct await.
+            await asyncio.create_task(registry.publish(target, publication.payload, headers))
         except Exception as exc:
             if not (_OPTIONAL_ROUTE_KEY in carrier and _rt._nobody_subscribes(exc)):
                 raise
@@ -1740,15 +1892,14 @@ def _report_unready_runtime(count: int) -> None:
     )
 
 
-def _hosted_listener_ids(*, runtime_ready: bool) -> frozenset[str] | None:
-    """The listeners whose rows this process asks the store for: its own in a
-    process-per-module worker, and None, for every row, in one that hosts every
-    module or is not bootstrapped yet."""
+def _hosted_listeners(*, runtime_ready: bool) -> dict[str, Any]:
+    """Only a process-per-module worker narrows the store's sweep."""
     from .. import runtime as _rt
 
     if not runtime_ready or _rt._runtime._hosted_module is None:
-        return None
-    return _local_listener_ids()
+        return {}
+    hosted = _listener_filter()
+    return {"listeners": hosted.ids, "listener_filter": hosted}
 
 
 async def _find_pending(older_than: timedelta, *, runtime_ready: bool) -> list[EventPublication]:
@@ -1761,7 +1912,7 @@ async def _find_pending(older_than: timedelta, *, runtime_ready: bool) -> list[E
         older_than,
         **_optional_kwargs(
             _store.find_incomplete,
-            listeners=_hosted_listener_ids(runtime_ready=runtime_ready),
+            **_hosted_listeners(runtime_ready=runtime_ready),
             limit=_claim_batch_size,
             backoff_seconds=_backoff_schedule(),
         ),
@@ -1778,10 +1929,12 @@ async def _sweep_unclaimed(older_than: timedelta, *, runtime_ready: bool) -> boo
     for pub in pending:
         if _stop_requested.is_set():
             return False
+        if _foreign_to_this_worker(pub.listener, pub.event_type):
+            continue
         if pub.attempt_count >= _dead_letter_after_attempts:
             progressed |= await _dead_letter_swept(pub)
             continue
-        if not _backoff_elapsed(pub) or _foreign_to_this_worker(pub.listener):
+        if not _backoff_elapsed(pub):
             continue
         attempts = pub.attempt_count
         await _dispatch_publication(pub)
@@ -1790,21 +1943,21 @@ async def _sweep_unclaimed(older_than: timedelta, *, runtime_ready: bool) -> boo
 
 
 async def _renew_swept_claim(publication: EventPublication, lease_seconds: float) -> bool:
-    """``renew_claim`` for one row of a sweep's batch; False when it did not land.
-
-    A store error is logged and leaves the row to its lease, so one failing row
-    does not strand the rest of the batch under the lease it was claimed with.
-    """
+    """Report a failed renewal without stranding the rest of the batch."""
     assert _store is not None and publication.claim_token
     try:
+        renew = _store.renew_claim  # type: ignore[attr-defined]
         return bool(
-            await _store.renew_claim(  # type: ignore[attr-defined]
-                publication.id, publication.claim_token, lease_seconds
+            await renew(
+                publication.id,
+                publication.claim_token,
+                lease_seconds,
+                **_optional_kwargs(renew, for_dispatch=lease_seconds > 0),
             )
         )
     except Exception:
         logger.warning(
-            "outbox sweep: %s publication %s failed; leaving it to its lease",
+            "outbox sweep: %s publication %s failed",
             "releasing" if lease_seconds <= 0 else "re-arming the lease on",
             publication.id,
             exc_info=True,
@@ -1812,11 +1965,47 @@ async def _renew_swept_claim(publication: EventPublication, lease_seconds: float
         return False
 
 
-async def _release_claims(publications: list[EventPublication]) -> None:
-    """Hand claimed rows back at once, uncharged (``renew_claim`` with 0 s)."""
+_releasing_on_stop = ContextVar("modulith_releasing_on_stop", default=False)
+
+
+async def _release_claim(store: Any, publication_id: UUID, token: str) -> None:
+    """Release only this token, even if another cancellation arrives during cleanup."""
+    from ..adapters._delivery_dispatch import _wait_for_store_task
+
+    # Shield the write from repeated cancellation, but keep the database's
+    # short shutdown timeout. The new task's cancelling() count starts at zero.
+    context = copy_context()
+    context.run(_releasing_on_stop.set, _being_cancelled())
+    release = asyncio.create_task(store.renew_claim(publication_id, token, 0.0), context=context)
+    cancelled = await _wait_for_store_task(release)
+    try:
+        release.result()
+    except (Exception, asyncio.CancelledError):
+        logger.warning(
+            "could not release publication %s; it is delivered again once its lease expires",
+            publication_id,
+            exc_info=True,
+        )
+    if cancelled is not None:
+        raise cancelled
+
+
+async def _release_claims(
+    store: Any, publications: list[EventPublication], *, exclude_ids: frozenset[UUID] | None = None
+) -> None:
+    """Finish the undispatched suffix before propagating a repeated stop."""
+    if exclude_ids is None:
+        with _inflight_lock:
+            exclude_ids = frozenset(_inflight_ids)
+    cancelled = None
     for pub in publications:
-        if pub.claim_token:
-            await _renew_swept_claim(pub, 0.0)
+        if pub.claim_token and pub.id not in exclude_ids:
+            try:
+                await _release_claim(store, pub.id, pub.claim_token)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+    if cancelled is not None:
+        raise cancelled
 
 
 @functools.cache
@@ -1831,7 +2020,7 @@ def _declared_parameters(func: Callable[..., Any]) -> frozenset[str]:
 
 def _optional_kwargs(method: Callable[..., Any], **candidates: Any) -> dict[str, Any]:
     """The keywords beyond the protocol's required ones that a store's
-    ``claim_batch``, ``claim_publication`` or ``find_incomplete`` names as
+    ``claim_batch``, ``claim_publication``, ``renew_claim`` or ``find_incomplete`` names as
     parameters (see ``ClaimingStore`` and ``PublicationStore``). A signature is
     read once per function, a ``**kwargs`` store receives none of them, and a
     candidate of ``None`` is never passed."""
@@ -1845,11 +2034,14 @@ async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> bool:
     """Lease mode: claim a batch, re-arm each row's lease before its turn,
     renew during dispatch, fence complete/fail. A stop request releases the
     rows not yet dispatched."""
+    from ..adapters._delivery_dispatch import _wait_for_store_task
+
     assert _store is not None
     with _inflight_lock:
         delivering = frozenset(_inflight_ids)
-    claim_batch = _store.claim_batch  # type: ignore[attr-defined]
-    claimed = await claim_batch(
+    store = _store
+    claim_batch = store.claim_batch  # type: ignore[attr-defined]
+    pending = claim_batch(
         owner=_claim_owner,
         batch_size=_claim_batch_size,
         lease_seconds=_claim_lease_seconds,
@@ -1857,56 +2049,63 @@ async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> bool:
         **_optional_kwargs(
             claim_batch,
             exclude_ids=delivering,
-            listeners=_hosted_listener_ids(runtime_ready=runtime_ready),
+            **_hosted_listeners(runtime_ready=runtime_ready),
             backoff_seconds=_backoff_schedule(),
         ),
     )
-    if claimed and not runtime_ready:
-        _report_unready_runtime(len(claimed))
-        # Release immediately so another process can reclaim once ready.
-        await _release_claims(claimed)
-        return False
-    progressed = False
-    for index, pub in enumerate(claimed):
-        if _stop_requested.is_set():
-            # Rows another task here is delivering keep their claim, as below.
-            with _inflight_lock:
-                undelivered = [p for p in claimed[index:] if p.id not in _inflight_ids]
-            await _release_claims(undelivered)
+    # Cancellation during COMMIT cannot tell us which rows we own. Let the
+    # transaction settle, then return its tokens before propagating the stop.
+    claim: asyncio.Task[list[EventPublication]] = asyncio.create_task(pending)
+    cancelled = await _wait_for_store_task(claim)
+    if cancelled is not None:
+        if not claim.cancelled() and claim.exception() is None:
+            await _release_claims(store, claim.result(), exclude_ids=delivering)
+        raise cancelled
+    claimed = claim.result()
+    first_pending = 0
+    try:
+        if claimed and not runtime_ready:
+            _report_unready_runtime(len(claimed))
             return False
-        if pub.attempt_count >= _dead_letter_after_attempts:
-            progressed |= await _dead_letter_swept(pub)
-            continue
-        if not _backoff_elapsed(pub) or _foreign_to_this_worker(pub.listener):
-            # Release early: holding a full lease on a not-yet-due row, or on
-            # a row only a sibling worker can deliver, would block every other
-            # sweeper from picking it up sooner.
-            # A store that declares ``listeners`` never hands a foreign row
-            # back; one that does not still can, and its claim slots go to them.
-            if pub.claim_token:
-                await _renew_swept_claim(pub, 0.0)
-            continue
-        with _inflight_lock:
-            delivering_here = pub.id in _inflight_ids
-        if delivering_here:
-            # Another task in this process is delivering the row, so the
-            # dispatch below would skip it. Re-arming first would mark the row
-            # started, and its next claim would charge an interruption that
-            # never happened (PostgresPublicationStore.claim_batch). Holding the
-            # claim unrenewed keeps peers off the row until it lapses, uncharged.
-            continue
-        # ``claim_batch`` stamps ONE shared expiry on the whole batch, but the
-        # rows dispatch serially: a slow head of the batch can leave the tail's
-        # lease expired before its turn, and a peer sweeper reclaims it. Re-arm
-        # this row's lease immediately before dispatching it, and dispatch only
-        # while the row is still ours — a lost re-arm means the peer owns the
-        # row now, so delivering it here would be a second delivery under a
-        # dead lease.
-        if not pub.claim_token or await _renew_swept_claim(pub, _claim_lease_seconds):
-            attempts = pub.attempt_count
-            await _dispatch_with_lease_renewal(pub)
-            progressed |= _moved_on(pub, attempts)
-    return progressed and len(claimed) >= _claim_batch_size
+        progressed = False
+        for index, pub in enumerate(claimed):
+            first_pending = index
+            if _stop_requested.is_set():
+                return False
+            if _foreign_to_this_worker(pub.listener, pub.event_type):
+                # A custom store may filter only on listener id. A sibling
+                # can own the same historical spelling for a different event.
+                if pub.claim_token:
+                    await _renew_swept_claim(pub, 0.0)
+                continue
+            if pub.attempt_count >= _dead_letter_after_attempts:
+                progressed |= await _dead_letter_swept(pub)
+                continue
+            if not _backoff_elapsed(pub):
+                if pub.claim_token:
+                    await _renew_swept_claim(pub, 0.0)
+                continue
+            with _reserve_delivery(pub.id) as held:
+                if not held:
+                    # A local retry can reserve the id while our batch commits.
+                    # A legacy store may also return an already-running delivery.
+                    if pub.id not in delivering and pub.claim_token:
+                        await _release_claim(store, pub.id, pub.claim_token)
+                    continue
+                # A slow head can outlive the whole batch's lease. Re-arm only
+                # our token immediately before handing this row to its listener.
+                if pub.claim_token and not await _renew_swept_claim(pub, _claim_lease_seconds):
+                    continue
+                attempts = pub.attempt_count
+                # From here the dispatch owns cancellation cleanup for this row.
+                first_pending = index + 1
+                await _dispatch_with_lease_renewal(pub, reserved=True)
+                progressed |= _moved_on(pub, attempts)
+        first_pending = len(claimed)
+        return progressed and len(claimed) >= _claim_batch_size
+    finally:
+        if first_pending < len(claimed):
+            await _release_claims(store, claimed[first_pending:])
 
 
 _LockConnectionTimeout = LockConnectionTimeout  # keeps the name importable from this module
@@ -1932,10 +2131,12 @@ async def _sweep_advisory(older_than: timedelta, *, runtime_ready: bool) -> bool
     for pub in pending:
         if _stop_requested.is_set():
             break
+        if _foreign_to_this_worker(pub.listener, pub.event_type):
+            continue
         if pub.attempt_count >= _dead_letter_after_attempts:
             progressed |= await _dead_letter_swept(pub)
             continue
-        if not _backoff_elapsed(pub) or _foreign_to_this_worker(pub.listener):
+        if not _backoff_elapsed(pub):
             continue
         attempts = pub.attempt_count
         try:
@@ -2028,7 +2229,9 @@ async def _finished_elsewhere(publication_id: UUID) -> bool:
     return row is None or row.completed_at is not None
 
 
-async def _dispatch_with_lease_renewal(publication: EventPublication) -> None:
+async def _dispatch_with_lease_renewal(
+    publication: EventPublication, *, reserved: bool = False
+) -> None:
     """Dispatch under an active lease, renewing at one-third of the lease.
 
     A lost lease (stale token) stops the renew loop but does not cancel
@@ -2044,7 +2247,7 @@ async def _dispatch_with_lease_renewal(publication: EventPublication) -> None:
     # for the whole delivery, which a test's reset of the module can interrupt.
     store: Any = _store
     if not token or not hasattr(store, "renew_claim"):
-        await _dispatch_publication(publication)
+        await _dispatch_publication(publication, reserved=reserved)
         return
 
     stop = asyncio.Event()
@@ -2098,7 +2301,7 @@ async def _dispatch_with_lease_renewal(publication: EventPublication) -> None:
 
     renew_task = asyncio.create_task(_renew_loop())
     try:
-        await _dispatch_publication(publication)
+        await _dispatch_publication(publication, reserved=reserved)
     except asyncio.CancelledError:
         if _being_cancelled():
             # A stop cancelled the listener mid-delivery. Release the row so a
@@ -2106,15 +2309,7 @@ async def _dispatch_with_lease_renewal(publication: EventPublication) -> None:
             # stop as an interrupted delivery (PostgresPublicationStore.claim_batch).
             stop.set()
             renew_task.cancel()
-            try:
-                await store.renew_claim(publication.id, token, 0.0)
-            except Exception:
-                logger.warning(
-                    "could not release publication %s after its delivery was "
-                    "cancelled; it is delivered again once its lease expires",
-                    publication.id,
-                    exc_info=True,
-                )
+            await _release_claim(store, publication.id, token)
         raise
     finally:
         stop.set()
@@ -2249,7 +2444,7 @@ async def _retry_loop() -> None:
 
 
 async def shutdown() -> None:
-    """Stop the retry loop, then close what modulith built from ``outbox_url``.
+    """Stop the retry loop and drain deliveries, then close resources from ``outbox_url``.
 
     Idempotent, and final until the next ``configure()``: a publish after it
     does not restart the retry loop. Once the loop has stopped, a store and engine that
@@ -2275,8 +2470,44 @@ async def shutdown() -> None:
     with _retry_task_lock:
         _shut_down = True
     deadline = time.monotonic() + _shutdown_grace_seconds
-    task_loop = await _stop_retry_loop()
-    await _dispose_owned_resources(task_loop, max(0.0, deadline - time.monotonic()))
+    # Cleanup may outlast grace. Neither delivery should have to wait for the
+    # other's cleanup before it receives its own cancellation.
+    draining = asyncio.create_task(_drain_store(_store, deadline))
+    try:
+        task_loop = await _stop_retry_loop(deadline)
+    except BaseException:
+        # The retry loop may still be using the engine. Leave ownership
+        # intact so the next shutdown can finish stopping it.
+        await draining
+        raise
+    try:
+        await draining
+    finally:
+        # A replacement store can fail its drain independently of the
+        # engine that the runtime opened and still needs to close.
+        await _dispose_owned_resources(task_loop, max(0.0, deadline - time.monotonic()))
+
+
+async def _drain_store(store: Any, deadline: float) -> None:
+    """Give the active store the same deadline regardless of engine ownership."""
+    waiter = getattr(store, "wait_for_dispatch", None)
+    if waiter is None:
+        return
+    store_timeout: TimeoutError | None = None
+    try:
+        async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+            try:
+                await waiter()
+            except TimeoutError as error:
+                # Preserve the store's own timeout, even during cancellation cleanup.
+                store_timeout = error
+    except TimeoutError:
+        logger.warning(
+            "after-commit deliveries did not finish within the shutdown grace "
+            "period. Incomplete events stay saved to be delivered again"
+        )
+    if store_timeout is not None:
+        raise store_timeout
 
 
 async def _dispose_owned_resources(
@@ -2293,14 +2524,16 @@ async def _dispose_owned_resources(
     from modulith.adapters.postgres_outbox import _close_engine
 
     store, engine = owned
+    if store is not _store:
+        # An application may have replaced the configured store.
+        await store._drain(drain_timeout)
 
     async def dispose() -> None:
         # The engine before the store: until the store is disposed, its pool
         # listeners close a connection another loop opened (publish_sync()'s)
         # on that loop.
-        await store._drain(drain_timeout)
         await _close_engine(engine)
-        await store.dispose(timeout=0.0)
+        await store._dispose_after_drain()
 
     if task_loop is None or task_loop is asyncio.get_running_loop():
         await dispose()
@@ -2310,9 +2543,7 @@ async def _dispose_owned_resources(
     if task_loop.is_running():
         future = asyncio.run_coroutine_threadsafe(dispose(), task_loop)
         try:
-            await asyncio.wait_for(
-                asyncio.wrap_future(future), drain_timeout + _shutdown_grace_seconds
-            )
+            await asyncio.wait_for(asyncio.wrap_future(future), _shutdown_grace_seconds)
             return
         except TimeoutError:
             pass
@@ -2325,25 +2556,32 @@ async def _dispose_owned_resources(
 
 
 async def _wait_for_cancellation(task: asyncio.Task[None], what: str) -> None:
-    """Wait for cleanup once the owner loop has processed a cancellation.
+    """Wait for cooperative cleanup while the owner loop keeps making progress.
 
-    A stopped loop or a blocked thread cannot act on a queued cancel. Bound
-    the wait for it to start, but let a running task finish releasing its row.
+    A positive cancelling() count only means cancel() ran. Another callback
+    could still block the loop before the listener wakes or releases its row.
     """
-    deadline = time.monotonic() + _shutdown_grace_seconds
-    while not task.done() and task.get_loop().is_running():
-        await asyncio.sleep(0.01)
-        if not task.cancelling() and time.monotonic() >= deadline:
+    owner = task.get_loop()
+    if owner is asyncio.get_running_loop():
+        await asyncio.wait({task})
+        return
+    while not task.done() and owner.is_running():
+        progress = threading.Event()
+        if not _on_task_loop(task, progress.set):
+            break
+        deadline = time.monotonic() + max(0.01, _shutdown_grace_seconds)
+        while not task.done() and owner.is_running() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        if not progress.is_set():
             break
     if not task.done():
         logger.warning(
-            "%s is still pending. Its event loop stopped or has not processed the "
-            "cancellation request",
+            "%s is still pending. Its event loop stopped or is not responding during cancellation",
             what,
         )
 
 
-async def _stop_retry_loop() -> asyncio.AbstractEventLoop | None:
+async def _stop_retry_loop(deadline: float) -> asyncio.AbstractEventLoop | None:
     """Stop the retry loop and wait for it to finish. Idempotent.
 
     Returns the loop the retry task ran on, or None when there was no task.
@@ -2387,9 +2625,8 @@ async def _stop_retry_loop() -> asyncio.AbstractEventLoop | None:
                 "clearing it without waiting for it to finish"
             )
         elif _on_task_loop(task, lambda: _request_stop(task)):
-            deadline = time.monotonic() + _shutdown_grace_seconds
             while not task.done() and task.get_loop().is_running() and time.monotonic() < deadline:
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(min(0.01, deadline - time.monotonic()))
             if not task.done():
                 logger.warning("outbox retry loop has not stopped. Requesting cancellation")
                 _on_task_loop(task, task.cancel)
@@ -2444,8 +2681,9 @@ async def status() -> dict[str, int]:
 
 
 async def unknown_listeners() -> dict[str, int] | None:
-    """Pending publications per listener id that no listener registered in
-    this process has; None when this process cannot tell.
+    """Pending publications per listener id unavailable to the module
+    workers, including unresolved former ids. The built-in store checks the
+    listener against each publication's event type. None when we cannot tell.
 
     A process-per-module worker's sweep asks only for its own listeners'
     rows, so a row naming a listener no module registers any more (renamed
@@ -2470,7 +2708,42 @@ async def unknown_listeners() -> dict[str, int] | None:
         or not rt.config.auto_discover
     ):
         return None
-    return dict(await counter(_local_listener_ids()))
+    known = _listener_filter(for_workers=True)
+    return dict(await counter(known.ids, **_optional_kwargs(counter, listener_filter=known)))
+
+
+async def _status_with_listeners() -> tuple[dict[str, int], dict[str, int] | None]:
+    """Read both counts before the CLI closes the store's event loop."""
+    return await status(), await unknown_listeners()
+
+
+def _unresolved_aliases(unknown: Mapping[str, int]) -> list[str]:
+    """Explain former ids that discovery can see but workers cannot safely use."""
+    from .. import runtime as _rt
+
+    bus = _rt._runtime.event_bus
+    if bus is None or not unknown:
+        return []
+    # An id can already work for a different event. A global rename could
+    # redirect its valid rows too, so don't suggest one for these cases.
+    mismatched = unknown.keys() & _local_listener_ids(for_workers=True)
+    details = [
+        f"Workers recognize {name!r} but cannot assign {unknown[name]} publication(s) "
+        "for the stored event type. Check which events this listener handles."
+        for name in sorted(mismatched)
+    ]
+    candidates: dict[str, set[str]] = {}
+    for event_type in bus.registered_event_types():
+        for handler in bus.listeners_for(event_type):
+            name, *former = _listener_names(handler)
+            for old in former:
+                if old in unknown and old not in mismatched:
+                    candidates.setdefault(old, set()).add(name)
+    return details + [
+        f"Workers cannot safely assign {old!r}. Confirm which listener owns all its rows "
+        f"before mapping it. {_renaming_advice(old, *(names if len(names) == 1 else ()))}."
+        for old, names in sorted(candidates.items())
+    ]
 
 
 async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
@@ -2480,8 +2753,9 @@ async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
     ``retry_all_dead_lettered`` (``_dispatch_resubmitted``), and a dead-lettered
     row first gets a fresh attempt budget. Returns ``"retried"`` once the row
     was delivered here, ``"failed"`` when the delivery ran here and failed
-    again (the retry loop goes on with it), ``"held"`` when another dispatcher
-    holds its live claim or its lock (or the lock pool had no free connection)
+    again (the retry loop goes on with it), ``"held"`` when the listener belongs
+    to another worker or another dispatcher holds its live claim or its lock
+    (or the lock pool had no free connection)
     or another retry took the dead letter first, and the row was left to it,
     and ``"not_found"`` for an unknown or already completed id.
 
@@ -2515,6 +2789,8 @@ async def _force_retry(
         pub = next((c for c in candidates if c.id == publication_id), None)
     if pub is None:
         return None, "not_found"
+    if _foreign_to_this_worker(pub.listener, pub.event_type):
+        return pub, "held"
     if _is_dead_lettered(pub) and not await _reopen(pub):
         return pub, "held"
     return pub, await _dispatch_resubmitted(pub)
@@ -2621,7 +2897,10 @@ async def _retry_dead_lettered(
     """Reopen and deliver each of ``dead``, yielding every row with its outcome:
     ``"not_found"`` for one that is no longer the caller's to retry (``_reopen``)."""
     for pub in dead:
-        yield pub, await _dispatch_resubmitted(pub) if await _reopen(pub) else "not_found"
+        if _foreign_to_this_worker(pub.listener, pub.event_type) or not await _reopen(pub):
+            yield pub, "not_found"
+        else:
+            yield pub, await _dispatch_resubmitted(pub)
 
 
 def _is_dead_lettered(publication: EventPublication) -> bool:
@@ -2673,15 +2952,18 @@ async def _attempt_resubmitted(publication: EventPublication) -> None:
     store_any: Any = _store
     if _claim_strategy == "lease" and hasattr(_store, "claim_publication"):
         claim = store_any.claim_publication
-        claimed = await claim(
-            publication.id,
-            owner=_claim_owner,
-            lease_seconds=_claim_lease_seconds,
-            **_optional_kwargs(claim, take_lapsed=True),
-        )
-        if claimed is not None:
-            await _dispatch_with_lease_renewal(claimed)
-            _copy_attempt(claimed, publication)
+        with _reserve_delivery(publication.id) as held:
+            if not held:
+                return
+            claimed = await claim(
+                publication.id,
+                owner=_claim_owner,
+                lease_seconds=_claim_lease_seconds,
+                **_optional_kwargs(claim, take_lapsed=True),
+            )
+            if claimed is not None:
+                await _dispatch_with_lease_renewal(claimed, reserved=True)
+                _copy_attempt(claimed, publication)
         return
     if _claim_strategy == "advisory_lock" and hasattr(_store, "try_lock_publication"):
         try:

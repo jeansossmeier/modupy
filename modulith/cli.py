@@ -27,6 +27,7 @@ modulith follows rather than fighting the framework.
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import contextlib
 import difflib
@@ -566,34 +567,79 @@ def _run_inspection(*arguments: str) -> int:
         relayed.wait()
 
 
-# What builds an ASGI app: a class, or a factory such as ``create_app``.
-_BUILDS_APP = re.compile(r"\b(FastAPI|Starlette)\(|^app\b.*=\s*[\w.]*app\w*\(", re.MULTILINE)
+def _builds_app(node: ast.AST) -> bool:
+    """Recognize ASGI construction even inside a middleware wrapper."""
+    for child in ast.walk(node):
+        if not isinstance(child, ast.Call) or not isinstance(child.func, ast.Name | ast.Attribute):
+            continue
+        name = child.func.id if isinstance(child.func, ast.Name) else child.func.attr
+        if name in ("FastAPI", "Starlette") or "app" in name:
+            return True
+    return False
+
+
+def _exports_app(path: Path, *, project_script: bool = False) -> bool:
+    """Look for the documented binding without running an unrelated script."""
+    try:
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+    except (OSError, SyntaxError):
+        # An unreadable package entry point should still report its import error.
+        return not project_script
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            if any((alias.asname or alias.name) == "app" for alias in node.names):
+                return True
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            if node.name == "app" and (not project_script or _builds_app(node)):
+                return True
+            if not project_script and node.name == "__getattr__":
+                return True
+        elif isinstance(node, ast.Assign | ast.AnnAssign) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if not any(isinstance(t, ast.Name) and t.id == "app" for t in targets):
+                continue
+            if not project_script or _builds_app(node.value):
+                return True
+            # A project-root main.py might be a standalone script. Require
+            # an ASGI constructor, factory or alias, not just any assignment.
+            value = node.value
+            if isinstance(value, ast.Name | ast.Attribute):
+                name = value.id if isinstance(value, ast.Name) else value.attr
+                if name in ("app", "application", "create_app"):
+                    return True
+    return False
+
+
+def _app_candidates(package: str, *, warn: bool = False) -> Iterator[str]:
+    """Possible entry points in the documented order, before importing the app."""
+    unchecked = None
+    for name in (f"{package}.main", f"{package}.app"):
+        spec = _find_module(name)
+        if spec and spec.origin and _exports_app(Path(spec.origin)):
+            yield name
+        elif spec and unchecked is None:
+            unchecked = name
+    root = _project_root()
+    for name in ("main", "app"):
+        if _exports_app(root / f"{name}.py", project_script=True):
+            yield name
+    # The warning probe also diagnoses a broken package entry point. Only
+    # probe it when no actual binding was found, never for a root script.
+    if warn and unchecked:
+        yield unchecked
 
 
 def _find_app(package: str) -> str | None:
-    """The module that holds the app by the documented layout, or else beside pyproject.toml.
-
-    There, ``main.py`` may be any script, which importing would run, so it counts
-    only when its source builds an app.
-    """
-    for name in (f"{package}.main", f"{package}.app"):
-        if _find_module(name) is not None:
-            return name
-    root = _project_root()
-    for name in ("main", "app"):
-        with suppress(OSError):
-            source = (root / f"{name}.py").read_text(encoding="utf-8", errors="replace")
-            if _BUILDS_APP.search(source):
-                return name
-    return None
+    return next(_app_candidates(package, warn=True), None)
 
 
-def _warn_about_app(package: str, module: str = "") -> None:
+def _warn_about_app(package: str, module: str = "", *, target: str | None = None) -> None:
     """Report what the workers of ``package``, or of one ``module``, lack of the app,
     as ``modulith run --topology processes`` does for the app it is given."""
-    main = _find_app(package)
-    if main is not None:
-        _run_inspection("--app", package, module, f"{main}:app")
+    if target is None and (main := _find_app(package)):
+        target = f"{main}:app"
+    if target:
+        _run_inspection("--app", package, module, target)
         return
     typer.echo(
         f"note: there is no {package}.main:app to check. What the application sets up for its "
@@ -2623,6 +2669,9 @@ def docs(
 @app.command(rich_help_panel=_DEPLOY)
 def extract(
     module: str = typer.Argument(..., help="Module to extract into its own service"),
+    app_module: str | None = typer.Option(
+        None, "--app", help="Source ASGI application or factory, e.g. myapp.main:create_app"
+    ),
     output: Path | None = typer.Option(
         None,
         "--output",
@@ -2645,8 +2694,10 @@ def extract(
     package directory, with a warning on stderr for an installed copy.
 
     Before publishing, a subprocess imports the contracts, the module and
-    its `_manifest` as a worker does and checks that the module's listeners
-    still register. Install the service's third-party dependencies first.
+    its `_manifest`, mounts its router and checks that listeners still register.
+    It looks for `app` in the package's main.py or app.py, then the project's.
+    Use --app for a different application or factory. Startup imports are
+    inspected without running the lifespan. Install third-party dependencies first.
     The command warns about imported distributions missing from the generated
     dependencies and setup in `<package>/main.py` that the service will skip,
     such as a login check.
@@ -2670,6 +2721,8 @@ def extract(
         write_extraction,
     )
 
+    if app_module is not None:
+        _validate_app_module(app_module)
     rt = _bootstrap_or_exit(inspection=True)
     known = {m.name for m in rt.modules}
     if module not in known:
@@ -2727,10 +2780,16 @@ def extract(
 
     notes = blockers if (blockers and force) else []
     try:
-        if main := _find_app(cfg.package):
+        candidates = (
+            [app_module] if app_module else [f"{m}:app" for m in _app_candidates(cfg.package)]
+        )
+        if candidates:
             # Discovery and the running app may register the same handler.
             # Require the larger count for each binding, without double counting.
-            expected_listeners |= app_listener_inventory(cfg.package, target.package, main)
+            source_listeners, app_module = app_listener_inventory(
+                cfg.package, target.package, candidates, explicit=app_module is not None
+            )
+            expected_listeners |= source_listeners
         written = write_extraction(
             cfg=cfg,
             module=module,
@@ -2745,7 +2804,7 @@ def extract(
     typer.echo(f"extracted {module!r} to {output} ({len(written)} file(s)):")
     for name in written:
         typer.echo(f"  {name}")
-    _warn_about_app(cfg.package, module)
+    _warn_about_app(cfg.package, module, target=app_module)
 
 
 # ---------------------------------------------------------------------------
@@ -3533,9 +3592,8 @@ def outbox_status(
 ) -> None:
     """Show outbox counts: incomplete, completed, dead-lettered, no listener.
 
-    The last one is the part of the incomplete publications whose listener no
-    module registers as it is imported (renamed or removed), per listener: a
-    process-per-module worker never delivers, charges or dead-letters them. It
+    The last count includes listeners missing at import and former ids that
+    module workers cannot safely resolve. These rows stay pending. The count
     needs the built-in store and auto_discover on. The command never runs the
     app's lifespan, so a listener registered there is counted too, although
     the app delivers its rows.
@@ -3543,10 +3601,7 @@ def outbox_status(
     _bootstrap_or_exit()
     _require_outbox_store()
 
-    async def counts() -> tuple[dict[str, int], dict[str, int] | None]:
-        return await outbox.status(), await outbox.unknown_listeners()
-
-    totals, unknown = _run_outbox_command(counts())
+    totals, unknown = _run_outbox_command(outbox._status_with_listeners())
     if as_json:
         _echo_json({**totals, "no_listener": unknown})
         return
@@ -3558,7 +3613,10 @@ def outbox_status(
     typer.echo(f"no listener:   {sum(unknown.values())}")
     for listener_id, count in sorted(unknown.items()):
         typer.echo(f"  {listener_id}: {count}")
-    if unknown:
+    aliases = outbox._unresolved_aliases(unknown)
+    for advice in aliases:
+        typer.echo(advice)
+    if len(unknown) > len(aliases):
         typer.echo(
             "No module registers these listeners as it is imported. One registered "
             "later, such as in the app's lifespan, is listed too: check that no running "

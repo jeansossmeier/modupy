@@ -264,6 +264,7 @@ extracted 'payments' to payments-service (8 file(s)):
 - No login check or middleware the module needs sits in `main.py`, which is not copied. `extract` warns about those it finds: `WARNING:  myapp.main:app sets up what no worker runs: ...`. Put them on the module's own `router`.
 - A plugin your application registers itself under `[project.entry-points."modulith"]` is not copied; `extract` warns and lists it. Add its distribution to the service's dependencies, or its event routing and tracing are gone there.
 - The module's third-party dependencies are installed where you run `extract`: it imports the extracted copy to check it.
+- For a custom source entry point, pass `--app myapp.server:create_app`. Extraction compares the app's listeners to the staged worker's registrations without starting the app lifespan.
 - `--output` (default `<module>-service`) does not exist or is empty, and is outside the package.
 
 **What it writes**
@@ -283,6 +284,7 @@ extracted 'payments' to payments-service (8 file(s)):
 | the module has boundary violations | `error: extraction blocked:` then each violation | overrides |
 | the module imports another module | `imports declared module(s): orders (...)` | overrides only an import inside a function |
 | the module shares a table with another module | `shares table(s) with another module:` | overrides |
+| the standalone worker loses a listener | `missing listener registration(s)` | never |
 | the extracted copy does not import, or loads code from the source tree outside the service | `the extracted service cannot import myapp.payments:` | never |
 | unknown module | `error: unknown module 'billing'. Available modules:` | never |
 | `--output` exists and is not empty, is a symlink, or is inside the package | `--output ... already exists and is not empty`, `is a symlink` or `is inside source package` | never |

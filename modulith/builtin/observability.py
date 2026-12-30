@@ -102,6 +102,7 @@ except ImportError:
 _publish_span: ContextVar[Any] = ContextVar("_modulith_publish_span", default=None)
 _publish_start: ContextVar[float] = ContextVar("_modulith_publish_start", default=0.0)
 _dispatch_span: ContextVar[Any] = ContextVar("_modulith_dispatch_span", default=None)
+_from_publish: ContextVar[bool] = ContextVar("_modulith_dispatch_from_publish", default=True)
 # Token of the OTel context that makes the dispatch span current while the
 # listener runs, so a span the listener starts is a child of it.
 _dispatch_token: ContextVar[Token[Any] | None] = ContextVar(
@@ -135,11 +136,12 @@ class _ListenerOutcome:
 
 
 @contextlib.contextmanager
-def _dispatch_scope() -> Iterator[_ListenerOutcome]:
+def _dispatch_scope(*, from_publish: bool) -> Iterator[_ListenerOutcome]:
     """Keep skipped dispatch or completion hooks from touching the caller's span."""
     outcome = _ListenerOutcome()
     span = _dispatch_span.set(None)
     token = _dispatch_token.set(None)
+    source = _from_publish.set(from_publish)
     try:
         yield outcome
     finally:
@@ -151,6 +153,7 @@ def _dispatch_scope() -> Iterator[_ListenerOutcome]:
             # The exception's traceback reaches the dispatch frame, which
             # holds this outcome and the event until we break the cycle.
             outcome.exception = None
+            _from_publish.reset(source)
             _dispatch_token.reset(token)
             _dispatch_span.reset(span)
 
@@ -245,15 +248,15 @@ def modulith_on_listener_dispatch(
 ) -> None:
     """Start a span for one listener invocation, parented to the publish span.
 
-    An outbox row's stored ``trace_context`` names the publish span that created
-    it, which is the only link left after commit or on a retry; without one, the
-    live publish span of this context is the parent. The span is made current
+    Only a direct publish can use the live publish span. A broker or outbox
+    delivery without a usable carrier starts a new trace, even when a listener
+    triggered the delivery in its own context. The span is made current
     until ``modulith_on_listener_complete``, so a span the listener starts is
     its child.
     """
     if not _OTEL_AVAILABLE:
         return
-    if publication.trace_context is not None:
+    if not _from_publish.get() or publication.trace_context is not None:
         context = _extract_context(publication.trace_context)
     else:
         parent = _publish_span.get()
@@ -353,12 +356,15 @@ def trace_headers(carrier: Any) -> dict[str, str]:
 
 
 def _extract_context(carrier: Any) -> Any:
-    """The OTel context a stored carrier names; None when it names nothing usable."""
+    """A remote parent or an explicit root. None would inherit the current span."""
+    root = otel_context.Context()
+    if carrier is None:
+        return root
     try:
-        return _propagator.extract(carrier)
+        return _propagator.extract(carrier, context=root)
     except Exception:
         logger.debug("unusable stored trace context", exc_info=True)
-        return None
+        return root
 
 
 def _event_type(event: Any) -> str:

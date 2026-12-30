@@ -209,11 +209,12 @@ def _make_consumer(
     *,
     targets: list[str],
     reclaim_min_idle_ms: int = 0,
+    serializer: JsonEventSerializer | None = None,
 ) -> BrokerConsumer:
     return BrokerConsumer(
         broker=broker,
         bus=bus,
-        serializer=JsonEventSerializer(),
+        serializer=serializer if serializer is not None else JsonEventSerializer(),
         consumer_name="orders:1",
         group="modulith-orders",
         targets=targets,

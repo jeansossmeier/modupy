@@ -408,6 +408,14 @@ def _key_text(key: Any) -> str:
     return wire if isinstance(wire, str) else json.dumps(wire)
 
 
+def _check_enum_key(key: Any, decoded: Any) -> None:
+    if isinstance(key, Enum) and isinstance(decoded, Enum) and decoded is not key:
+        raise _Refused(
+            f"dict key {_quoted(key)} would be read as {_quoted(decoded)}. "
+            "Use distinct JSON keys for enum members"
+        )
+
+
 def _json_keys(wire: dict[Any, Any], source: dict[Any, Any]) -> dict[Any, Any]:
     """``wire``, made from ``source``, with keys that JSON can sort and tell apart.
 
@@ -460,6 +468,78 @@ def _tag_words(tag: str) -> list[str]:
     """
     notation = {"None", "NoneType", "typing.Optional", "typing.Union"}
     return sorted(word for word in re.findall(r"[^\s\[\],|]+", tag) if word not in notation)
+
+
+_TAG_PARTS = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[^\[\],|'"]+|.""")
+
+
+class _Tag(typing.NamedTuple):
+    name: str
+    args: tuple[_Tag, ...] = ()
+    nullable: bool = False
+
+    def accepts(self, old: _Tag) -> bool:
+        """An old argument may have gained None, but cannot move or lose it."""
+        return (
+            self.name == old.name
+            and (self.nullable or not old.nullable)
+            and len(self.args) == len(old.args)
+            and all(now.accepts(then) for now, then in zip(self.args, old.args, strict=True))
+        )
+
+
+def _tag_union(members: list[_Tag]) -> _Tag:
+    if len(members) == 1:
+        return members[0]
+    choices = tuple(sorted(m for m in members if m.name != "None"))
+    if len(choices) == 1:
+        return choices[0]._replace(nullable=True)
+    return _Tag("typing.Union", choices, len(choices) < len(members))
+
+
+def _tag_structure(tag: str) -> _Tag | None:
+    """Normalize nested unions, keeping generic arguments in their original positions.
+
+    Tags are stored text. Read only brackets and separators outside quoted literals,
+    without resolving any names or evaluating an expression.
+    """
+    stack: list[tuple[str, list[_Tag], list[_Tag]]] = []
+    args: list[_Tag] = []
+    members: list[_Tag] = []
+    name = ""
+    nested = None
+    for part in _TAG_PARTS.finditer(tag + ","):
+        token = part[0].strip()
+        if token == "[":
+            if nested is not None or len(stack) >= _MAX_NESTING:
+                return None
+            stack.append((name, args, members))
+            name, args, members = "", [], []
+        elif token in ("|", ",", "]"):
+            if not name and nested is None:
+                return None
+            members.append(nested or _Tag("None" if name == "NoneType" else name))
+            name, nested = "", None
+            if token == "|":
+                continue
+            args.append(_tag_union(members))
+            members = []
+            if token == "]":
+                if not stack:
+                    return None
+                inner = args
+                outer, args, members = stack.pop()
+                if outer == "typing.Optional":
+                    inner.append(_Tag("None"))
+                if outer in ("typing.Union", "typing.Optional"):
+                    nested = _tag_union(inner)
+                else:
+                    nested = _Tag(outer, tuple(inner))
+        elif token:
+            if nested is not None:
+                return None
+            name += token
+    return args[0] if not stack and len(args) == 1 else None
 
 
 def _is_tagged(wire: Any) -> bool:
@@ -950,6 +1030,8 @@ class _Writer:
         self.tags = True
         self.late = False
         self.muted = False
+        self.alternatives = False  # the reader may pick a different enclosing member
+        self.check_keys = False
         self.trail: list[Any] = []
         self.unsure = False
         self.held: dict[int, Any] = {}  # what a shape that may refuse its value was given
@@ -1104,6 +1186,8 @@ class _Reader:
         self.culprit: tuple[_Shape, Any] | None = None
         self.stored_as: str | None = None
         self.kept: dict[int, tuple[Any, _Shape, str]] = {}
+        # Only on a writer's read-back, by the identity of the decoded mapping.
+        self.keys: dict[int, dict[str, Any]] | None = None
         self.strict = False
         self.dry = False
         # Each member's dry reading of a list or dict, by the ids of both and ``strict``,
@@ -1198,6 +1282,9 @@ class _Reader:
 
     def keep(self, wire: Any, shape: _Shape, exc: Exception) -> Any:
         if not self.dry:
+            if self.keys is not None and isinstance(exc, _MergedKeys):
+                # Stored rows can fall back to JSON, but do not publish a new one.
+                raise exc
             self.kept[id(wire)] = wire, shape, self.reason(exc)
         self.forget()
         return wire
@@ -1747,15 +1834,19 @@ class _ChoiceShape(_Shape):
         found = []
         for choice in self.choices:
             try:
-                found.append((_to_jsonable(getattr(choice, "value", choice)), choice))
+                wire = _to_jsonable(getattr(choice, "value", choice))
+                if type(wire) is dict or type(wire) is list:
+                    # JSON also turns numeric keys into text in nested dictionaries.
+                    wire = json.loads(_dumps(wire))
+                found.append((wire, choice))
             except _Refused:
                 continue
         return found
 
     @cached_property
     def values(self) -> dict[str, Any]:
-        """The choices by the repr of what each travels as."""
-        return {repr(wire): choice for wire, choice in reversed(self.sent)}
+        """The choices by their JSON, independent of dictionary insertion order."""
+        return {_dumps(wire): choice for wire, choice in reversed(self.sent)}
 
     @cached_property
     def keys(self) -> dict[str, Any]:
@@ -1783,7 +1874,7 @@ class _LiteralShape(_ChoiceShape):
             return self._untagged(wire, r)
         if id(type(wire)) not in self.forms:
             return wire
-        return self.values.get(repr(wire), wire)
+        return self.values.get(_dumps(wire), wire)
 
     def read_key(self, text: str, r: _Reader) -> Any:
         return self.keys.get(text, text)
@@ -1847,9 +1938,11 @@ class _EnumShape(_ChoiceShape):
                 except ValueError:
                     pass
             # A member value JSON lacks (a tuple, a Decimal) is stored in its JSON form.
-            if id(type(wire)) not in self.forms or repr(wire) not in self.values:
-                raise
-            return self.values[repr(wire)]
+            if id(type(wire)) in self.forms:
+                key = _dumps(wire)
+                if key in self.values:
+                    return self.values[key]
+            raise
 
     @cached_property
     def ambiguous_keys(self) -> abc.Mapping[str, Enum]:
@@ -2145,6 +2238,11 @@ class _DictShape(_ContainerShape):
                 raise
             if w.muted:
                 continue
+            if w.alternatives:
+                # Check all keys with the member the reader actually chooses.
+                # Even one key read speculatively could suggest a false merge.
+                w.check_keys = w.unsure = True
+                continue
             try:
                 decoded = shape.read_key(text, r)
             except RecursionError:
@@ -2152,11 +2250,7 @@ class _DictShape(_ContainerShape):
             except Exception:
                 w.unreadable(key, shape)
                 continue
-            if isinstance(key, Enum) and isinstance(decoded, Enum) and decoded is not key:
-                raise _Refused(
-                    f"dict key {_quoted(key)} would be read as {_quoted(decoded)}. "
-                    "Use distinct JSON keys for enum members"
-                )
+            _check_enum_key(key, decoded)
             arrived[key] = decoded
             if type(decoded) is not type(key) or (
                 w.late and type(key) is not str and shape.fits(text, w.fitted)
@@ -2217,7 +2311,10 @@ class _DictShape(_ContainerShape):
                     f"dict keys {_quoted(first)} and {_quoted(second)} both decode as "
                     f"{_quoted(one)} under {key}; refusing to drop one entry"
                 )
-            return entries if self.build is dict else self.build(entries)
+            result = entries if self.build is dict else self.build(entries)
+            if r.keys is not None and not r.dry and not texts:
+                r.keys[id(result)] = dict(zip(wire, entries, strict=True))
+            return result
         except Exception as exc:
             if reading is key:
                 r.at("keys()", key, text)
@@ -2652,30 +2749,37 @@ class _UnionShape(_Shape):
         while True:
             member = union.pick(value, w.fitted)
             shape = member.real
-            if w.tags or union._must_name(member, value):
-                if shape.serial in seen:
-                    raise _reaches_itself(member.hint)
-                if len(union.tags[member.tag]) > 1 and not shape.fits(value, w.fitted):
-                    w.doubt(shape)  # a reader looks for the one that its items fit
-                nested = value is not None or isinstance(shape, _UnionShape)
-                wire = shape.write(value, w) if nested else None
-                if (
-                    isinstance(shape, _DictShape)
-                    and not w.muted
-                    and shape.owns_tag(wire)
-                    and member.tag == shape.tag
-                ):
-                    return wire  # the dict already supplied this union's envelope
-                return {_UNION_TAG: member.tag, "value": wire}
-            if not isinstance(shape, _UnionShape):
-                break
             if shape.serial in seen:
                 raise _reaches_itself(member.hint)
+            tagged = w.tags or union._must_name(member, value)
+            if tagged or not isinstance(shape, _UnionShape):
+                break
             seen.append(shape.serial)
             union = shape
-        if not self._is_certain(shape) or shape.exact not in (0, id(type(value))):
-            w.doubt(self)
-        return shape.write(value, w)
+        if tagged:
+            competing = len(union.tags[member.tag]) > 1
+            if competing and not shape.fits(value, w.fitted):
+                w.doubt(shape)  # a reader looks for the one that its items fit
+        else:
+            competing = not self._is_certain(shape)
+            if competing or shape.exact not in (0, id(type(value))):
+                w.doubt(self)
+        outer, w.alternatives = w.alternatives, w.alternatives or competing
+        try:
+            if not tagged:
+                return shape.write(value, w)
+            nested = value is not None or isinstance(shape, _UnionShape)
+            wire = shape.write(value, w) if nested else None
+        finally:
+            w.alternatives = outer
+        if (
+            isinstance(shape, _DictShape)
+            and not w.muted
+            and shape.owns_tag(wire)
+            and member.tag == shape.tag
+        ):
+            return wire  # the dict already supplied this union's envelope
+        return {_UNION_TAG: member.tag, "value": wire}
 
     def _must_name(self, member: _Shape, value: Any) -> bool:
         """Whether ``value`` carries the tag of its ``member`` in an abstract collection
@@ -2750,7 +2854,7 @@ class _UnionShape(_Shape):
                         r.culprit = shape, wire
                     # 0.13.2 tagged a ``Literal``'s value with another member
                     for leaf in self.leaves if type(wire) is str else ():
-                        if isinstance(leaf, _LiteralShape) and repr(wire) in leaf.values:
+                        if isinstance(leaf, _LiteralShape) and _dumps(wire) in leaf.values:
                             r.forget()
                             return leaf.read(wire, r)
                     raise
@@ -2811,12 +2915,21 @@ class _UnionShape(_Shape):
             tried.clear()  # the raised error's traceback holds this frame
 
     def _spelled(self, tag: str) -> list[_Shape] | None:
-        """The member whose tag another Python version spells as ``tag``."""
+        """Prefer another spelling of the same tag, then a unique nullable widening."""
         if "[" not in tag and "|" not in tag:
             return None
-        words = _tag_words(tag)
-        alike = [m for m in self.args if _tag_words(m.tag) == words]
-        return alike if len(alike) == 1 else None
+        form = _tag_structure(tag)
+        if form is None:
+            return None
+        forms = {name: _tag_structure(name) for name in self.tags}
+        alike = [name for name, current in forms.items() if current == form]
+        if not alike:
+            alike = [
+                name
+                for name, current in forms.items()
+                if current is not None and current.accepts(form)
+            ]
+        return self.tags[alike[0]] if len(alike) == 1 else None
 
     def _owner(self, tag: str, r: _Reader) -> _Shape:
         """The member with an imported subclass that ``tag`` names, else the only dataclass."""
@@ -2919,16 +3032,28 @@ class _Comparison:
 
     def _entries(self, sent: dict[Any, Any], got: dict[Any, Any], shape: _Shape) -> None:
         key_shape = shape.key if isinstance(shape, _DictShape) else _PLAIN
+        keys = None
+        if self.reader.keys is not None:
+            keys = self.reader.keys.get(id(got))
+            if keys is None:
+                # A constructor can copy a decoded dict. Lookup by equality
+                # alone cannot distinguish IntEnum or StrEnum members.
+                keys = {_key_text(each): each for each in got}
         for key, value in sent.items():
             arrived = key
             if type(key) is not str or key not in got:
                 text = _key_text(key)
-                try:
-                    arrived = key_shape.read_key(text, _Reader())
-                except Exception:
-                    arrived = text
+                if keys is not None:
+                    arrived = keys.get(text, text)
+                else:
+                    try:
+                        arrived = key_shape.read_key(text, _Reader())
+                    except Exception:
+                        arrived = text
                 if arrived not in got:  # another member of a union read the dict
                     arrived = next((each for each in got if _key_text(each) == text), text)
+                if keys is not None:
+                    _check_enum_key(key, arrived)
                 self._step("keys()", key, arrived, key_shape)
             if arrived in got:
                 step = key if shape.kind == "typeddict" else (key,)
@@ -3324,10 +3449,14 @@ class JsonEventSerializer:
         """Refuse an event that a consumer could not rebuild, and log what it gets changed."""
         raw = json.loads(data)
         reader = _Reader()
+        if writer.check_keys:
+            reader.keys = {}
         try:
             rebuilt = reader.event(type(event), raw)
         except RecursionError:
             raise
+        except _MergedKeys as exc:
+            raise TypeError(f"cannot JSON-serialize {event_type}{reader.where()}: {exc}") from exc
         except Exception as exc:
             # the innermost value that was in doubt, else what the error comes from
             shape = reader.culprit[0] if reader.culprit is not None else _PLAIN
@@ -3353,7 +3482,12 @@ class JsonEventSerializer:
                 f"cannot JSON-serialize {event_type}{reader.where(inner)}: {why}"
             ) from exc
         if writer.unsure or reader.kept:
-            _Comparison(event_type, reader).event(event, rebuilt)
+            comparison = _Comparison(event_type, reader)
+            try:
+                comparison.event(event, rebuilt)
+            except _Refused as exc:
+                where = _path(comparison.steps)
+                raise TypeError(f"cannot JSON-serialize {event_type}{where}: {exc}") from None
         if writer.rebuilds:
             _warn_of_recomputed(event_type, event, rebuilt, raw)
 

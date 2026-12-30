@@ -332,13 +332,15 @@ def test_an_event_that_is_not_delivered_fails_the_test(suite) -> None:
         from modulith.testing import eventually
 
 
-        async def test_shipped(modulith_database):
+        async def test_shipped(modulith_database, caplog):
             from shop.orders import place_order, shipped
 
             def is_shipped():
                 assert shipped == ["a"], "the order was not shipped"
 
             await place_order("a")
+            # Let the delivery fail before timing the assertion about its outcome.
+            await eventually(lambda: "shop.orders.ship failed" in caplog.text, seconds=20)
             await eventually(is_shipped, seconds=1)
         """,
         files={

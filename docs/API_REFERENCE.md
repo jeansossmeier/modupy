@@ -195,14 +195,17 @@ own separate pool for that dispatch's thread work. A custom default executor
 or another level of nesting can exhaust the available workers. In these
 cases an unbounded nested wait raises RuntimeError.
 
+On the framework's loops, the managed default executors copy ContextVars,
+including a bound transaction, even for ``run_in_executor(None, ...)``.
+Use ``asyncio.to_thread`` for portable propagation on other loops or custom
+executors. Avoid using the same session concurrently from multiple workers.
+
 The timeout protects against listener deadlocks. None disables it.
 Default of 30s matches typical HTTP timeouts; pass ``timeout`` per call
 to change it (no configuration key sets it).
-On timeout, the submitted dispatch is cancelled (best-effort: the
-cancellation lands at the coroutine's next await point, so a sync
-listener already blocking inside an executor thread still runs to
-completion there, but the abandoned dispatch does not accumulate on
-the shared persistent loop).
+The budget includes server handoff and loop startup. A publish still
+queued at expiry will never start. Cancellation after dispatch starts
+is best-effort and cannot undo writes or stop a running sync listener.
 
 The first call also bootstraps modulith, lazily, as the first
 ``publish()`` does. The bootstrap runs on the calling thread, before the
@@ -830,7 +833,7 @@ Constructing a configured plugin manager — most applications never need this.
 ### `create_plugin_manager`
 
 ```python
-def create_plugin_manager(*, extra_plugins: list[Any] | tuple[Any, ...] = (), disable: list[str] | tuple[str, ...] = (), load_entrypoints: bool = True, load_builtins: bool = True) -> pluggy.PluginManager:
+def create_plugin_manager(*, extra_plugins: list[Any] | tuple[Any, ...] = (), disable: list[str] | tuple[str, ...] = (), load_entrypoints: bool = True, load_builtins: bool = True) -> _PluginManager:
 ```
 
 Construct a configured PluginManager for a modulith application.

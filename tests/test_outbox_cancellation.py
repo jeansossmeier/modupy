@@ -55,6 +55,7 @@ async def test_a_listener_cancelling_its_own_task_does_not_stop_retries(
 ) -> None:
     _, store = database
     calls: list[int] = []
+    second_started = asyncio.Event()
 
     async def deliver(parcel: Parcel) -> None:
         calls.append(parcel.number)
@@ -64,6 +65,8 @@ async def test_a_listener_cancelling_its_own_task_does_not_stop_retries(
             task.cancel("cancelled by listener")
             if yield_after_cancel:
                 await asyncio.sleep(0)
+        else:
+            second_started.set()
 
     assert _runtime.event_bus is not None
     _runtime.event_bus.register(Parcel, deliver)
@@ -75,9 +78,9 @@ async def test_a_listener_cancelling_its_own_task_does_not_stop_retries(
     outbox.start()
     sweep = outbox._retry_task
     assert sweep is not None
-    async with asyncio.timeout(5):
-        while len(calls) < 2 and not sweep.done():
-            await asyncio.sleep(0.01)
+    # Starting the sweep includes two real database claims. Wait for the
+    # listener itself, with the same watchdog as the after-commit tests.
+    await asyncio.wait_for(second_started.wait(), timeout=30)
     assert not sweep.done()
     await outbox.shutdown()
     assert calls == [1, 2]
@@ -164,7 +167,8 @@ async def test_shutdown_reports_a_pending_delivery_until_its_loop_can_run_again(
             async with outbox.transaction(async_sessionmaker(engine)):
                 await outbox.persist(Parcel(1))
             [task] = store._inflight
-        await asyncio.wait_for(started.wait(), timeout=5)
+        # Wait for database admission before measuring the stalled-loop shutdown.
+        await asyncio.wait_for(started.wait(), timeout=30)
         return task
 
     owner = asyncio.new_event_loop()

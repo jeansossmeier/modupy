@@ -418,7 +418,12 @@ def _find_cross_module_imports(
                 continue
             site = record.import_line or record.line, record.module_alias
             if record.via is not None and module(record.via) == target:
-                group = bindings.get((record.via, *site)) or by_module.get(record.via)
+                # The reached submodule might be explicitly imported only in
+                # another function. Prefer the import this use actually reads.
+                origin = record.import_target
+                if origin is None or module(origin) != target:
+                    origin = record.via
+                group = bindings.get((origin, *site)) or by_module.get(record.via)
                 if group is None:
                     continue
                 group.uses.append(record)

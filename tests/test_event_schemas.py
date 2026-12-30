@@ -1712,6 +1712,43 @@ def test_doctor_works_in_a_directory_it_cannot_write_to(shop, tmp_path: Path) ->
     assert sorted(path.name for path in tmp_path.iterdir()) == before
 
 
+@pytest.mark.parametrize("suppress", ["none", "ignore", "baseline"])
+def test_schema_advice_accounts_for_breaks_in_other_events(shop, suppress) -> None:
+    shop.record(_placed("order_id: str\n"))
+    original = RECORD.read_bytes()
+    changed = _placed("order_id: int\n")
+    if suppress == "ignore":
+        changed = changed.replace(
+            "class Placed:", "class Placed:  # modulith: ignore[event-schema]"
+        )
+    if suppress == "baseline":
+        shop.release(changed)
+        assert shop.run("verify", "--update-baseline").exit_code == 0
+    shop.release(changed + _dataclass("Shipped", "order_id: int\n", "@event\n"))
+
+    options = ["--mode=ratchet"] if suppress == "baseline" else []
+    result = shop.run("verify", *options)
+    assert result.exit_code == (1 if suppress == "none" else 0), result.output
+    output = " ".join(result.stdout.split())
+    assert "Shipped is not in the record yet" in output
+    assert "record includes breaking changes" in output
+    assert "--update-schemas" not in output
+    assert shop.run("events", "--migrate-schemas").exit_code == 1
+    assert RECORD.read_bytes() == original
+
+
+def test_schema_advice_checks_uncertain_history_before_recording_a_new_event(shop) -> None:
+    shop.release(_placed("order_id: str\n") + _dataclass("Shipped", "id: int\n", "@event\n"))
+    old = {"version": 2, "events": {PLACED: {"order_id": {"type": "str"}}}}
+    RECORD.write_text(json.dumps(old), encoding="utf-8")
+
+    result = shop.run("verify")
+    assert result.exit_code == 0, result.output
+    assert "Shipped is not in the record yet" in " ".join(result.stdout.split())
+    assert "--migrate-schemas" in result.stdout
+    assert "--update-schemas" not in result.stdout
+
+
 def test_a_change_can_be_accepted_where_the_event_is(shop) -> None:
     shop.record(_placed("order_id: str\n"))
     changed = _placed("order_id: str\ncurrency: str\n")

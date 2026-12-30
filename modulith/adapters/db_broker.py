@@ -150,6 +150,7 @@ import random
 import re
 import socket
 import threading
+import time
 import traceback
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
@@ -189,6 +190,7 @@ from ..config import (
 from ._consumer_protocol import (
     RECLAIMED_MID_DISPATCH,
     ClaimBatch,
+    RenewalCount,
     log_charged_reclaim,
     log_dead_letter,
 )
@@ -3005,12 +3007,28 @@ class DatabaseBroker:
                     retry_in_s=retry_in_s,
                 )
 
+        async def return_claims(rows: list[dict[str, Any]]) -> None:
+            if not rows:
+                return
+            try:
+                await self.release_claims([row["id"] for row in rows], consumer_name=consumer_name)
+            except Exception:
+                logger.warning(
+                    "could not release %d rows from a cancelled claim; "
+                    "another consumer can reclaim them when their leases expire",
+                    len(rows),
+                    exc_info=True,
+                )
+
         loop = asyncio.get_running_loop()
         started_at = loop.time()
         limit = max(self._call_timeout_s, reclaim_stale_seconds)
         try:
-            rows = await self._write_claim(
-                op, log_charges, consumer_name, limit * self._claim_patience
+            rows = await self._write_lease(
+                op,
+                timeout_s=limit * self._claim_patience,
+                on_commit=log_charges,
+                on_cancel=return_claims,
             )
         except TimeoutError:
             self._claim_patience = min(self._claim_patience * 2, _CLAIM_TIMEOUT_FACTOR)
@@ -3019,53 +3037,44 @@ class DatabaseBroker:
             self._claim_patience = 1.0
         return rows
 
-    async def _write_claim(
+    async def _write_lease(
         self,
-        operation: Callable[[Any], Awaitable[list[dict[str, Any]]]],
-        on_commit: Callable[[], None],
-        consumer_name: str,
+        operation: Callable[[Any], Awaitable[_R]],
+        *,
         timeout_s: float,
-    ) -> list[dict[str, Any]]:
-        """Let a submitted commit finish, then return claims the caller never received."""
+        on_commit: Callable[[], None] | None = None,
+        on_cancel: Callable[[_R], Coroutine[Any, Any, None]] | None = None,
+    ) -> _R:
+        """Let a claim or renewal settle before its caller reconciles cancellation."""
         from sqlalchemy.pool import StaticPool
 
         protected = False
 
-        async def tracked(conn: Any) -> list[dict[str, Any]]:
+        async def tracked(conn: Any) -> _R:
             nonlocal protected
             # Cancelling a statement invalidates the connection. On an injected
             # SQLite StaticPool that connection can hold the entire database.
             protected = self._is_sqlite and isinstance(
                 getattr(self._engine, "pool", None), StaticPool
             )
-            rows = await operation(conn)
+            result = await operation(conn)
             protected = True
-            return rows
+            return result
 
-        async def write() -> list[dict[str, Any]]:
+        async def write() -> _R:
             # Keep the server deadline on the transaction, even during shutdown.
             async with self._answer_within(timeout_s):
-                rows: list[dict[str, Any]] = await self._write(tracked, on_commit=on_commit)
-                return rows
+                result: _R = await self._write(tracked, on_commit=on_commit)
+                return result
 
-        claim = asyncio.create_task(write())
-        cancelled = await _wait_for_store_task(claim, can_cancel=lambda: not protected)
+        task = asyncio.create_task(write())
+        cancelled = await _wait_for_store_task(task, can_cancel=lambda: not protected)
         if cancelled is None:
-            return claim.result()
-        if not claim.cancelled() and claim.exception() is None and (rows := claim.result()):
-            release = asyncio.create_task(
-                self.release_claims([row["id"] for row in rows], consumer_name=consumer_name)
-            )
+            return task.result()
+        if not task.cancelled() and task.exception() is None and on_cancel is not None:
+            release = asyncio.create_task(on_cancel(task.result()))
             await _wait_for_store_task(release)
-            try:
-                release.result()
-            except Exception:
-                logger.warning(
-                    "could not release %d rows from a cancelled claim; "
-                    "another consumer can reclaim them when their leases expire",
-                    len(rows),
-                    exc_info=True,
-                )
+            release.result()
         raise cancelled
 
     @_on_owning_loop
@@ -3119,16 +3128,19 @@ class DatabaseBroker:
                 values["claimed_at"] = func.clock_timestamp()
             elif dialect in _MYSQL_FAMILY_DIALECTS:
                 values["claimed_at"] = text("UTC_TIMESTAMP(6)")
+            elif dialect == "sqlite":
+                # SQLite supplies milliseconds. Pad to SQLAlchemy's six
+                # fractional digits so stale cutoffs still compare as text.
+                values["claimed_at"] = text("strftime('%Y-%m-%d %H:%M:%f000', 'now')")
             else:
                 values["claimed_at"] = await self._now(conn)
             if start_dispatch:
                 values["dispatch_started"] = True
+            stamped_at = time.monotonic()
             result = await conn.execute(update(message).where(*owned).values(**values))
-            return int(result.rowcount or 0)
+            return RenewalCount(result.rowcount or 0, stamped_at)
 
-        async with self._answer_within(self._call_timeout_s):
-            count: int = await self._write(op)
-        return count
+        return await self._write_lease(op, timeout_s=self._call_timeout_s)
 
     @_on_owning_loop
     async def release_claims(self, row_ids: list[str], *, consumer_name: str) -> int:

@@ -49,10 +49,10 @@ from __future__ import annotations
 
 import ast
 import functools
+import importlib
 import inspect
 import json
 import logging
-import math
 import os
 import sys
 import textwrap
@@ -63,6 +63,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
+    from .builtin._source import SourceFile
     from .config import Configuration
     from .runtime import Runtime
 
@@ -145,6 +146,25 @@ class _Served(NamedTuple):
         return f"{self.method} {self.path}".strip()
 
 
+def _unwrap_app(app: Any, wrappers: list[str] | None = None) -> Any:
+    """Find the wrapped Starlette app or router without walking its HTTP routes."""
+    from starlette.applications import Starlette
+    from starlette.routing import Router
+
+    seen: set[int] = set()
+    while not isinstance(app, Starlette | Router):
+        if id(app) in seen:
+            return None
+        seen.add(id(app))
+        inner = getattr(app, "app", None)
+        if inner is None:
+            return None
+        if wrappers is not None:
+            wrappers.append(_named(type(app)))
+        app = inner
+    return app
+
+
 @dataclass
 class _Surface:
     """What an ASGI app serves and sets up, the apps mounted inside it included."""
@@ -157,12 +177,9 @@ class _Surface:
         """Survey ``app``, looking through ASGI middleware that keeps the app it
         wraps as ``.app``; False when there is no Starlette app or router inside."""
         from starlette.applications import Starlette
-        from starlette.routing import Router
 
-        while not isinstance(app, Starlette | Router) and hasattr(app, "app"):
-            self.wrappers.append(_named(type(app)))
-            app = app.app
-        if not isinstance(app, Starlette | Router):
+        app = _unwrap_app(app, self.wrappers)
+        if app is None:
             return False
         docs: set[str | None] = set()
         if isinstance(app, Starlette):
@@ -207,16 +224,45 @@ class _Surface:
 def _load_app(app_module: str) -> Any:
     """The object ``app_module`` names, or what it returns when it is a factory,
     which uvicorn also calls when it serves the same target in one process."""
-    from starlette.applications import Starlette
     from uvicorn.importer import import_from_string
 
-    app = import_from_string(app_module)
-    if callable(app) and not isinstance(app, Starlette):
-        try:
-            return app()
-        except TypeError:  # an ASGI application, called without its arguments
-            pass
-    return app
+    return _resolve_factory(import_from_string(app_module))
+
+
+def _is_cli(app: Any) -> bool:
+    return any(cls.__module__.partition(".")[0] in ("typer", "click") for cls in type(app).__mro__)
+
+
+def _resolve_factory(app: Any) -> Any:
+    """Recognize wrapped zero-argument factories without dispatching a CLI."""
+    function = app.func if isinstance(app, functools.partial) else app
+    try:
+        # Inspect the wrapped function, but bind and call the actual entry point
+        # so partial arguments and decorators such as functools.cache still apply.
+        wrapped = inspect.unwrap(function, stop=_is_cli)
+        if not (inspect.isfunction(wrapped) or inspect.ismethod(wrapped)):
+            return app
+        if inspect.iscoroutinefunction(function) or inspect.iscoroutinefunction(wrapped):
+            return app
+        inspect.signature(app).bind()
+    except (TypeError, ValueError):  # an ASGI function needs scope, receive and send
+        return app
+    return app()
+
+
+def source_app(targets: list[str], *, explicit: bool) -> tuple[str, Any]:
+    """Select the source app in the inspection child, never in the CLI process."""
+    for target in targets:
+        if explicit:
+            app = _load_app(target)
+        else:
+            module = importlib.import_module(target.partition(":")[0])
+            app = _resolve_factory(getattr(module, "app", None))
+        if callable(app) and not _is_cli(app):
+            return target, app
+        if explicit:
+            raise ValueError(f"{target} is not an ASGI application or factory")
+    return "", None
 
 
 def _origin(obj: Any) -> str:
@@ -241,6 +287,110 @@ def _startup_functions(app: Any) -> list[Any]:
     return found
 
 
+def _startup_nodes(function: Any) -> Iterator[ast.AST]:
+    """The startup body, excluding nested definitions, type-only code and teardown."""
+    try:
+        [definition] = ast.parse(textwrap.dedent(inspect.getsource(function))).body
+    except (OSError, SyntaxError, TypeError, ValueError):
+        return
+    if isinstance(definition, ast.FunctionDef | ast.AsyncFunctionDef):
+        yield from _running_nodes(definition.body)
+
+
+def _running_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
+    """Code run by a startup hook or a module import, up to the first yield."""
+    from .builtin._source import _load_truth, _static_truth, _type_checking_names
+
+    type_checking = {"TYPE_CHECKING"}
+    pending: list[ast.AST] = list(reversed(body))
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+            continue
+        if isinstance(node, ast.Yield | ast.YieldFrom):
+            break
+        yield node
+        if isinstance(node, ast.ImportFrom):
+            type_checking.update(_type_checking_names(node))
+        if isinstance(node, ast.If | ast.While):
+            truth = _static_truth(node.test, type_checking)
+            if truth is None:
+                truth = _load_truth(node.test, {})  # __name__ == "__main__"
+            if truth is not None:
+                pending.extend(reversed(node.body if truth else node.orelse))
+                continue
+        pending.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
+def _startup_imports(function: Any) -> Iterator[str]:
+    """Literal startup imports, without entering a lifespan or importing its dependencies."""
+    package = getattr(function, "__globals__", {}).get("__package__") or ""
+    yield from _literal_imports(_startup_nodes(function), package)
+
+
+def _literal_imports(nodes: Iterable[ast.AST], package: str) -> Iterator[str]:
+    from .builtin._source import _import_from_target
+
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            yield from (alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = _import_from_target(node, package)
+            yield base
+            loaded = sys.modules.get(base)
+            for alias in node.names:
+                if loaded is None or alias.name not in vars(loaded):
+                    yield f"{base}.{alias.name}"
+
+
+def _startup_files(app: Any, dotted: str) -> Iterator[SourceFile]:
+    """Follow startup imports through application code without loading any of it."""
+    from ._events import _and_parents
+    from .builtin._source import SourceReader, _parse_source
+
+    reader = SourceReader()
+    application = dotted.rpartition(".")[0] + "."
+    pending = [name for function in _startup_functions(app) for name in _startup_imports(function)]
+    seen: set[str] = set()
+    while pending:
+        # Importing a submodule also runs each not-yet-loaded package initializer.
+        for name in _and_parents(pending.pop()):
+            if not name.startswith(application) or name in sys.modules or name in seen:
+                break
+            seen.add(name)
+            if reader.source_path(name) is None:
+                continue  # a name imported from a module need not be a module itself
+            file = reader.initializer(name)
+            if file.error:
+                continue
+            if name == dotted or name.startswith(f"{dotted}."):
+                yield file
+            nodes = _running_nodes(_parse_source(file.path).body)
+            pending.extend(_literal_imports(nodes, file.package))
+
+
+def startup_listeners(app: Any, dotted: str) -> Iterator[str]:
+    """Bindings in listener files loaded only by this application's startup hooks."""
+    if "starlette.applications" not in sys.modules:
+        return  # listener-only applications need not have Starlette installed
+    from starlette.applications import Starlette
+
+    from ._events import _class, _is_listener
+
+    app = _unwrap_app(app)
+    if not isinstance(app, Starlette):
+        return
+    for file in _startup_files(app, dotted):
+        for definition in filter(_is_listener, file.decorated):
+            if ".<locals>." in definition.qualname:
+                continue  # importing the file does not run nested functions
+            handler = f"{file.module}.{definition.qualname}"
+            if definition.parameter is None:
+                raise ValueError(f"incomplete startup listener inventory for {handler}")
+            event, _ = _class(definition.parameter, file)
+            yield f"{handler} for {event}"
+
+
 def _startup_calls(function: Any, application: set[str]) -> list[str]:
     """What ``function`` calls before its ``yield``, in the order of the source.
 
@@ -251,12 +401,10 @@ def _startup_calls(function: Any, application: set[str]) -> list[str]:
     if _origin(function).partition(".")[0] not in application:
         return [_named(function if hasattr(function, "__qualname__") else type(function))]
     try:
-        [definition] = ast.parse(textwrap.dedent(inspect.getsource(function))).body
-        body: list[ast.stmt] = definition.body  # type: ignore[attr-defined]
         names = {**function.__globals__, **inspect.getclosurevars(function).nonlocals}
-    except (AttributeError, OSError, SyntaxError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError):
         return []  # a lambda or a callable object
-    nodes = [node for statement in body for node in ast.walk(statement)]
+    nodes = list(_startup_nodes(function))
     imported: dict[str, str] = {}
     for node in nodes:
         if isinstance(node, ast.Import):
@@ -264,11 +412,9 @@ def _startup_calls(function: Any, application: set[str]) -> list[str]:
         elif isinstance(node, ast.ImportFrom):
             module = "." * node.level + (node.module or "")
             imported |= {a.asname or a.name: module for a in node.names}
-    yields = [(node.lineno, node.col_offset) for node in nodes if isinstance(node, ast.Yield)]
-    end = min(yields, default=(math.inf, 0))
     calls = []
     for node in nodes:
-        if not isinstance(node, ast.Call) or (node.lineno, node.col_offset) > end:
+        if not isinstance(node, ast.Call):
             continue
         root = node.func
         while isinstance(root, ast.Attribute):
@@ -396,6 +542,16 @@ def _warn_about_app_differences(
                 for function in _startup_functions(app.apps[0])
                 if function not in worker_startup
                 for call in _startup_calls(function, application)
+            ],
+        ),
+        (
+            "imports at startup",
+            [
+                name
+                for function in _startup_functions(app.apps[0])
+                if function not in worker_startup
+                for name in _startup_imports(function)
+                if name.startswith(f"{package}.") and name not in sys.modules
             ],
         ),
         (

@@ -555,11 +555,9 @@ def _check_uses_contracts_module(
     instantiated is a runtime value, not a shared type, and is left alone. So is
     a class FastAPI calls for an annotation (``called_names``).
 
-    Runtime usage is matched per file, against the *locally-bound* name
-    (``asname or name``), so an aliased import is classified by the name the
-    file actually uses and an unrelated file's use of the same name exempts
-    nothing. Wildcard imports cannot be resolved to specific names, so the
-    ``import *`` itself is flagged.
+    Match runtime loads to the local name and import statement so the same
+    spelling in another scope exempts nothing. Wildcard imports cannot be
+    resolved to specific names, so the ``import *`` itself is flagged.
     """
     violations: list[Violation] = []
     statements: list[tuple[ModuleInfo, ImportRecord, list[tuple[str, int, bool]]]] = []
@@ -591,10 +589,10 @@ def _check_uses_contracts_module(
         ):
             if not name[:1].isupper():
                 continue
-            runs = _runs(file, record, name, local)
+            runs = _runs(file, record, name, local, line)
             if not runs:
-                # Earlier versions counted dead code and **options as runtime uses.
-                known = runs is False and not record.newly_seen and local not in file.dead_names
+                # A newly distinguished binding must not break strict startup.
+                known = runs is False and not record.newly_seen and local not in file.legacy_loads
                 types.append((name, line, known))
         statements.append((owner, record, types))
         names[record.source_file, owner.name] += [name for name, _line, known in types if known]
@@ -627,18 +625,25 @@ def _check_uses_contracts_module(
     return violations
 
 
-def _runs(file: SourceFile, record: ImportRecord, name: str, local: str) -> bool | None:
-    """Whether *file* uses the class at runtime, None for a newly checked **options use."""
-    used = local if record.via is None else f"{record.target_module}.{name}"
-    if used in file.runtime_names:
+def _runs(file: SourceFile, record: ImportRecord, name: str, local: str, line: int) -> bool | None:
+    """Whether this binding runs, or None for a use earlier versions exempted."""
+    if local in record.runtime_locals:
+        return True
+    if (
+        record.via is not None
+        and (record.import_line or line, f"{record.target_module}.{name}") in file.runtime_names
+    ):
         return True
     if local not in file.maybe_called:
         return False
     with shared_scan() as reader:
         called = called_names(file, reader)
-    if called is None or local in called.runtime:
+    binding = record.local_line or line, local
+    if called is None or binding in called.runtime:
         return True
-    return None if local in called.unpacked else False
+    if any(spelling == local for _, spelling in itertools.chain(called.runtime, called.unpacked)):
+        return None
+    return False
 
 
 def _check_declared_dependencies(
@@ -893,13 +898,27 @@ def _check_event_schemas(all_modules: list[ModuleInfo]) -> list[Violation]:
         )
         for failure in events.not_imported
     ]
-    for change in compare(recorded, events):
-        if change.breaking:
+    # Both schema commands write the entire record. An ignore or baseline can
+    # hide a breaking finding without making the other events safe to record.
+    changes = compare(recorded, events)
+    if events.not_imported:
+        advice = "Restore the missing imports and verify the whole record before updating it."
+    elif any(change.breaking for change in changes):
+        if len(changes) == 1:
             advice = f"If no such event is left, accept the change with {update}."
-        elif change.uncertain:
-            advice = "On unchanged definitions, run `modulith events --migrate-schemas`."
         else:
-            advice = f"Run {update} and commit {path.name}."
+            advice = (
+                "The record includes breaking changes. Resolve them across all events "
+                "before updating it, including ignored or baselined changes."
+            )
+    elif any(change.uncertain for change in changes):
+        advice = (
+            "Check stored events first. On unchanged definitions, run "
+            "`modulith events --migrate-schemas`."
+        )
+    else:
+        advice = f"Run {update} and commit {path.name}."
+    for change in changes:
         violations.append(
             _finding(
                 _owning_module(change.event, all_modules) or nowhere,

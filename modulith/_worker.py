@@ -39,6 +39,7 @@ import asyncio
 import hashlib
 import hmac
 import importlib
+import importlib.util
 import json
 import logging
 import os
@@ -383,18 +384,13 @@ def _verify_hosted_manifests(rt: Runtime, packages: list[str]) -> None:
         return
     bus = rt.event_bus
     assert bus is not None  # bootstrapped
+    registered = rt.manifest_listeners(bus)
     errors = []
     for package in packages:
         manifest = get_manifest(package)
         if manifest is None:
             continue
-        local = rt.module_bus(bus, package)
-        registered = {
-            handler
-            for event_type in bus.registered_event_types()
-            for handler in local.listeners_for(event_type)
-        }
-        errors.extend(verify_manifest(manifest, registered))
+        errors.extend(verify_manifest(manifest, registered.get(package, ())))
     if errors:
         raise ConfigurationError("Manifest verification failed: " + "; ".join(errors))
 
@@ -415,25 +411,37 @@ def _load_worker_modules(
 ) -> list[ModuleType]:
     """Load just the hosted modules, in the same order for workers and extraction."""
     from . import ModuleInfo
-    from .runtime import _runtime
+    from .runtime import _after_module_load, _runtime
 
     assert _runtime.config is not None  # bootstrapped with auto_discover=False
-    _import_contracts(app_package, _runtime.config.contracts_module)
+    contracts = _runtime.config.contracts_module
+    contract_package = f"{app_package}.{contracts}"
     packages = [f"{app_package}.{name}" for name in names]
     _runtime.host_module(*packages, remote_event_types=remote_event_types)
-    modules = [_import_named(package, "MODULITH_MODULE") for package in packages]
-    for package in packages:
+    # Match discovery: an import shared by a manifest and a sibling's
+    # initializer belongs to the first package that loads it. Preserve the
+    # requested order for routing, hooks and the returned module list.
+    loaded = {}
+    # Discovery visits a contracts package in lexical order. A single-file
+    # contracts module is loaded only on demand, so load it last if unused.
+    spec = None if contract_package in sys.modules else importlib.util.find_spec(contract_package)
+    load_contracts = spec is not None and spec.submodule_search_locations is not None
+    for package in sorted(packages):
+        if load_contracts and contract_package < package:
+            _import_contracts(app_package, contracts)
+            load_contracts = False
+        loaded[package] = _import_named(package, "MODULITH_MODULE")
         _import_manifest(package)
+    if contract_package not in sys.modules:
+        _import_contracts(app_package, contracts)
     with _mistakes_in_one_line():
         _verify_hosted_manifests(_runtime, packages)
     # With discovery off, bootstrap did not fire these hooks. As in discovery,
     # each hook sees all listeners and event types, after manifest verification.
     if _runtime.plugin_manager is not None:
         for name, package in zip(names, packages, strict=True):
-            _runtime.plugin_manager.hook.modulith_after_module_load(
-                module=ModuleInfo(name=name, package=package)
-            )
-    return modules
+            _after_module_load(_runtime.plugin_manager, ModuleInfo(name=name, package=package))
+    return [loaded[package] for package in packages]
 
 
 def create_app() -> FastAPI:
@@ -514,7 +522,6 @@ def create_app() -> FastAPI:
     try:
         from fastapi import FastAPI, Request
         from fastapi.responses import JSONResponse
-        from starlette.routing import Match
     except ModuleNotFoundError as exc:
         raise _WorkerConfigurationError(
             f"a worker needs {exc.name}, which is not installed. Run: pip install 'modupy[fastapi]'"
@@ -723,6 +730,27 @@ def create_app() -> FastAPI:
     # it would read ``request`` as a query parameter and answer 422.
     health.__annotations__["request"] = Request
     app.get("/health")(health)
+    _mount_worker_routers(names, modules, app=app, supervised=supervised)
+    logger.debug("worker app built for module %r (package %r)", module_name, app_package)
+    return app
+
+
+def _mount_worker_routers(
+    names: list[str],
+    modules: list[ModuleType],
+    *,
+    app: FastAPI | None = None,
+    supervised: bool = False,
+) -> None:
+    """Mount the same routes during extraction, without starting a worker or its lifespan."""
+    routers = [module_router(module) for module in modules]
+    if app is None:
+        if all(router is None for router in routers):
+            return  # listener-only extraction needs no FastAPI installation
+        from fastapi import FastAPI
+
+        app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    from starlette.routing import Match
 
     # Docs live UNDER the module prefix. The supervisor's reverse proxy
     # forwards /<module>/* to this worker verbatim and nothing else, so
@@ -741,7 +769,6 @@ def create_app() -> FastAPI:
     # registers its doc routes from setup(), which __init__ already called
     # while all three URLs were None — a no-op then, so this call registers
     # each of them exactly once.
-    routers = [module_router(module) for module in modules]
     docs_prefix = names[0]
     app.openapi_url = f"/{docs_prefix}/openapi.json"
     app.docs_url = f"/{docs_prefix}/docs"
@@ -781,8 +808,6 @@ def create_app() -> FastAPI:
                 "query_string": b"",
             }
             for route in app.router.routes[mounted:]:
-                if getattr(route, "endpoint", None) is health:
-                    continue
                 if route.matches(probe_scope)[0] is Match.FULL:
                     logger.warning(
                         "module %r route GET /health is unreachable: the worker's own "
@@ -798,7 +823,7 @@ def create_app() -> FastAPI:
             # nothing to explain it. A module with listeners has a purpose
             # without a router, so only one without any is worth a WARNING. Under
             # a supervisor, _log_http_surface has said so for every module.
-            package = f"{app_package}.{name}"
+            package = module.__name__
             alone = logging.INFO if _listens(package) else logging.WARNING
             logger.log(
                 logging.DEBUG if supervised else alone,
@@ -811,9 +836,6 @@ def create_app() -> FastAPI:
                 or f"re-export the APIRouter from {package} "
                 "(e.g. 'from .api import router' in its __init__.py)",
             )
-
-    logger.debug("worker app built for module %r (package %r)", module_name, app_package)
-    return app
 
 
 def consumer_group(module_name: str) -> str:

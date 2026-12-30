@@ -10,6 +10,7 @@ alongside a ``pyproject.toml``, ``Dockerfile``, ``README.md``, and
 from __future__ import annotations
 
 import ast
+import errno
 import importlib.machinery
 import importlib.metadata
 import json
@@ -19,12 +20,13 @@ import re
 import shlex
 import shutil
 import site
+import stat
 import subprocess
 import sys
 import tempfile
 import tomllib
 from collections import Counter
-from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -226,18 +228,23 @@ def under(path, parent):
 """
 
 
-def listener_inventory(rt: Runtime, package: str) -> Counter[str]:
-    """Count registrations, including multiple bindings of one function to an event."""
+def listener_inventory(rt: Runtime, package: str, *, app: Any = None) -> Counter[str]:
+    """Count live bindings and, for the source app, startup-only listeners."""
     from .builtin.outbox import _listener_id
 
     bus = rt.event_bus
     assert bus is not None  # bootstrapped
     local = rt.module_bus(bus, package)
-    return Counter(
+    listeners = Counter(
         f"{_listener_id(handler)} for {event_type.__module__}.{event_type.__qualname__}"
         for event_type in bus.registered_event_types()
         for handler in local.listeners_for(event_type)
     )
+    if app is not None:
+        from ._inspect import startup_listeners
+
+        listeners.update(startup_listeners(app, package))
+    return listeners
 
 
 _IMPORT_REPORT = "modulith-gate-report:"
@@ -253,7 +260,7 @@ listeners = {}
 if app_package:
     module = dotted.removeprefix(app_package + ".")
     from modulith import runtime
-    from modulith._worker import _bootstrap_worker, _load_worker_modules
+    from modulith._worker import _bootstrap_worker, _load_worker_modules, _mount_worker_routers
     from modulith.config import _broker_url_in_secret
     from modulith.extract import _uncovered_plugins, listener_inventory
     from modulith.runtime import _inspection_bootstrap, _runtime
@@ -312,7 +319,8 @@ if app_package:
         runtime.create_plugin_manager = create_manager
         _broker_url_in_secret.reset(deferred_url)
         _inspection_bootstrap.reset(token)
-    _load_worker_modules(app_package, [module])
+    modules = _load_worker_modules(app_package, [module])
+    _mount_worker_routers([module], modules)
     listeners = listener_inventory(_runtime, dotted)
 else:
     importlib.import_module(dotted)
@@ -471,35 +479,36 @@ def _run_import_check(
     raise ValueError(f"{failure}: import check exited without a report")
 
 
-def _inspect_source(package: str, dotted: str, main: str) -> None:
+def _inspect_source(package: str, dotted: str, explicit: str, *targets: str) -> None:
     """Run only in the child. Let the app configure itself before discovery."""
-    from ._inspect import _load_app
+    from ._inspect import source_app
     from .runtime import _inspection_bootstrap, _runtime
 
     _inspection_bootstrap.set(True)
     _runtime.configure(package=package)
-    entry = importlib.import_module(main)
-    if callable(getattr(entry, "app", None)):
-        _load_app(f"{main}:app")  # includes application factories
+    target, app = source_app(list(targets), explicit=explicit == "1")
     _runtime.ensure_bootstrapped()
-    report = {"listeners": listener_inventory(_runtime, dotted)}
+    report = {"listeners": listener_inventory(_runtime, dotted, app=app), "target": target}
     print(f"\n{_IMPORT_REPORT}{json.dumps(report)}", file=sys.stderr, flush=True)
 
 
-def app_listener_inventory(package: str, dotted: str, main: str) -> Counter[str]:
+def app_listener_inventory(
+    package: str, dotted: str, targets: list[str], *, explicit: bool
+) -> tuple[Counter[str], str]:
     """Include listeners only the source entry point imports, even without an HTTP router."""
     report = _run_import_check(
         [
             "import sys; from modulith.extract import _inspect_source; _inspect_source(*sys.argv[1:])",
             package,
             dotted,
-            main,
+            "1" if explicit else "0",
+            *targets,
         ],
         cwd=Path.cwd(),
         env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)},
-        failure=f"cannot inspect listener registrations in {main}",
+        failure=f"cannot inspect listener registrations in {', '.join(targets)}",
     )
-    return Counter(report["listeners"])
+    return Counter(report["listeners"]), report["target"]
 
 
 def _worker_environment(root: Path) -> dict[str, str]:
@@ -574,7 +583,7 @@ def _check_imports(
         raise ValueError(
             f"the extracted worker for {dotted} is missing listener registration(s): "
             f"{', '.join(sorted(missing.elements()))}. Import the listeners from "
-            f"{dotted} itself so they register without its siblings or the app entry point."
+            f"{dotted} itself so they register without its siblings, app entry point or lifespan."
         )
     distributions: list[str] = report["distributions"]
     return distributions
@@ -632,23 +641,18 @@ def _validate_module_name(value: str, *, what: str) -> None:
 
 
 def _toml_scalar(value: Any) -> str:
-    """Render a Python value as a TOML scalar/array/inline-table literal.
-
-    JSON and TOML agree on string/number/bool/array syntax, so json.dumps
-    covers those directly. A dict needs its own inline-table form since
-    TOML uses ``key = value`` pairs inside ``{ }`` where JSON uses
-    ``"key": value``.
-    """
+    """Render a Python value as a TOML scalar/array/inline-table literal."""
     if value is None:
         raise ValueError("None has no TOML scalar representation")
     if isinstance(value, dict):
         pairs = ", ".join(
-            f"{json.dumps(str(k))} = {_toml_scalar(v)}" for k, v in value.items() if v is not None
+            f"{_toml_scalar(str(k))} = {_toml_scalar(v)}" for k, v in value.items() if v is not None
         )
         return "{ " + pairs + " }" if pairs else "{}"
     if isinstance(value, (list, tuple)):
         return "[" + ", ".join(_toml_scalar(item) for item in value) + "]"
-    return json.dumps(value)
+    # TOML accepts UTF-8 directly, but rejects JSON surrogate pairs and literal DEL.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
 
 
 def _dependencies(cfg: Configuration, source_deps: list[str]) -> list[str]:
@@ -670,11 +674,16 @@ def _dependencies(cfg: Configuration, source_deps: list[str]) -> list[str]:
         req = Requirement(dep)
         name = _canonical_name(req.name)
         if name == "modupy":
-            if _applies(req):
-                extras.update(map(_canonical_name, req.extras))
+            requested = sorted(map(_canonical_name, req.extras))
+            if req.marker is None:
+                extras.update(requested)
+            elif requested:
+                # The image can run another Python or platform. Let its installer
+                # evaluate the marker while keeping the worker's exact version pin.
+                others.append(f"modupy[{','.join(requested)}]=={__version__}; {req.marker}")
         else:
             others.append(dep)
-            if name == "psycopg" and _applies(req):
+            if name == "psycopg" and req.marker is None:
                 has_psycopg = True
 
     dependencies = [f"modupy[{','.join(sorted(extras))}]=={__version__}", *others]
@@ -740,49 +749,57 @@ def _image_python(requires_python: str | None) -> str:
     )
 
 
+def _service_name(module: str) -> str:
+    """Use ASCII for packaging and Docker, keeping the Python module unchanged."""
+    if not module.isascii() or module.startswith("_"):
+        module = "modupy-" + module.encode("punycode").decode("ascii").rstrip("-")
+    return f"{module}-service"
+
+
 def _render_pyproject(
     *,
     cfg: Configuration,
     module: str,
     source_deps: list[str],
     requires_python: str | None = None,
+    allow_direct_references: bool = False,
 ) -> str:
     dependencies = _dependencies(cfg, source_deps)
     assert cfg.package is not None
     root_package = cfg.package.split(".", 1)[0]
-    # Distribution names must start with an ASCII letter or digit. Keep the
-    # actual Python package name intact for imports and worker selection.
-    distribution = module
-    if not module.isascii() or module.startswith("_"):
-        distribution = "modupy-" + module.encode("punycode").decode("ascii").rstrip("-")
     lines = [
         "[build-system]",
         'requires = ["hatchling>=1.27"]',
         'build-backend = "hatchling.build"',
         "",
         "[project]",
-        f"name = {_toml_scalar(f'{distribution}-service')}",
+        f"name = {_toml_scalar(_service_name(module))}",
         'version = "0.1.0"',
         f"requires-python = {_toml_scalar(requires_python or f'>={_image_python(None)}')}",
         f"dependencies = {_toml_scalar(dependencies)}",
         "",
         "[tool.hatch.build.targets.wheel]",
         f"packages = {_toml_scalar([root_package])}",
+    ]
+    if allow_direct_references:
+        lines += ["", "[tool.hatch.metadata]", "allow-direct-references = true"]
+    lines += [
         "",
         "[tool.modulith]",
         f"package = {_toml_scalar(cfg.package)}",
     ]
     for key in _CONFIG_TABLE_KEYS:
         value = getattr(cfg, key)
-        if key == "broker" and value == "memory":
-            continue  # a worker refuses it
-        if cfg.is_explicit(key) and value is not None:
-            lines.append(f"{json.dumps(key)} = {_toml_scalar(value)}")
+        if value is None or (key == "broker" and value == "memory"):
+            continue  # a worker refuses the in-memory broker
+        # Redacting the URL below removes the setting that selected database.
+        if cfg.is_explicit(key) or (key == "broker" and value == "database"):
+            lines.append(f"{_toml_scalar(key)} = {_toml_scalar(value)}")
 
     if cfg.outbox_options:
         lines += ["", "[tool.modulith.outbox_options]"]
         lines += [
-            f"{json.dumps(str(k))} = {_toml_scalar(v)}"
+            f"{_toml_scalar(str(k))} = {_toml_scalar(v)}"
             for k, v in cfg.outbox_options.items()
             if v is not None
         ]
@@ -791,7 +808,7 @@ def _render_pyproject(
     if broker_options:
         lines += ["", "[tool.modulith.broker_options]"]
         lines += [
-            f"{json.dumps(str(k))} = {_toml_scalar(v)}"
+            f"{_toml_scalar(str(k))} = {_toml_scalar(v)}"
             for k, v in broker_options.items()
             if v is not None
         ]
@@ -799,7 +816,7 @@ def _render_pyproject(
     module_subscriptions = cfg.subscriptions.get(module)
     if module_subscriptions:
         lines += ["", "[tool.modulith.subscriptions]"]
-        lines.append(f"{json.dumps(module)} = {_toml_scalar(module_subscriptions)}")
+        lines.append(f"{_toml_scalar(module)} = {_toml_scalar(module_subscriptions)}")
 
     if cfg.is_explicit("verify_disabled_rules") and cfg.verify_disabled_rules:
         lines += ["", "[tool.modulith.verify]"]
@@ -935,14 +952,28 @@ def _render_readme(
     dynamic_imports: Sequence[str] = (),
     undeclared: Sequence[str] = (),
     dependencies_outside_project: bool = False,
+    direct_references: bool = False,
     plugins: Sequence[str] = (),
 ) -> str:
+    image = _canonical_name(_service_name(module))
     lines = [
         f"# {module}-service",
         "",
         f"Standalone service extracted from the `{module}` module of `{pkg_name}`.",
         "",
     ]
+    if direct_references:
+        lines += [
+            "The source project allows direct dependency references. Make those URLs available "
+            "to the installer, including inside Docker builds. Local wheels are not copied.",
+            "",
+        ]
+    if cfg.broker == "database":
+        lines += [
+            "Set `MODULITH_BROKER_URL` in the environment or Docker's `.env` file before "
+            "starting the service. Extraction omits the source database URL.",
+            "",
+        ]
     if (broker := single_host_broker(cfg)) is not None:
         lines += [
             "## Choose a broker first",
@@ -981,8 +1012,8 @@ def _render_readme(
         "## Run with Docker",
         "",
         "```",
-        f"docker build -t {module}-service .",
-        f"docker run --env-file .env -p 8000:8000 {module}-service",
+        f"docker build -t {image} .",
+        f"docker run --env-file .env -p 8000:8000 {image}",
         "```",
         "",
         "The service runs as the user `app` (uid 10001), not as root. A directory you mount for "
@@ -1135,18 +1166,46 @@ def _validate_package_initializers(package_dir: Path, package: str) -> None:
     _validate_initializers(_required_package_initializers(package_dir, package))
 
 
-def _source_dependencies() -> tuple[list[str], bool, str | None]:
-    """The source's ``[project].dependencies``, whether it declares others
-    elsewhere, and its ``requires-python``."""
+@dataclass(frozen=True)
+class _SourceProject:
+    dependencies: list[str]
+    outside_project: bool = False
+    requires_python: str | None = None
+    direct_references: bool = False
+
+
+def _source_dependencies() -> _SourceProject:
+    """Read dependencies and the metadata needed to build them from the same file."""
+    from packaging.requirements import Requirement
+
     pyproject_path = _find_pyproject()
     if pyproject_path is None:
-        return [], False, None
+        return _SourceProject([])
     data = tomllib.loads(_read_pyproject_bytes(pyproject_path).decode())
     project = data.get("project", {})
     dependencies = [dep for dep in project.get("dependencies", []) if isinstance(dep, str)]
-    outside = "dependencies" in project.get("dynamic", []) or "poetry" in data.get("tool", {})
+    tool = data.get("tool", {})
+    # The worker pins modupy itself, replacing any source URL for that requirement.
+    direct_references = any(
+        req.url is not None and _canonical_name(req.name) != "modupy"
+        for req in map(Requirement, dependencies)
+    )
+    if direct_references:
+        hatch = tool.get("hatch")
+        metadata = hatch.get("metadata") if isinstance(hatch, dict) else None
+        if not isinstance(metadata, dict) or metadata.get("allow-direct-references") is not True:
+            raise ValueError(
+                "the generated Hatchling project requires an explicit "
+                "[tool.hatch.metadata] allow-direct-references = true in the source "
+                "pyproject.toml to copy direct dependencies"
+            )
     requires_python = project.get("requires-python")
-    return dependencies, outside, requires_python if isinstance(requires_python, str) else None
+    return _SourceProject(
+        dependencies,
+        outside_project="dependencies" in project.get("dynamic", []) or "poetry" in tool,
+        requires_python=requires_python if isinstance(requires_python, str) else None,
+        direct_references=direct_references,
+    )
 
 
 def _write_worker_files(
@@ -1154,19 +1213,22 @@ def _write_worker_files(
     output: Path,
     cfg: Configuration,
     module: str,
-    source_deps: list[str],
-    requires_python: str | None,
+    source: _SourceProject,
 ) -> list[str]:
     """Stage the worker's own configuration in the order reported by the CLI."""
     assert cfg.package is not None
     generated = {
         "pyproject.toml": _render_pyproject(
-            cfg=cfg, module=module, source_deps=source_deps, requires_python=requires_python
+            cfg=cfg,
+            module=module,
+            source_deps=source.dependencies,
+            requires_python=source.requires_python,
+            allow_direct_references=source.direct_references,
         ),
         "Dockerfile": _render_dockerfile(
             module=module,
             package=cfg.package,
-            requires_python=requires_python,
+            requires_python=source.requires_python,
             directories=_broker_directories(cfg),
         ),
         ".env.example": _render_env_example(cfg=cfg, module=module, package=cfg.package),
@@ -1202,6 +1264,24 @@ def installed_copy_location(package_dir: Path) -> Path | None:
         if library.resolve() not in prefixes and resolved.is_relative_to(library.resolve()):
             return library
     return None
+
+
+def _cleanup_extraction(staging: Path | None, created_parents: list[Path]) -> None:
+    if staging is not None:
+        # copytree preserves directory modes. Only the private copy can need
+        # permission changes, and unlinking a file requires write on its parent.
+        for root, _, _ in os.walk(staging):
+            mode = os.lstat(root).st_mode
+            if stat.S_ISDIR(mode) and not mode & stat.S_IWUSR:
+                os.chmod(root, stat.S_IMODE(mode) | stat.S_IWUSR)
+        shutil.rmtree(staging)
+    for parent in reversed(created_parents):
+        try:
+            parent.rmdir()
+        except OSError as exc:
+            # Another writer may have populated or removed this shared parent.
+            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                raise
 
 
 def write_extraction(
@@ -1259,23 +1339,22 @@ def write_extraction(
             output=staging,
             helpers=helpers,
         )
-        source_deps, dependencies_outside_project, requires_python = _source_dependencies()
+        source = _source_dependencies()
         # The worker must see the service's settings, including contracts_module
         # and verify_manifests, even if the output is inside the source project.
         written += _write_worker_files(
             output=staging,
             cfg=cfg,
             module=module,
-            source_deps=source_deps,
-            requires_python=requires_python,
+            source=source,
         )
-        covered = _declared_distributions(_dependencies(cfg, source_deps))
+        covered = _declared_distributions(_dependencies(cfg, source.dependencies))
         loaded = _check_imports(
             staging,
             f"{cfg.package}.{module}",
             source_root.parents[len(cfg.package.split(".")) - 1],
             also=(f"{cfg.package}.{cfg.contracts_module}", f"{cfg.package}.{module}._manifest"),
-            declared=_declared_distributions(source_deps),
+            declared=_declared_distributions(source.dependencies),
             covered=covered,
             worker=(cfg.package, expected_listeners) if expected_listeners is not None else None,
         )
@@ -1312,7 +1391,8 @@ def write_extraction(
                 staging, staging.joinpath(*cfg.package.split(".")), cfg.package
             ),
             undeclared=undeclared,
-            dependencies_outside_project=dependencies_outside_project,
+            dependencies_outside_project=source.outside_project,
+            direct_references=source.direct_references,
             plugins=plugins,
         )
         (staging / "README.md").write_text(readme, encoding="utf-8")
@@ -1324,12 +1404,11 @@ def write_extraction(
                 raise FileExistsError(f"--output {output} changed during extraction")
             output.rmdir()
         staging.replace(output)
-    except BaseException:
-        if staging is not None:
-            shutil.rmtree(staging, ignore_errors=True)
-        for parent in reversed(created_parents):
-            with suppress(OSError):  # Never remove files added by another writer.
-                parent.rmdir()
+    except BaseException as error:
+        try:
+            _cleanup_extraction(staging, created_parents)
+        except OSError as cleanup_error:
+            raise OSError(f"{error}. Extraction cleanup failed: {cleanup_error}") from cleanup_error
         raise
     return written
 

@@ -155,31 +155,180 @@ _TEST_FILE = re.compile(r"(conftest|test_.*|.*_test)\.py")
 _TEST_DIRS = frozenset({"test", "tests"})
 
 
-def _on_load_statements(tree: ast.Module) -> Iterator[ast.stmt]:
-    """Statements that can run on import, including conditional registrations."""
-    type_checking = {"TYPE_CHECKING"}
-    pending: list[ast.AST] = [tree]
-    while pending:
-        node = pending.pop()
-        if isinstance(node, ast.ImportFrom):
-            type_checking.update(_type_checking_names(node))
-        if isinstance(node, ast.stmt):
-            yield node
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            continue  # its decorators run, but a fixture's body does not
-        if isinstance(node, ast.If):
-            truth = _static_truth(node.test, type_checking)
-            if truth is not True:
-                pending.extend(reversed(node.orelse))
-            if truth is not False:
-                pending.extend(reversed(node.body))
-            continue
-        children = [
-            child
-            for child in ast.iter_child_nodes(node)
-            if isinstance(child, ast.stmt | ast.ExceptHandler | ast.match_case)
+def _load_origin(expr: ast.expr, names: dict[str, str]) -> str:
+    """Resolve an import or an assigned alias at the point it is used."""
+    parts = _dotted_name(expr)
+    if not parts:
+        return ""
+    head, *tail = parts
+    return ".".join([names.get(head, head), *tail])
+
+
+def _load_truth(test: ast.expr, names: dict[str, str]) -> bool | None:
+    """An imported package is never the main program."""
+    if isinstance(test, ast.Compare) and len(test.ops) == 1:
+        left, right = test.left, test.comparators[0]
+        if isinstance(left, ast.Constant):
+            left, right = right, left
+        if (
+            _load_origin(left, names) == "__name__"
+            and isinstance(right, ast.Constant)
+            and right.value == "__main__"
+            and isinstance(test.ops[0], ast.Eq | ast.NotEq)
+        ):
+            return isinstance(test.ops[0], ast.NotEq)
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        truth = _load_truth(test.operand, names)
+        return None if truth is None else not truth
+    if isinstance(test, ast.BoolOp):
+        values = [_load_truth(value, names) for value in test.values]
+        decisive = isinstance(test.op, ast.Or)
+        if decisive in values:
+            return decisive
+        return None if None in values else not decisive
+    if isinstance(test, ast.Constant):
+        return bool(test.value)
+    origin = _load_origin(test, names)
+    if origin == "__name__":
+        return True
+    if origin in ("TYPE_CHECKING", "typing.TYPE_CHECKING", "typing_extensions.TYPE_CHECKING"):
+        return False
+    return None
+
+
+def _empty_iterable(expr: ast.expr, names: dict[str, str]) -> bool:
+    if isinstance(expr, ast.List | ast.Tuple | ast.Set):
+        return not expr.elts
+    if isinstance(expr, ast.Dict):
+        return not expr.keys
+    if isinstance(expr, ast.Constant):
+        return isinstance(expr.value, str | bytes) and not expr.value
+    if isinstance(expr, ast.Call) and _load_origin(expr.func, names) == "range":
+        args = [
+            a.value for a in expr.args if isinstance(a, ast.Constant) and isinstance(a.value, int)
         ]
-        pending.extend(reversed(children))
+        if len(args) == len(expr.args) and 1 <= len(args) <= 3:
+            return (len(args) < 3 or args[2] != 0) and not range(*args)
+    return False
+
+
+class _LoadRegistrations:
+    """Find listener applications and routers without importing a possible test suite."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.exports: dict[str, dict[str, str]] = {}
+        self.decorators: set[str] = set()
+        self.calls: set[str] = set()
+
+    def read(self, path: Path, package: str) -> dict[str, str]:
+        tree = _parse_source(path)
+        names: dict[str, str] = {}
+        self._visit(tree, package, names)
+        module = package if path.name == "__init__.py" else f"{package}.{path.stem}"
+        self.exports[module] = names
+        return names
+
+    def _visit(self, node: ast.AST, package: str, names: dict[str, str]) -> None:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                head = alias.name.partition(".")[0]
+                names[alias.asname or head] = alias.name if alias.asname else head
+        elif isinstance(node, ast.ImportFrom):
+            module = _import_from_target(node, package)
+            for alias in node.names:
+                names[alias.asname or alias.name] = f"{module}.{alias.name}"
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            for decorator in node.decorator_list:
+                func = decorator.func if isinstance(decorator, ast.Call) else decorator
+                self.decorators.add(_load_origin(func, names))
+            if isinstance(node, ast.ClassDef):
+                local = names.copy()
+                for statement in node.body:
+                    self._visit(statement, package, local)
+            names[node.name] = ""  # a fixture's body does not run on import
+        elif isinstance(node, ast.Assign | ast.AnnAssign | ast.Expr) and node.value is not None:
+            value = node.value
+            if isinstance(value, ast.Call):
+                # listener(timeout=...) creates a decorator. Only applying it
+                # to a handler actually registers anything.
+                func = value.func
+                if isinstance(func, ast.Call):
+                    func = func.func
+                origin = _load_origin(func, names)
+                self.calls.add(origin)
+                if value.args or _keyword(value, "func") is not None:
+                    self.decorators.add(origin)
+                    origin = ""
+            else:
+                origin = _load_origin(value, names)
+            if isinstance(node, ast.Assign | ast.AnnAssign):
+                for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                    for name in _stored_names(target):
+                        names[name] = origin if isinstance(target, ast.Name) else ""
+        elif isinstance(node, ast.If | ast.While):
+            truth = _load_truth(node.test, names)
+            if truth is not False:
+                for statement in node.body:
+                    self._visit(statement, package, names)
+            if truth is not True:
+                for statement in node.orelse:
+                    self._visit(statement, package, names)
+        elif isinstance(node, ast.For) and _empty_iterable(node.iter, names):
+            for statement in node.orelse:
+                self._visit(statement, package, names)
+        else:
+            # These targets bind before the body runs. Keep an explicit
+            # shadow so even a bare listener or APIRouter loses its meaning.
+            if isinstance(node, ast.For | ast.AsyncFor):
+                names.update(dict.fromkeys(_stored_names(node.target), ""))
+            elif isinstance(node, ast.With | ast.AsyncWith):
+                for item in node.items:
+                    if item.optional_vars is not None:
+                        names.update(dict.fromkeys(_stored_names(item.optional_vars), ""))
+            elif isinstance(node, ast.match_case):
+                names.update(dict.fromkeys(_captured_names(node.pattern), ""))
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.stmt | ast.ExceptHandler | ast.match_case):
+                    self._visit(child, package, names)
+
+    def _local_exports(self, module: str) -> dict[str, str]:
+        """Read only the names exported by an application-local helper."""
+        root, *parts = module.split(".")
+        if root != self.root.name:
+            return {}
+        base = self.root.joinpath(*parts)
+        path = base / "__init__.py"
+        if parts and not path.is_file():
+            path = base.with_suffix(".py")
+        # A helper's own registrations do not belong to the candidate.
+        helper = _LoadRegistrations(self.root)
+        try:
+            return helper.read(path, _file_package(self.root, root, path))
+        except (OSError, SyntaxError, RecursionError):
+            return {}
+
+    def _resolve(self, name: str) -> str:
+        """Follow local re-exports, including files visited later in the walk."""
+        seen: set[str] = set()
+        while name not in seen:
+            seen.add(name)
+            module, _, attr = name.rpartition(".")
+            if module not in self.exports:
+                self.exports[module] = self._local_exports(module)
+            if attr not in self.exports[module]:
+                break
+            name = self.exports[module][attr]
+        return name
+
+    def found(self) -> bool:
+        return any(
+            self._resolve(name) in ("listener", "modulith.listener", "modulith.decorators.listener")
+            for name in self.decorators
+        ) or any(
+            self._resolve(name) in ("APIRouter", "fastapi.APIRouter", "fastapi.routing.APIRouter")
+            for name in self.calls
+        )
 
 
 def holds_tests(directory: Path, *, module_candidate: bool = True) -> bool:
@@ -197,41 +346,18 @@ def holds_tests(directory: Path, *, module_candidate: bool = True) -> bool:
         # Test helpers inside a module can register their own listeners.
         # Only a direct child of the application can be a module itself.
         return True
-    for path in files:
-        if not _TEST_DIRS.isdisjoint(path.relative_to(directory).parent.parts):
-            continue  # a nested suite's own helpers cannot identify the outer package
+    registrations = _LoadRegistrations(directory.parent)
+    package = f"{directory.parent.name}.{directory.name}"
+    # Use the same listing as verification. A nested 'test' is production
+    # code unless that directory actually contains pytest files.
+    for path in source_files(directory).files:
         if path.name == "_manifest.py":
             return False
-        if _TEST_FILE.fullmatch(path.name):
-            continue
         try:
-            tree = _parse_source(path)
-        except (OSError, SyntaxError):
+            registrations.read(path, _file_package(directory, package, path))
+        except (OSError, SyntaxError, RecursionError):
             continue
-        registrations = {"listener", "APIRouter"}
-        for node in _on_load_statements(tree):
-            if isinstance(node, ast.ImportFrom):
-                registrations.update(
-                    alias.asname
-                    for alias in node.names
-                    if alias.asname and alias.name in ("listener", "APIRouter")
-                )
-                continue
-            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                used = node.decorator_list
-            elif isinstance(node, ast.Assign | ast.AnnAssign | ast.Expr) and isinstance(
-                node.value, ast.Call
-            ):
-                used = [node.value]
-            else:
-                continue
-            for call in used:
-                func = call.func if isinstance(call, ast.Call) else call
-                if (isinstance(func, ast.Name) and func.id in registrations) or (
-                    isinstance(func, ast.Attribute) and func.attr in ("listener", "APIRouter")
-                ):
-                    return False
-    return True
+    return not registrations.found()
 
 
 def source_files(
@@ -409,6 +535,11 @@ class ImportRecord:
     # bound in different lexical scopes.
     module_alias: str | None = None
     import_line: int | None = None
+    import_target: str | None = None
+    local_line: int | None = None  # the binding of the spelling used in the annotation
+    # Keep direct reads on their actual statement. Two imports can bind the
+    # same local on the same physical line.
+    runtime_locals: set[str] = field(default_factory=set)
 
     @property
     def newly_seen(self) -> bool:
@@ -421,6 +552,7 @@ class _ModuleBinding(NamedTuple):
     type_only: bool
     alias: str  # the name bound by the import
     line: int
+    target: str  # the original import, even after following a submodule or assignment
     # Each getattr default on this path requires the corresponding attribute to be absent.
     fallback_for: tuple[tuple[str, str], ...] = ()
 
@@ -428,7 +560,7 @@ class _ModuleBinding(NamedTuple):
 class _Access(NamedTuple):
     parts: list[str]
     getattr_at: int | None
-    defaults: dict[int, list[str]]  # index in parts -> dotted default of that getattr
+    defaults: dict[int, _Access]  # index in parts -> default path of that getattr
 
 
 class _ModuleUse(NamedTuple):
@@ -437,6 +569,7 @@ class _ModuleUse(NamedTuple):
     binding: _ModuleBinding
     names: tuple[str, ...]
     local: str  # the first name
+    local_line: int | None
     line: int
     runtime: bool  # loaded by code that runs, outside annotations
     type_only: bool
@@ -505,17 +638,17 @@ class SourceFile:
     imports: list[ImportRecord] = field(default_factory=list)
     tables: list[TableRef] = field(default_factory=list)
 
-    # Names loaded in runtime positions, i.e. outside annotations. A class read
-    # off a module object is here by its dotted path.
-    runtime_names: set[str] = field(default_factory=set)
+    # Runtime loads through module objects use their dotted path and the
+    # original module import. Direct loads belong to the import record.
+    runtime_names: set[tuple[int, str]] = field(default_factory=set)
 
     # Names, dotted as spelled, in an annotation that has metadata or a default:
     # evaluating it, or FastAPI reading it, may use them. ``_fastapi`` decides.
     maybe_called: set[str] = field(default_factory=set)
 
-    # Names that only dead code loads. Earlier versions took code under a test
-    # they did not know, such as ``if TYPE_CHECKING and x:``, for code that runs.
-    dead_names: set[str] = field(default_factory=set)
+    # Earlier verifiers matched loads by spelling across the whole file,
+    # including shadowed names and code they did not recognize as dead.
+    legacy_loads: set[str] = field(default_factory=set)
 
     # Dynamic imports outside type-only code whose target only a run could
     # tell, as ``(line, source)``: also those a loader, an installed entry point
@@ -538,6 +671,9 @@ class SourceFile:
     # Module-level names: the module each is bound to, None for anything else.
     # A star import binds ``*``.
     bindings: dict[str, str | None] = field(default_factory=dict)
+
+    # Names the module may actually set, excluding dead code and bare annotations.
+    runtime_bindings: set[str] = field(default_factory=set)
 
     # Public API: a literal ``__all__``, else public definitions, listeners
     # aside, and re-exports from the file's own package.
@@ -585,6 +721,7 @@ class _Scope:
         "aliases",
         "body",
         "declared",
+        "deferred",
         "imported",
         "is_block",
         "is_class",
@@ -596,7 +733,9 @@ class _Scope:
         "qualname",
         "reads",
         "rebound",
+        "runtime_bindings",
         "schema",
+        "sites",
     )
 
     def __init__(
@@ -606,6 +745,7 @@ class _Scope:
         *,
         is_class: bool = False,
         is_comprehension: bool = False,
+        deferred: bool = False,
         block: Iterable[str] | None = None,
         body: Sequence[ast.stmt] = (),
         reads: tuple[_Scope, ...] = (),
@@ -614,6 +754,7 @@ class _Scope:
         self.qualname: str = qualname or (parent.qualname if parent is not None else "")
         self.is_class = is_class
         self.is_comprehension = is_comprehension
+        self.deferred = deferred
         self.body = body
 
         # The block of a loop, ``with``, ``except`` or ``case`` target: in it the
@@ -621,7 +762,7 @@ class _Scope:
         self.is_block = block is not None
 
         self.modules: dict[str, _ModuleBinding] = {}
-        self.aliases: dict[str, tuple[_Access, bool]] = {}  # assigned chain and type-only flag
+        self.aliases: dict[str, tuple[_Access, bool, _Scope]] = {}  # chain, type-only, RHS scope
         self.others: set[str] = set(block or ())  # bound to anything else
         # Names in ``modules`` that surely hold something else once the scope ran.
         self.rebound: set[str] = set()
@@ -630,6 +771,9 @@ class _Scope:
         # name -> the dotted path of whatever was imported under it, None when
         # its bindings differ or one is no import.
         self.origins: dict[str, str | None] = {}
+        # Local import or assignment lines identify bindings across both AST passes.
+        self.sites: dict[str, int] = {}
+        self.runtime_bindings: set[str] | None = None  # collected for the module only
 
         # name -> what each import of it binds it to, in source order (``_fastapi``)
         self.imported: dict[str, list[str]] = {}
@@ -681,18 +825,32 @@ class _Scope:
             or name in self.imported
         )
 
+    def site(self, dotted: str) -> int | None:
+        """The binding line for the first name of *dotted* in this scope."""
+        name = dotted.partition(".")[0]
+        binder = self.binder(name)
+        return binder.sites.get(name) if binder is not None else None
+
     def bind(
         self,
         name: str,
         binding: _ModuleBinding | None = None,
         origin: str | None = None,
+        *,
+        live: bool = False,
+        line: int | None = None,
     ) -> _Scope:
         """Bind *name* to its imported module or anything else, returning its scope."""
         scope = self.landing(name)
+        if live and scope.runtime_bindings is not None:
+            scope.runtime_bindings.add(name)
+        if line is not None:
+            scope.sites[name] = line
         previous = scope.modules.get(name)
         if binding is None or (previous is not None and previous.module != binding.module):
             scope.others.add(name)
         if binding is not None:
+            scope.sites[name] = binding.line
             if previous is not None and not previous.type_only and binding.type_only:
                 binding = binding._replace(type_only=False)
             scope.modules[name] = binding
@@ -704,18 +862,21 @@ class _Scope:
         scope.origins[name] = origin if scope.origins.get(name, origin) == origin else None
         return scope
 
-    def bind_alias(self, name: str, alias: _Access, type_only: bool) -> _Scope:
-        """Bind *name* to the chain in *alias*, and return the scope it lands in.
+    def bind_alias(self, name: str, alias: _Access, line: int, live: bool) -> None:
+        """Bind *name* to the chain in *alias* where the RHS was evaluated.
 
         Two different chains: which one a use reads depends on the run.
         """
         scope = self.landing(name)
+        if live and scope.runtime_bindings is not None:
+            scope.runtime_bindings.add(name)
+        # A replacement such as Item = Item.__name__ still reads the import.
+        scope.sites.setdefault(name, line)
         previous = scope.aliases.get(name)
-        if previous is not None and previous[0] != alias:
+        if previous is not None and (previous[0] != alias or previous[2] is not self):
             scope.others.add(name)
-        scope.aliases[name] = alias, type_only
+        scope.aliases[name] = alias, not live, self
         scope.origins[name] = None
-        return scope
 
     def rebind(self, name: str, statement: ast.stmt) -> None:
         """Note that *statement*, which binds *name* to no import, surely runs.
@@ -844,7 +1005,7 @@ def _access(node: ast.expr) -> tuple[_Access | None, list[ast.expr]]:
     paths = {
         len(names) - trailing: path
         for trailing, arg in defaults
-        if (path := _dotted_name(arg)) is not None
+        if (path := _access(arg)[0]) is not None
     }
     return _Access([base.id, *names], getattr_at, paths), arguments
 
@@ -1018,7 +1179,10 @@ class _Scanner:
         self.uses: list[_ModuleUse] = []
         self._submodules = submodules
         self._module = _Scope()
+        self._module.runtime_bindings = file.runtime_bindings
         self._chains: list[_Chain] = []
+        self._direct_imports: dict[tuple[_Scope, str], ImportRecord] = {}
+        self._deferred_loads: set[tuple[_Scope, str]] = set()
         self._classes: list[_Defined] = []
         self._decorated: list[_Defined] = []
         self._constructions: list[tuple[_Scope, list[str], int, list[str] | None]] = []
@@ -1088,6 +1252,10 @@ class _Scanner:
             file.bindings["*"] = None
         if self._declared_exports is not None:
             file.exports = self._declared_exports
+        # Resolve after the walk: a function may read a later module import,
+        # or a local binding may shadow the import throughout its whole body.
+        for scope, name in self._deferred_loads:
+            self._mark_runtime(scope, name)
         for chain in self._chains:
             self._resolve(*chain)
         file.classes = [self._definition(*defined) for defined in self._classes]
@@ -1145,28 +1313,29 @@ class _Scanner:
         *,
         from_own_package: bool = False,
         module_alias: str | None = None,
-    ) -> None:
-        self.file.imports.append(
-            ImportRecord(
-                self.file.path,
-                line,
-                target,
-                [alias.name for alias in aliases],
-                local_names=[alias.asname or alias.name for alias in aliases],
-                type_only=not live,
-                name_lines=[alias.lineno for alias in aliases],
-                location=self.file.location,
-                from_own_package=from_own_package,
-                module_alias=module_alias,
-            )
+    ) -> ImportRecord:
+        record = ImportRecord(
+            self.file.path,
+            line,
+            target,
+            [alias.name for alias in aliases],
+            local_names=[alias.asname or alias.name for alias in aliases],
+            type_only=not live,
+            name_lines=[alias.lineno for alias in aliases],
+            location=self.file.location,
+            from_own_package=from_own_package,
+            module_alias=module_alias,
         )
+        self.file.imports.append(record)
+        return record
 
     def _import(self, node: ast.Import, scope: _Scope, live: bool, place: int) -> list[_Visit]:
         for alias in node.names:
             root = alias.name.split(".", 1)[0]
             local = alias.asname or root
             bound = alias.name if alias.asname else root
-            scope.bind(local, _ModuleBinding(bound, not live, local, alias.lineno))
+            binding = _ModuleBinding(bound, not live, local, alias.lineno, alias.name)
+            scope.bind(local, binding, live=live)
             if root == "importlib":
                 self._importlib.add(local)
             elif root == "sqlalchemy":
@@ -1198,21 +1367,26 @@ class _Scanner:
             # never private, and rule 1 reads such names from the statement.
             if alias.name in submodules and not alias.name.startswith("_"):
                 bound = f"{target}.{alias.name}"
-                scope.bind(local, _ModuleBinding(bound, not live, local, alias.lineno))
+                binding = _ModuleBinding(bound, not live, local, alias.lineno, bound)
+                scope.bind(local, binding, live=live)
                 self._record(alias.lineno, bound, [], live, module_alias=local)
                 continue
             names.append(alias)
             if alias.name == "*":
                 # What the star binds is not known here, so no name bound so far is sure.
                 self._star = True
+                if live and home is self._module:
+                    self.file.runtime_bindings.add("*")
                 home.rebound.update(home.modules)
                 continue
-            scope.bind(local, origin=f"{target}.{alias.name}")
+            scope.bind(local, origin=f"{target}.{alias.name}", live=live, line=alias.lineno)
             self._postponed = self._postponed or (target == "__future__" and local == "annotations")
             if home is self._module and f"{target}.".startswith(f"{self.file.package}."):
                 self._export(local)
         if names:
-            self._record(node.lineno, target, names, live)
+            record = self._record(node.lineno, target, names, live)
+            for local in record.local_names:
+                self._direct_imports[scope.landing(local), local] = record
         return []
 
     def _call(self, node: ast.Call, scope: _Scope, live: bool, place: int) -> list[_Visit] | None:
@@ -1328,7 +1502,7 @@ class _Scanner:
     ) -> list[_Visit]:
         decorators = [_decorator_name(decorator) for decorator in node.decorator_list]
         self.file.functions.append((node.name, decorators))
-        self._define(node, scope, exported="listener" not in decorators)
+        self._define(node, scope, live, exported="listener" not in decorators)
         args = node.args
         parameters = [*args.posonlyargs, *args.args, *args.kwonlyargs]
         if live and decorators:
@@ -1339,7 +1513,7 @@ class _Scanner:
         for parameter, default in zip(parameters[first_default:], defaults, strict=True):
             self._maybe_called(parameter.annotation, default)
         around = self._with_type_parameters(node, scope)
-        body = _Scope(around, f"{scope.nested(node.name)}.<locals>", body=node.body)
+        body = _Scope(around, f"{scope.nested(node.name)}.<locals>", body=node.body, deferred=True)
         if isinstance(node, ast.AsyncFunctionDef):
             self._async_bodies.add(body)
         parameters += [each for each in (args.vararg, args.kwarg) if each is not None]
@@ -1355,7 +1529,7 @@ class _Scanner:
         ]
 
     def _class(self, node: ast.ClassDef, scope: _Scope, live: bool, place: int) -> list[_Visit]:
-        self._define(node, scope, exported=True)
+        self._define(node, scope, live, exported=True)
         if live:
             self._classes.append((scope, node, None))
         around = self._with_type_parameters(node, scope)
@@ -1372,10 +1546,11 @@ class _Scanner:
         self,
         node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
         scope: _Scope,
+        live: bool,
         *,
         exported: bool,
     ) -> None:
-        scope.bind(node.name)
+        scope.bind(node.name, live=live)
         scope.rebind(node.name, node)
         if exported and scope.home is self._module:
             self._export(node.name)
@@ -1391,7 +1566,7 @@ class _Scanner:
 
     def _lambda(self, node: ast.Lambda, scope: _Scope, live: bool, place: int) -> list[_Visit]:
         args = node.args
-        body = _Scope(scope)
+        body = _Scope(scope, deferred=True)
         for parameter in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
             if parameter is not None:
                 body.others.add(parameter.arg)
@@ -1412,7 +1587,7 @@ class _Scanner:
         place: int,
     ) -> list[_Visit]:
         first, inside = _comprehension_parts(node)
-        own = _Scope(scope, is_comprehension=True)
+        own = _Scope(scope, is_comprehension=True, deferred=isinstance(node, ast.GeneratorExp))
         return [(first, scope, live, place), *((child, own, live, place) for child in inside)]
 
     def _for(
@@ -1454,7 +1629,7 @@ class _Scanner:
         if not names:
             return None
         for name in names:
-            scope.bind(name)
+            scope.bind(name, live=live)
         block = _Scope(scope, block=names)
         inside = [node.guard, *node.body] if node.guard is not None else node.body
         return [(node.pattern, scope, live, place), *((c, block, live, place) for c in inside)]
@@ -1479,30 +1654,59 @@ class _Scanner:
         elif scope.home is self._module and "__all__" in names:
             self._declared_exports = _literal_strings(node.value)
         if node.value is not None:
+            if scope.home.is_class:
+                # In a class body, the first Item = Item() reads the module's
+                # Item before storing the attribute. Keep other class names visible.
+                fresh = [n for n in names if n in self._module.sites and not scope.home.binds(n)]
+                if fresh:
+                    scope = _Scope(scope, block=())
+                    scope.declared.update(dict.fromkeys(fresh, True))
             children.append((node.value, scope, live, place))
-            if len(targets) == 1 and names:
-                alias, _ = _access(node.value)
-                if alias is not None:
-                    scope.bind_alias(names[0], alias, type_only=not live)
-                    scope.rebind(names[0], node)
-                    return children  # visiting the Store would shadow the alias
+            alias = _access(node.value)[0] if names else None
             for name in names:
-                scope.bind(name)
+                if alias is not None:
+                    scope.bind_alias(name, alias, node.lineno, live)
+                else:
+                    scope.bind(name, live=live)
                 scope.rebind(name, node)
+            # Visiting a simple Store again would shadow its alias. A destructuring
+            # target still binds its elements individually.
+            targets = [target for target in targets if not isinstance(target, ast.Name)]
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            scope.bind(node.target.id)
+            return children
         return [*((target, scope, live, place) for target in targets), *children]
 
     def _name(self, node: ast.Name, scope: _Scope, live: bool, place: int) -> list[_Visit]:
         if not isinstance(node.ctx, ast.Load):
-            scope.bind(node.id)
-        elif place == _CODE:
-            (self.file.runtime_names if live else self.file.dead_names).add(node.id)
+            scope.bind(node.id, live=live and isinstance(node.ctx, ast.Store))
+        elif place in (_CODE, _METADATA):
+            self.file.legacy_loads.add(node.id)
+            if live and place == _CODE:
+                self._load(scope, node.id)
         return []
+
+    def _load(self, scope: _Scope, name: str) -> None:
+        # Only free names in a function or generator can pick up later
+        # imports. Class bodies and eager comprehensions run immediately.
+        current = scope.home
+        while current.parent is not None and not current.binds(name):
+            if current.deferred:
+                self._deferred_loads.add((scope, name))
+                return
+            current = current.parent.home
+        self._mark_runtime(scope, name)
+
+    def _mark_runtime(self, scope: _Scope, name: str) -> None:
+        binder = scope.binder(name)
+        if binder is not None and (record := self._direct_imports.get((binder, name))) is not None:
+            record.runtime_locals.add(name)
 
     def _walrus(self, node: ast.NamedExpr, scope: _Scope, live: bool, place: int) -> list[_Visit]:
         around = scope.home
         while around.is_comprehension and around.parent is not None:  # PEP 572
             around = around.parent.home
-        around.bind(node.target.id)
+        around.bind(node.target.id, live=live)
         return [(node.value, scope, live, place)]
 
     def _attribute(
@@ -1537,7 +1741,9 @@ class _Scanner:
             type_only = not live or binding.type_only or (place == _TYPE and self._postponed)
             local = ".".join(names[: index + 1])
             rest = tuple(names[index + 1 :])
-            self.uses.append(_ModuleUse(binding, rest, local, line, runtime, type_only))
+            self.uses.append(
+                _ModuleUse(binding, rest, local, scope.site(local), line, runtime, type_only)
+            )
 
     def _module_named(
         self, name: str, scope: _Scope, seen: frozenset[tuple[_Scope, str]] = frozenset()
@@ -1560,14 +1766,14 @@ class _Scanner:
             return binder.modules[name]
         if name in binder.others or name not in binder.aliases:
             return None
-        access, type_only = binder.aliases[name]
-        if access.getattr_at is not None and binder.binder("getattr") is not None:
+        access, type_only, where = binder.aliases[name]
+        if access.getattr_at is not None and where.binder("getattr") is not None:
             return None
         seen = seen | {(binder, name)}
-        base = self._module_named(access.parts[0], binder, seen)
+        base = self._module_named(access.parts[0], where, seen)
         if base is None:
             return None
-        found = self._module_path(base, access, binder, seen)
+        found = self._module_path(base, access, where, seen)
         return found._replace(type_only=True) if found and type_only else found
 
     def _module_path(
@@ -1585,9 +1791,9 @@ class _Scanner:
                 module = f"{module}.{part}"
                 continue
             default = access.defaults.get(index)
-            if not default or (base := self._module_named(default[0], binder, seen)) is None:
+            if not default or (base := self._module_named(default.parts[0], binder, seen)) is None:
                 return None
-            fallback = self._module_path(base, _Access(default, None, {}), binder, seen)
+            fallback = self._module_path(base, default, binder, seen)
             if fallback is None:
                 return None
             found = fallback._replace(
@@ -1829,7 +2035,7 @@ class SourceReader:
                 records.append(((module, via, use.local, at), [], [], via))
             name = rest[0] if rest else ""
             if name[:1].isupper() and use.runtime:
-                file.runtime_names.add(f"{module}.{name}")
+                file.runtime_names.add((use.binding.line, f"{module}.{name}"))
             if (is_private(name) or name[:1].isupper()) and (module, name) not in (
                 every if use.type_only else running
             ).names:
@@ -1848,6 +2054,8 @@ class SourceReader:
                     via=start,
                     module_alias=use.binding.alias,
                     import_line=use.binding.line,
+                    import_target=use.binding.target,
+                    local_line=use.local_line,
                 )
                 first = found.setdefault((*key, use.binding.line, use.binding.alias), record)
                 first.type_only = first.type_only and use.type_only
@@ -1863,7 +2071,7 @@ class SourceReader:
         when a private module lies on the way: its import is reported itself.
         """
         for package, attr in use.binding.fallback_for:
-            bindings = self.initializer(package).bindings
+            bindings = self.initializer(package).runtime_bindings
             if attr in bindings or "*" in bindings or "__getattr__" in bindings:
                 return None
         module, *imported = use.binding.module.split(".")

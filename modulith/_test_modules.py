@@ -80,6 +80,8 @@ def application_for(
         yield
     finally:
         application.packages.add(_application_package())
+        # A test may have started several apps before one of them succeeded.
+        application.packages.update(_runtime._applications)
         if _live_stores() != stores:
             sys.modules[_STORES]._reset_for_testing(keep=stores)
         calls = list(dict.fromkeys([*calls, *_runtime._reset_for_testing()]))

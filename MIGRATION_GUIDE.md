@@ -883,7 +883,7 @@ fields fit one.
 
 To check the outbox before you deploy, install this release in a second virtual
 environment next to your application's dependencies, and run this script with it
-from your project folder. It only reads:
+from your project folder. The script reads the outbox without changing any rows.
 
 ```python
 # check_stored_events.py
@@ -897,41 +897,42 @@ from sqlalchemy.ext.asyncio import create_async_engine
 sys.path.insert(0, ".")
 
 
-async def main(url: str) -> None:
+async def main(url: str) -> int:
     engine = create_async_engine(url)
-    async with engine.connect() as connection:
-        rows = await connection.execute(
-            text(
-                "SELECT id, event_type, payload FROM event_publications WHERE completed_at IS NULL"
-            )
-        )
-        waiting = rows.all()
-    await engine.dispose()
-    bad = 0
-    for row_id, event_type, payload in waiting:
-        try:
-            print(
-                JsonEventSerializer(allowed_event_types={event_type}).deserialize(
-                    payload, event_type
-                )
-            )
-        except Exception as error:
-            bad += 1
-            print(f"CANNOT READ {row_id}: {error}")
-    print(f"{len(waiting)} waiting, {bad} cannot be read")
+    query = text("SELECT id, event_type, payload FROM event_publications WHERE completed_at IS NULL")
+    waiting = bad = 0
+    try:
+        async with engine.connect() as connection, connection.stream(query) as rows:
+            async for row_id, event_type, payload in rows:
+                waiting += 1
+                try:
+                    reader = JsonEventSerializer(allowed_event_types={event_type})
+                    reader.deserialize(payload, event_type)
+                except (Exception, SystemExit) as error:
+                    bad += 1
+                    print(f"CANNOT READ {row_id}: {error}")
+    finally:
+        await engine.dispose()
+    print(f"{waiting} waiting, {bad} cannot be read")
+    return 1 if bad else 0
 
 
-asyncio.run(main(sys.argv[1]))
+sys.exit(asyncio.run(main(sys.argv[1])))
 ```
 
 ```bash
 python check_stored_events.py postgresql+asyncpg://user:pass@localhost/mydb
 ```
 
-If it reports a row, let 0.13.2 finish first: stop what publishes, wait until
-`modulith outbox status` shows `incomplete: 0`, then deploy. Note that passing
-`allowed_event_types={event_type}` allows every stored class here to check field
-decoding; if your application calls `JsonEventSerializer()` without
+The checker includes dead letters and exits with status 1 if any row is unreadable.
+If it fails, pause publishers and let 0.13.2 finish pending deliveries.
+`modulith outbox status` excludes dead letters from `incomplete`. Even at
+`incomplete: 0`, inspect `modulith outbox dead-letter` and resolve incompatible
+rows with the old version. Rerun the checker and confirm it exits successfully
+before you deploy. Check broker backlogs and dead letters separately.
+
+Passing `allowed_event_types={event_type}` lets the checker test field decoding
+for each stored class. If your application calls `JsonEventSerializer()` without
 `allowed_event_types`, stored classes must also be a `@dataclass` or marked
 `@event` (remove `allowed_event_types={event_type}` above to check that too).
 
@@ -970,6 +971,18 @@ defined in `shop.shared`, new outbox rows name
 imported function directly, and to partials of a function in orders itself.
 A worker with one matching binding can still deliver rows saved as
 `shop.shared.notify` unless another current listener owns that id.
+
+The same scoping applies when a plugin installs a partial for a module
+in `modulith_after_module_load`. A partial registered by the application
+root uses the application package as its prefix, as in
+`shop:shop.orders.send`.
+
+Older workers imported every hosted module before loading any manifests.
+Workers now load each manifest alongside its module, in discovery order.
+If a manifest imports a shared bound method, an old owner prefix may refer
+to a different instance. Cohosted workers leave these uncertain rows pending
+and may repeat a broker delivery. Check the old registration site before
+mapping a row to its shared-file id, such as `shop.shared:shop.contracts.Service.send`.
 
 If billing binds a function defined inside the orders module, its worker
 may never load the orders manifest. The unprefixed name could still

@@ -87,6 +87,7 @@ try:
         or_,
         select,
         text,
+        tuple_,
         type_coerce,
         update,
     )
@@ -109,9 +110,17 @@ try:
         AsyncConnection,
         AsyncEngine,
         AsyncSession,
+        async_scoped_session,
         async_sessionmaker,
     )
-    from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, object_session
+    from sqlalchemy.orm import (
+        DeclarativeBase,
+        Mapped,
+        Session,
+        mapped_column,
+        object_session,
+        scoped_session,
+    )
     from sqlalchemy.pool import AsyncAdaptedQueuePool, Pool, SingletonThreadPool, StaticPool
 except ImportError as exc:  # pragma: no cover — exercised in a subprocess test
     raise ImportError(
@@ -749,38 +758,161 @@ def _schedule_after_commit_dispatch(session: Session) -> None:
 def _start_deliveries(
     store: PostgresPublicationStore, session: Session, pending: list[UUID]
 ) -> None:
-    store._note_database(session, pending)
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    loop = running or outbox._running_retry_loop()
+    if loop is None:
+        logger.warning(
+            "after_commit fired without a running loop and no retry loop is running; "
+            "%d publication(s) stay saved until one is. Call outbox.start() in the "
+            "server's lifespan",
+            len(pending),
+        )
+        return
 
-    async def deliver(publication_id: UUID, slots: asyncio.Semaphore) -> None:
-        async with slots:
-            await store._dispatch_after_commit(publication_id)
+    written_to = store._written_database(session)
+    handoff = object()
+    with store._dispatch_lock:
+        if store._dispatch_closed or (outbox._store is store and outbox._shut_down):
+            # Shutdown has closed admission. The sweep on restart owns these rows.
+            return
+        store._handoffs[handoff] = loop
 
     def start() -> None:
-        loop = asyncio.get_running_loop()
-        with store._loop_pools_lock:
-            slots = store._delivery_slots.get(loop)
-            if slots is None:
-                slots = store._delivery_slots[loop] = asyncio.Semaphore(store._deliveries_at_once)
-        for publication_id in pending:
-            task = loop.create_task(deliver(publication_id, slots))
-            store._inflight.add(task)
-            task.add_done_callback(store._inflight.discard)
+        # Task factories can run application code or start a coroutine eagerly.
+        # Keep them outside the lock and only open the gate once tasks are tracked.
+        ready = asyncio.Event()
 
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        if not outbox._run_on_retry_loop(start):
-            logger.warning(
-                "after_commit fired without a running loop and no retry loop is running; "
-                "%d publication(s) stay saved until one is. Call outbox.start() in the "
-                "server's lifespan",
-                len(pending),
-            )
-    else:
+        async def deliver(publication_id: UUID, slots: asyncio.Semaphore) -> None:
+            await ready.wait()
+            async with slots:
+                if written_to is not None:
+                    store._written_to[publication_id] = written_to
+                await store._dispatch_after_commit(publication_id)
+
+        try:
+            with store._dispatch_lock:
+                if handoff not in store._handoffs:
+                    return
+                slots = store._delivery_slots.get(loop)
+                if slots is None:
+                    slots = store._delivery_slots[loop] = asyncio.Semaphore(
+                        store._deliveries_at_once
+                    )
+            for publication_id in pending:
+                task = loop.create_task(deliver(publication_id, slots))
+                with store._dispatch_lock:
+                    revoked = handoff not in store._handoffs
+                    if not revoked:
+                        store._inflight.add(task)
+                if revoked:
+                    task.cancel()
+                    return
+                task.add_done_callback(store._delivery_done)
+        finally:
+            with store._dispatch_lock:
+                admitted = store._handoffs.pop(handoff, None) is not None
+            if admitted:
+                ready.set()
+
+    if running is not None:
         start()
+        return
+    try:
+        loop.call_soon_threadsafe(start)
+    except BaseException:
+        with store._dispatch_lock:
+            store._handoffs.pop(handoff, None)
+        raise
 
 
 _SAVEPOINT_MARKS = "_modulith_savepoint_marks"
+_SQLITE_LOCKS = "_modulith_sqlite_locks"
+_sqlite_owners: weakref.WeakValueDictionary[Pool, asyncio.Task[Any]] = weakref.WeakValueDictionary()
+
+
+def _check_sqlite_owner(pool: Pool) -> None:
+    if _sqlite_owners.get(pool) is asyncio.current_task():
+        raise RuntimeError(
+            "Finish the bound SQLite transaction before opening another transaction "
+            "on the same single-connection pool."
+        )
+
+
+def _sqlite_pool_lock(pool: Pool) -> asyncio.Lock:
+    from .db_broker import _sqlite_static_locks
+
+    _check_sqlite_owner(pool)
+    return _sqlite_static_locks.setdefault(pool, asyncio.Lock())
+
+
+async def _hold_sqlite_pool(session: Session, pool: Pool) -> None:
+    """Keep the single connection until the outer transaction has checked it in."""
+    held = session.info.setdefault(_SQLITE_LOCKS, {})
+    if pool in held:
+        return
+    lock = _sqlite_pool_lock(pool)
+    task = asyncio.current_task()
+    assert task is not None
+    await lock.acquire()
+    _sqlite_owners[pool] = task
+
+    def release() -> None:
+        _sqlite_owners.pop(pool, None)
+        lock.release()
+
+    held[pool] = weakref.finalize(session, release)
+
+
+def _bound_sync_session() -> Any:
+    """Resolve a scoped proxy in its current scope without creating a new session."""
+    session = _bound_session()
+    if isinstance(session, (async_scoped_session, scoped_session)):
+        if not session.registry.has():
+            return None
+        session = session()
+    return getattr(session, "sync_session", session)
+
+
+def _protect_sqlite_transaction(session: Session, transaction: Any, connection: Any) -> None:
+    """Take the store's lock before the application's first statement, even before publish."""
+    if transaction.parent is not None or connection.dialect.name != "sqlite":
+        return
+    pool = connection.engine.pool
+    if not connection.dialect.is_async or not isinstance(pool, (StaticPool, SingletonThreadPool)):
+        return
+    bound = _bound_sync_session()
+    if "_modulith_pending" not in session.info and session.info is not getattr(bound, "info", None):
+        return
+    connection.connection.dbapi_connection.run_async(lambda _: _hold_sqlite_pool(session, pool))
+
+
+def _transaction_connections(session: Any) -> Collection[Any]:
+    # SQLAlchemy 2.1.7 exposed the transaction's connections publicly.
+    # Older releases keep them as keys of _connections.
+    root = session.get_transaction()
+    return getattr(root, "connections", getattr(root, "_connections", ()))
+
+
+def _begin_sqlite_outer_transaction(connection: Any, name: str | None) -> None:
+    """A first SAVEPOINT must not become SQLite's outermost transaction.
+
+    Legacy sqlite3 and aiosqlite defer BEGIN until the first DML statement.
+    RELEASE would then commit a savepoint's writes ahead of the bound
+    session's commit. Respect a BEGIN issued by the driver or the application.
+    """
+    if connection.dialect.name != "sqlite":
+        return
+    session = _bound_sync_session()
+    if not hasattr(session, "get_transaction"):
+        return
+    # This engine event also sees unrelated connections used inside the bound block.
+    if connection not in _transaction_connections(session):
+        return
+    if not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN")
 
 
 def _mark_savepoint_start(session: Session, transaction: Any) -> None:
@@ -844,6 +976,8 @@ def _discard_uncommitted_pending(session: Session, transaction: Any) -> None:
         return
     if transaction.parent is not None:
         return
+    for release in session.info.pop(_SQLITE_LOCKS, {}).values():
+        release()
     session.info.pop(_SAVEPOINT_MARKS, None)
     pending, types = _take_pending(session)
     if not pending:
@@ -868,11 +1002,13 @@ def _note_missing_schema(context: Any) -> None:
 
 
 _HOOKS: tuple[tuple[Any, str, Any], ...] = (
+    (Session, "after_begin", _protect_sqlite_transaction),
     (Session, "after_flush_postexec", _forget_flushed_rows),
     (Session, "before_commit", _readd_expunged_rows),
     (Session, "after_commit", _schedule_after_commit_dispatch),
     (Session, "after_transaction_create", _mark_savepoint_start),
     (Session, "after_transaction_end", _discard_uncommitted_pending),
+    (Engine, "savepoint", _begin_sqlite_outer_transaction),
     (Engine, "handle_error", _note_missing_schema),
 )
 
@@ -1003,11 +1139,25 @@ def _stored_trace_context(text: str | None) -> dict[str, str] | None:
     return carrier if isinstance(carrier, dict) else None
 
 
-def _hosted_rows(listeners: Collection[str]) -> Any:
-    """Rows for these listener ids, and broker-route rows any worker may send."""
+def _hosted_rows(
+    listeners: Collection[str], listener_filter: outbox._ListenerFilter | None = None
+) -> Any:
+    """Match the worker's bindings before a row occupies a slot or incurs a charge."""
+    listener = EventPublicationRow.listener
+    event = EventPublicationRow.event_type
+    hosted: ColumnElement[bool]
+    if listener_filter is None:
+        hosted = listener.in_(listeners)
+    else:
+        # Only a current id can establish ownership of an unregistered event.
+        # Let dispatch record its allowlist failure. An alias alone cannot.
+        hosted = or_(
+            tuple_(event, listener).in_(listener_filter.bindings),
+            and_(event.not_in(listener_filter.registered), listener.in_(listener_filter.current)),
+        )
     return or_(
-        EventPublicationRow.listener.in_(listeners),
-        EventPublicationRow.listener.startswith(BROKER_ROUTE_LISTENER_PREFIX, autoescape=True),
+        hosted,
+        listener.startswith(BROKER_ROUTE_LISTENER_PREFIX, autoescape=True),
     )
 
 
@@ -1357,6 +1507,9 @@ class PostgresPublicationStore:
         self.dead_letter_after_attempts = (
             dead_letter_after_attempts if dead_letter_after_attempts is not None else 10
         )
+        self._dispatch_lock = threading.Lock()
+        self._dispatch_closed = False
+        self._handoffs: dict[object, asyncio.AbstractEventLoop] = {}
         self._inflight: set[asyncio.Task[None]] = set()
         # Without a limit, one commit's thousands of deliveries would queue for the
         # pool until every one timed out.
@@ -1618,10 +1771,20 @@ class PostgresPublicationStore:
         command that counts, lists or purges may read a large table for longer.
         SQLite is a local file with a lock limit of its own."""
         own = self._pools_of_this_loop()
-        async with (self._sessionmaker if own is None else own.sessionmaker)() as session:
-            if self._engine.dialect.name == "sqlite":
-                yield session
-                return
+        sessions = self._sessionmaker if own is None else own.sessionmaker
+        if self._engine.dialect.name == "sqlite":
+            pool = self._engine.sync_engine.pool
+            if isinstance(pool, (StaticPool, SingletonThreadPool)):
+                # Every checkout can be the same physical transaction. Even
+                # closing a reader can roll back a concurrent claim. Share the
+                # broker's pool lock through checkin, never across a listener.
+                async with _sqlite_pool_lock(pool), sessions() as session:
+                    yield session
+            else:
+                async with sessions() as session:
+                    yield session
+            return
+        async with sessions() as session:
             engine = self._engine if own is None else own.engine
             conn = await self._opened(session.connection(), engine)
             if patience is None:
@@ -1657,7 +1820,7 @@ class PostgresPublicationStore:
         pool: Any = engine.sync_engine.pool
         pool_wait = (pool.timeout() or 0.0) if isinstance(pool, AsyncAdaptedQueuePool) else 0.0
         limit = max(_ANSWER_TIMEOUT_S, pool_wait + 1.0)
-        if outbox._being_cancelled():
+        if outbox._being_cancelled() or outbox._releasing_on_stop.get():
             limit = _CLOSE_TIMEOUT_S
         loop = asyncio.get_running_loop()
         started_at = loop.time()
@@ -1690,7 +1853,7 @@ class PostgresPublicationStore:
         def check() -> None:
             nonlocal timer, waited
             left = started_at + seconds - loop.time()
-            if left > 0 and not task.cancelling():
+            if left > 0 and not task.cancelling() and not outbox._releasing_on_stop.get():
                 timer = loop.call_later(min(left, _CLOSE_TIMEOUT_S), check)
                 return
             waited = seconds if left <= 0 else loop.time() - started_at
@@ -1822,6 +1985,14 @@ class PostgresPublicationStore:
             owner = object_session(row)
             assert owner is not None  # add() just attached the row
             _enqueue(owner, row)
+            # The application may have checked out its connection before
+            # binding the session or installing the store's after_begin hook.
+            pool = self._engine.sync_engine.pool
+            if self._engine.dialect.name == "sqlite" and isinstance(
+                pool, (StaticPool, SingletonThreadPool)
+            ):
+                if any(conn.engine.pool is pool for conn in _transaction_connections(owner)):
+                    await _hold_sqlite_pool(owner, pool)
             return
 
         async with self._open_session() as s:
@@ -1881,6 +2052,7 @@ class PostgresPublicationStore:
         older_than: timedelta,
         *,
         listeners: Collection[str] | None = None,
+        listener_filter: outbox._ListenerFilter | None = None,
         limit: int = 100,
         backoff_seconds: Sequence[float] | None = None,
     ) -> list[EventPublication]:
@@ -1888,7 +2060,7 @@ class PostgresPublicationStore:
         least-recently-attempted first (never-attempted rows sort by
         ``published_at``). The outbox passes its ``claim_batch_size``.
 
-        ``listeners`` and ``backoff_seconds`` narrow the rows as
+        ``listeners``, ``listener_filter`` and ``backoff_seconds`` narrow the rows as
         ``claim_batch``'s do: a process-per-module worker passes the listener
         ids it hosts, so a sibling worker's backlog never fills the window and
         hides its own rows. ``None`` returns every row.
@@ -1940,7 +2112,7 @@ class PostgresPublicationStore:
                 .limit(limit)
             )
             if listeners is not None:
-                stmt = stmt.where(_hosted_rows(listeners))
+                stmt = stmt.where(_hosted_rows(listeners, listener_filter))
             if backoff_seconds:
                 dead_after = self.dead_letter_after_attempts
                 stmt = stmt.where(_due_rows(backoff_seconds, dead_after, now, dialect))
@@ -2011,7 +2183,9 @@ class PostgresPublicationStore:
             )
             return int((await s.execute(stmt)).scalar_one())
 
-    async def count_unknown_listeners(self, known: Collection[str]) -> dict[str, int]:
+    async def count_unknown_listeners(
+        self, known: Collection[str], *, listener_filter: outbox._ListenerFilter | None = None
+    ) -> dict[str, int]:
         """Count the retryable incomplete publications of each listener id
         outside ``known``, leaving out broker-route rows (any worker sends
         those). See ``outbox.unknown_listeners``."""
@@ -2021,7 +2195,7 @@ class PostgresPublicationStore:
                 .where(
                     EventPublicationRow.completed_at.is_(None),
                     EventPublicationRow.is_dead_lettered.is_(False),
-                    ~_hosted_rows(known),
+                    ~_hosted_rows(known, listener_filter),
                 )
                 .group_by(EventPublicationRow.listener)
             )
@@ -2276,6 +2450,7 @@ class PostgresPublicationStore:
         older_than: timedelta,
         exclude_ids: Collection[UUID] = (),
         listeners: Collection[str] | None = None,
+        listener_filter: outbox._ListenerFilter | None = None,
         backoff_seconds: Sequence[float] | None = None,
     ) -> list[EventPublication]:
         """Atomically claim up to ``batch_size`` claimable rows and COMMIT
@@ -2313,7 +2488,8 @@ class PostgresPublicationStore:
         ``listeners`` are the listener ids a process-per-module worker hosts:
         only rows for those, and broker-route rows (any worker may send them),
         are claimed, so a sibling worker's rows are left alone and never
-        occupy a batch slot. ``None`` claims every row.
+        occupy a batch slot. The outbox also supplies ``listener_filter`` to
+        distinguish the events bound to each id. ``None`` claims every row.
 
         ``backoff_seconds`` is the outbox's retry backoff by attempt count
         (the wait after a row's k-th attempt is entry ``k - 1``, the last
@@ -2343,7 +2519,7 @@ class PostgresPublicationStore:
         if exclude_ids:
             stmt = stmt.where(EventPublicationRow.id.not_in(exclude_ids))
         if listeners is not None:
-            stmt = stmt.where(_hosted_rows(listeners))
+            stmt = stmt.where(_hosted_rows(listeners, listener_filter))
         if backoff_seconds:
             dead_after = self.dead_letter_after_attempts
             stmt = stmt.where(_due_rows(backoff_seconds, dead_after, now, dialect))
@@ -2534,48 +2710,93 @@ class PostgresPublicationStore:
         off, unless ``take_lapsed``, as for ``outbox retry``: this takes such a
         row over uncharged. The caller delivers the row at once, so the claim
         marks its dispatch as started."""
-        now = datetime.now(UTC)
-        until = now + timedelta(seconds=lease_seconds)
+        from ._delivery_dispatch import _wait_for_store_task
+
+        # Check the caller before moving the store session to a separate task.
+        if self._engine.dialect.name == "sqlite":
+            _check_sqlite_owner(self._engine.sync_engine.pool)
         token = uuid4().hex
+        # Cancelling a driver await does not tell us whether COMMIT landed.
+        # Let the session finish first, even when cancellation is repeated.
+        claim = asyncio.create_task(
+            self._claim_one(publication_id, token, owner, lease_seconds, take_lapsed)
+        )
+        cancelled = await _wait_for_store_task(claim)
+        try:
+            if cancelled is not None:
+                if not claim.cancelled():
+                    claim.exception()  # observe an error even when the stop wins
+                raise cancelled
+            row = claim.result()
+            if row is None:
+                return None
+            # Check the clock after both session exits. A caller explicitly
+            # requesting a lapsed claim still gets its token.
+            until = _aware(row.claim_until)
+            if lease_seconds <= 0 or (until is not None and until > datetime.now(UTC)):
+                pub = _row_to_pub(row)
+                pub.claim_token = token
+                return pub
+        except BaseException:
+            await outbox._release_claim(self, publication_id, token)
+            raise
+        await outbox._release_claim(self, publication_id, token)
+        return None
+
+    async def _claim_one(
+        self, publication_id: UUID, token: str, owner: str, lease_seconds: float, take_lapsed: bool
+    ) -> EventPublicationRow | None:
         async with self._open_session() as s:
-            previous_token = None
-            if take_lapsed:
-                previous_token = await s.scalar(
-                    select(EventPublicationRow.claim_token).where(
-                        EventPublicationRow.id == publication_id
-                    )
-                )
+            previous_token = await self._lock_for_dispatch(s, publication_id)
+            now = datetime.now(UTC)
             claimed = await _try_claim_row(
                 s,
                 publication_id,
-                previous_token=previous_token,
+                previous_token=previous_token if take_lapsed else None,
                 now=now,
                 dialect=self._engine.dialect.name,
                 values={
                     "claim_owner": owner,
                     "claim_token": token,
-                    "claim_until": until,
+                    "claim_until": now + timedelta(seconds=lease_seconds),
                     "dispatch_started": True,
                 },
             )
             await s.commit()
-            if not claimed:
-                return None
-            row = await s.get(EventPublicationRow, publication_id)
-            if row is None:
-                return None
-            pub = _row_to_pub(row)
-            pub.claim_token = token
-            return pub
+        if not claimed:
+            return None
+        # The lease may have changed hands during COMMIT, a commit hook, or
+        # session cleanup. Check ownership and completion in a fresh transaction.
+        async with self._open_session() as s:
+            return await s.scalar(
+                select(EventPublicationRow).where(
+                    _owned_claim(publication_id, token),
+                    EventPublicationRow.is_dead_lettered.is_(False),
+                )
+            )
 
-    async def renew_claim(self, publication_id: UUID, token: str, lease_seconds: float) -> bool:
-        """Extend a still-held claim's lease. Returns False (no write applied)
-        if ``token`` no longer matches the row's current claim — the lease
-        already expired and/or a peer sweeper reclaimed it; the caller must
-        stop dispatching and let the new claimant own it. A completed row
-        also returns False, so the sweep's pre-dispatch re-arm doubles as a
-        completion check: an unfenced completion (``mark_complete``) keeps
-        the token in place.
+    async def _lock_for_dispatch(self, s: AsyncSession, publication_id: UUID) -> str | None:
+        """Wait for conflicting locks before starting the lease clock."""
+        if self._engine.dialect.name == "sqlite":
+            connection = await s.connection()
+            # In rollback-journal mode a reader can hold up COMMIT even
+            # after BEGIN IMMEDIATE. Don't nest an application-issued BEGIN.
+            driver = (await connection.get_raw_connection()).driver_connection
+            if driver is not None and not driver.in_transaction:
+                await connection.exec_driver_sql("BEGIN EXCLUSIVE")
+        return await s.scalar(
+            select(EventPublicationRow.claim_token)
+            .where(EventPublicationRow.id == publication_id)
+            .with_for_update()
+        )
+
+    async def renew_claim(
+        self, publication_id: UUID, token: str, lease_seconds: float, *, for_dispatch: bool = False
+    ) -> bool:
+        """Extend a still-held claim's lease. With ``for_dispatch``, verify the
+        token still owns a live, incomplete row after commit. Even an unfenced
+        completion (``mark_complete``) that leaves the token in place prevents
+        the sweep from starting dispatch.
 
         A positive renewal also marks the row's dispatch as started: the sweep
         renews each row just before handing it to its listener, and renews it
@@ -2588,6 +2809,32 @@ class PostgresPublicationStore:
         starting), and a delivery cancelled by a stop, rather than hold it for
         the full lease. A released row is never charged.
         """
+        if not for_dispatch:
+            return await self._write_renewal(publication_id, token, lease_seconds)
+        try:
+            if not await self._write_renewal(publication_id, token, lease_seconds):
+                return False
+            # COMMIT and session cleanup can outlast the lease. As for a
+            # single claim, check the clock after both sessions have closed.
+            async with self._open_session() as s:
+                until = await s.scalar(
+                    select(EventPublicationRow.claim_until).where(
+                        _owned_claim(publication_id, token),
+                        EventPublicationRow.is_dead_lettered.is_(False),
+                    )
+                )
+            expires = _aware(until)
+            if expires is not None and expires > datetime.now(UTC):
+                return True
+        except Exception:
+            # The dispatch-start mark may have committed even on error. Only
+            # admission can undo it safely, never a running listener's renewal.
+            await outbox._release_claim(self, publication_id, token)
+            raise
+        await outbox._release_claim(self, publication_id, token)
+        return False
+
+    async def _write_renewal(self, publication_id: UUID, token: str, lease_seconds: float) -> bool:
         values: dict[str, Any]
         if lease_seconds <= 0:
             values = {
@@ -2846,16 +3093,17 @@ class PostgresPublicationStore:
 
     # ----- Dispatch + lifecycle -------------------------------------------
 
-    def _note_database(self, session: Session, pending: list[UUID]) -> None:
-        """Remember where ``session`` wrote ``pending``, for ``_report_missing_row``."""
+    def _written_database(self, session: Session) -> str | None:
+        """Identify a possibly different database for ``_report_missing_row``."""
         try:
             name = _database_name(session.get_bind(mapper=sa_inspect(EventPublicationRow)))
         except Exception:
             # A get_bind() of the application's; this is only for a log message.
             logger.debug("cannot tell which database a session wrote to", exc_info=True)
-            return
+            return None
         if name != self.store_location and name not in self._same_database:
-            self._written_to.update(dict.fromkeys(pending, name))
+            return name
+        return None
 
     def _report_missing_row(self, publication_id: UUID, written_to: str | None) -> None:
         """Say why a committed row cannot be found where this store looks."""
@@ -2945,6 +3193,8 @@ class PostgresPublicationStore:
                         pub.id,
                     )
                     return
+                # A sweep may have already claimed this row. Let that sweep
+                # dispatch while our conditional UPDATE is still pending.
                 claimed = await self.claim_publication(
                     pub.id,
                     owner=outbox._claim_owner,
@@ -2954,8 +3204,12 @@ class PostgresPublicationStore:
                     logger.debug(
                         "after-commit dispatch: publication %s is claimed elsewhere", pub.id
                     )
-                else:
-                    await outbox._dispatch_with_lease_renewal(claimed)
+                    return
+                with outbox._reserve_delivery(pub.id) as held:
+                    if held:
+                        await outbox._dispatch_with_lease_renewal(claimed, reserved=True)
+                    elif claimed.claim_token:
+                        await outbox._release_claim(self, pub.id, claimed.claim_token)
             elif outbox._claim_strategy == "advisory_lock":
                 await outbox._dispatch_under_advisory_lock(pub)
             else:
@@ -2976,6 +3230,10 @@ class PostgresPublicationStore:
         finally:
             _current_session.reset(token)
 
+    def _delivery_done(self, task: asyncio.Task[None]) -> None:
+        with self._dispatch_lock:
+            self._inflight.discard(task)
+
     async def wait_for_dispatch(self) -> None:
         """Await all in-flight after-commit dispatch tasks (test/shutdown aid).
 
@@ -2990,6 +3248,10 @@ class PostgresPublicationStore:
         technique ``modulith.builtin.outbox.shutdown()`` uses for the retry
         task.
 
+        A sync commit registers its handoff before scheduling the callback.
+        A cancelled drain revokes any callbacks still queued, so resuming a
+        stopped loop cannot start a fresh delivery.
+
         A finished task is dropped here instead of waiting for the done
         callback that removes it, which its loop runs one step later: on
         Python 3.12+ ``asyncio.gather()`` over finished tasks completes
@@ -3003,15 +3265,24 @@ class PostgresPublicationStore:
         await self._drain(timeout=None)
 
     async def _wait_for_dispatch(self, *, stopping: bool = False) -> None:
-        await asyncio.sleep(0)  # deliveries a thread handed to this loop start here
         requested: set[asyncio.Task[None]] = set()
+        running = asyncio.get_running_loop()
         while True:
-            try:
-                running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
-            except RuntimeError:
-                running = None
+            with self._dispatch_lock:
+                abandoned = [
+                    key for key, loop in self._handoffs.items() if stopping or loop.is_closed()
+                ]
+                for key in abandoned:
+                    del self._handoffs[key]
+                queued = bool(self._handoffs)
+                tasks = list(self._inflight)
+            if abandoned:
+                logger.warning(
+                    "leaving %d queued after-commit batch(es) for the retry sweep",
+                    len(abandoned),
+                )
             pending = []
-            for task in list(self._inflight):
+            for task in tasks:
                 if not task.done() and not task.get_loop().is_closed():
                     if stopping:
                         if task in requested:
@@ -3020,7 +3291,7 @@ class PostgresPublicationStore:
                         _cancel_task_threadsafe(task)
                     pending.append(task)
                     continue
-                self._inflight.discard(task)
+                self._delivery_done(task)
                 if not task.done():
                     logger.warning(
                         "after-commit dispatch task %s was stranded on a closed event loop; "
@@ -3028,6 +3299,9 @@ class PostgresPublicationStore:
                         task.get_name(),
                     )
             if not pending:
+                if queued:
+                    await asyncio.sleep(0.01)
+                    continue
                 return
             same_loop = [task for task in pending if task.get_loop() is running]
             foreign_loop = [task for task in pending if task.get_loop() is not running]
@@ -3053,7 +3327,9 @@ class PostgresPublicationStore:
             await self._wait_for_dispatch(stopping=True)
             raise
         except TimeoutError:
-            if any(not task.done() for task in list(self._inflight)):
+            with self._dispatch_lock:
+                unfinished = bool(self._handoffs) or any(not task.done() for task in self._inflight)
+            if unfinished:
                 logger.warning(
                     "after-commit deliveries did not finish before the outbox had to stop. "
                     "Requesting cancellation. Incomplete events stay saved to be delivered again"
@@ -3086,7 +3362,13 @@ class PostgresPublicationStore:
         configured store's retry sweep delivers them), but nothing is
         dispatched or logged at that commit.
         """
+        with self._dispatch_lock:
+            self._dispatch_closed = True
         await self._drain(timeout)
+        await self._dispose_after_drain()
+
+    async def _dispose_after_drain(self) -> None:
+        """Close store-owned pools after public disposal or the shared shutdown drain."""
         self._disposed = True
         if self._lock_engine is not None:
             await _close_engine(self._lock_engine)
@@ -3107,6 +3389,7 @@ class PostgresPublicationStore:
         ``outbox.configure()`` refused, where nothing was dispatched.
         """
         global _active_store, _hook_installed
+        self._dispatch_closed = True
         self._disposed = True
         self._remove_pool_listeners()
         if self in _store_stack:
@@ -3143,7 +3426,10 @@ def _reset_for_testing(keep: Collection[PostgresPublicationStore] = ()) -> None:
     dropped = [store for store in _store_stack if store not in keep]
     _store_stack[:] = [store for store in _store_stack if store in keep]
     for store in dropped:
-        for task in list(store._inflight):
+        with store._dispatch_lock:
+            store._handoffs.clear()
+            tasks = list(store._inflight)
+        for task in tasks:
             _cancel_task_threadsafe(task)
         store._remove_pool_listeners()
     _active_store = _store_stack[-1] if _store_stack else None
@@ -3171,6 +3457,9 @@ def _forget_loop_pools_in_child() -> None:
         store._pool_loop_ref = None
         store._loop_pools = {}
         store._loop_pools_lock = threading.Lock()
+        store._dispatch_lock = threading.Lock()
+        store._handoffs.clear()
+        store._inflight.clear()
 
 
 if hasattr(os, "register_at_fork"):  # absent on Windows
