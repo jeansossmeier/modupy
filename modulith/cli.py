@@ -2434,8 +2434,14 @@ def events(
         False,
         "--update-schemas",
         help="Record the fields of every event in .modulith-event-schemas.json, here or beside "
-        "pyproject.toml. Commit it, and `modulith verify` fails on a change that stored events "
-        "cannot survive",
+        "pyproject.toml. This accepts breaking changes. Commit it to check future changes "
+        "with `modulith verify`",
+    ),
+    migrate_schemas: bool = typer.Option(
+        False,
+        "--migrate-schemas",
+        help="Upgrade an existing schema record on unchanged event definitions. Warn about "
+        "unknown compatibility and leave the record untouched on any known breaking change",
     ),
 ) -> None:
     """Show who publishes each event, and who listens to it.
@@ -2450,6 +2456,8 @@ def events(
     from . import _events
     from .builtin._source import scan_module, shared_scan
 
+    if migrate_schemas and (update_schemas or name is not None or as_json):
+        _fail("--migrate-schemas upgrades the existing record. Use it alone.")
     if update_schemas and (name is not None or as_json):
         _fail("--update-schemas records every event and prints no list; use it alone")
     _mute_broker_default_announcements()  # this command uses no broker
@@ -2463,8 +2471,8 @@ def events(
     rt = _bootstrap_or_exit(inspection=True)
     if not rt.modules:
         _exit_without_modules(rt)
-    if update_schemas:
-        _update_schemas_or_exit(rt)
+    if update_schemas or migrate_schemas:
+        _update_schemas_or_exit(rt, migrate=migrate_schemas)
         return
     assert rt.config is not None
     with shared_scan():
@@ -2495,17 +2503,33 @@ def events(
     typer.echo(_from_cwd(rt, _events.render(flows, gaps, summary)))
 
 
-def _update_schemas_or_exit(rt: Runtime) -> None:
-    """Record every event class as it is now, naming the breaking changes this accepts."""
+def _update_schemas_or_exit(rt: Runtime, *, migrate: bool) -> None:
+    """Only an explicit update can accept a known breaking change."""
     from . import _schemas
     from .builtin._source import shared_scan
 
     path = _schemas.record_path()
     try:
-        recorded = _schemas.load_record(path) or {}
+        recorded = _schemas.load_record(path)
+        if recorded is None:
+            if migrate:
+                _fail(
+                    f"No record to migrate at {path}. "
+                    "Create one with `modulith events --update-schemas`."
+                )
+            recorded = {}
         with shared_scan() as reader:
             reader.import_errors = {}
             events = _schemas.event_classes(rt.modules, recorded)
+        changes = _schemas.compare(recorded, events)
+        breaking = [change for change in changes if change.breaking]
+        for change in changes:
+            if change.uncertain:
+                typer.echo(f"warning: {change.message}", err=True)
+        if migrate and breaking:
+            for change in breaking:
+                typer.echo(change.message, err=True)
+            _fail(f"Breaking changes found. {path} was left unchanged.")
         count = _schemas.write_record(path, events, recorded)
     except ConfigurationError as exc:
         _fail(str(exc))
@@ -2515,10 +2539,8 @@ def _update_schemas_or_exit(rt: Runtime) -> None:
         kept = ", ".join(n.rpartition(".")[2] for n in failure.events if n in recorded)
         left = f" The old entry of {kept} stays." if kept else ""
         typer.echo(_from_cwd(rt, f"warning: {failure} cannot be recorded.{left}"), err=True)
-    if recorded:
-        for change in _schemas.compare(recorded, events):
-            if change.breaking:
-                typer.echo(f"accepted: {change.message}")
+    for change in breaking:
+        typer.echo(f"accepted: {change.message}")
     typer.echo(f"recorded {count} event schema(s) in {path}. Commit it.")
 
 

@@ -1102,6 +1102,7 @@ class _Reader:
     def __init__(self) -> None:
         self.trail: list[Any] = []
         self.culprit: tuple[_Shape, Any] | None = None
+        self.stored_as: str | None = None
         self.kept: dict[int, tuple[Any, _Shape, str]] = {}
         self.strict = False
         self.dry = False
@@ -1123,6 +1124,7 @@ class _Reader:
         """
         if type(raw) is not dict:
             raise ValueError("the payload is not a JSON object")
+        self.stored_as = stored_as
         if stored_as is not None:
             takes = _schema(cls, self.schemas).takes
             if takes is not None and not takes.issuperset(raw):
@@ -1867,7 +1869,20 @@ class _EnumShape(_ChoiceShape):
 
     def read_key(self, text: str, r: _Reader) -> Any:
         if text in self.keys:
-            return self.ambiguous_keys.get(text, self.keys[text])
+            chosen = self.ambiguous_keys.get(text)
+            if chosen is None:
+                return self.keys[text]
+            # Old writers could store either member under this spelling. Only
+            # warn on a stored row, never on a trial read or a writer's check.
+            if r.stored_as is not None and not r.dry:
+                _warn_once(
+                    (r.stored_as, self.tag, text),
+                    f"{r.stored_as} has an ambiguous stored key {_quoted(text)}. "
+                    f"Reading it as {self.cls.__qualname__}.{chosen.name} following 0.13.2 "
+                    "precedence. The JSON cannot identify the original enum member. "
+                    "Check the producer before replaying older rows.",
+                )
+            return chosen
         if self._numbered:
             return self._call(text, int(text), r)
         return self.read(text, r)
@@ -2137,7 +2152,7 @@ class _DictShape(_ContainerShape):
             except Exception:
                 w.unreadable(key, shape)
                 continue
-            if isinstance(key, Enum) and type(decoded) is type(key) and decoded is not key:
+            if isinstance(key, Enum) and isinstance(decoded, Enum) and decoded is not key:
                 raise _Refused(
                     f"dict key {_quoted(key)} would be read as {_quoted(decoded)}. "
                     "Use distinct JSON keys for enum members"
