@@ -408,17 +408,17 @@ def _find_cross_module_imports(
         source = _module_of(root, file.path)
         if source is None:
             continue
-        bindings: dict[tuple[str, str | None], _Crossing] = {}
+        bindings: dict[tuple[str, int, str | None], _Crossing] = {}
+        by_module: dict[str, _Crossing] = {}
         # Resolve imports before their uses, then parent modules before their
         # children, even for an alias assigned below a function that uses it.
         for record in sorted(file.imports, key=lambda r: r.via.count(".") if r.via else -1):
             target = module(record.target_module)
             if target is None or target in (source, contracts_module):
                 continue
+            site = record.import_line or record.line, record.module_alias
             if record.via is not None and module(record.via) == target:
-                group = bindings.get((record.via, record.module_alias)) or bindings.get(
-                    (record.via, None)
-                )
+                group = bindings.get((record.via, *site)) or by_module.get(record.via)
                 if group is None:
                     continue
                 group.uses.append(record)
@@ -426,10 +426,10 @@ def _find_cross_module_imports(
                 group = _Crossing(record)
                 crossing[source, target].append(group)
             if record.module_alias is not None:
-                bindings[record.target_module, record.module_alias] = group
+                bindings[(record.target_module, *site)] = group
             # An assignment alias or a use through the root package can have
             # a different spelling from the import that already names it.
-            bindings.setdefault((record.target_module, None), group)
+            by_module.setdefault(record.target_module, group)
     return crossing
 
 

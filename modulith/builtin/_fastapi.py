@@ -289,6 +289,8 @@ class _Names(ast.NodeVisitor):
         # how often the module's own code (not a function's ``global``) binds each name
         self.module_bindings: Counter[str] = Counter()
         self.module_calls: dict[str, list[ast.Call]] = {}  # each ``name = <call>`` of the module's
+        # Single assignments of dotted names, for aliases of typing.Annotated.
+        self._aliases: dict[tuple[_Scope, str], list[str]] = {}
         # (scope, name) -> each class (the ``class`` statement) or import (its target) the
         # scope's own code binds the name to, numbered in source order
         self._bound: dict[tuple[_Scope, str], list[tuple[int, ast.ClassDef | str]]] = {}
@@ -341,6 +343,32 @@ class _Names(ast.NodeVisitor):
         parts = _dotted_name(node)
         found = self._lookup(parts, scope) if parts else None
         return found if isinstance(found, str) else None
+
+    def is_annotated(self, node: ast.expr, scope: _Scope) -> bool:
+        """Follow a single assignment per name in the scope that evaluated its value."""
+        parts = _dotted_name(node)
+        seen: set[tuple[_Scope, str]] = set()
+        names = self
+        outer = self.run.depth
+        try:
+            while parts:
+                # Resolve an assigned module first (``t = typing``, then ``t.Annotated``).
+                binder = scope.binder(parts[0])
+                prefix = binder is not None and (binder, parts[0]) in names._aliases
+                found = names._lookup(parts[:1] if prefix else parts, scope)
+                if not isinstance(found, tuple):
+                    return found in _ANNOTATED
+                names, scope, name = found
+                key = scope, name
+                target = names._aliases.get(key)
+                if not target or key in seen:
+                    break
+                seen.add(key)
+                self.run.at(self.run.reached)
+                parts = [*target, *parts[1:]] if prefix else target
+        finally:
+            self.run.depth = outer
+        return False
 
     def calls(
         self, node: ast.expr | None, scope: _Scope
@@ -940,6 +968,7 @@ class _Names(ast.NodeVisitor):
             # the module ran (see ``_rebinds``).
             self._globals.add((start, name))
             return scope
+        self._aliases.pop((scope, name), None)
         if isinstance(target, str):
             scope.imported.setdefault(name, []).append(target)
         else:
@@ -1013,11 +1042,24 @@ class _Names(ast.NodeVisitor):
 
     def visit_Assign(self, node: ast.Assign | ast.AnnAssign) -> None:
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        parts = _dotted_name(node.value) if node.value is not None else None
+        aliases = [
+            target.id
+            for target in targets
+            if parts
+            and not self._type_checking
+            and isinstance(target, ast.Name)
+            and not self._scope.binds(target.id)
+            and target.id not in self._scope.declared
+        ]
         if self._scope is self.module and isinstance(node.value, ast.Call):
             for target in targets:
                 if isinstance(target, ast.Name):
                     self.module_calls.setdefault(target.id, []).append(node.value)
         self.generic_visit(node)
+        if parts:
+            for name in aliases:
+                self._aliases[self._scope, name] = parts
 
     visit_AnnAssign = visit_Assign
 
@@ -1370,7 +1412,7 @@ def _annotated_items(node: ast.AST, names: _Names, scope: _Scope) -> list[ast.ex
         isinstance(node, ast.Subscript)
         and isinstance(node.slice, ast.Tuple)
         and node.slice.elts
-        and names.origin(node.value, scope) in _ANNOTATED
+        and names.is_annotated(node.value, scope)
     ):
         return node.slice.elts
     return None

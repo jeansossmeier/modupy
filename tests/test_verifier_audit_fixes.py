@@ -201,17 +201,26 @@ def test_nested_test_listeners_are_not_application_modules(make_fake_app, tmp_pa
 @pytest.mark.parametrize(
     "registration",
     [
-        "from modulith import listener as on\n@on\nasync def handle(event: object): ...\n",
+        "from modulith import listener as on\n@on\nasync def handle(event: Run): ...\n",
         "from fastapi import APIRouter as Router\nrouter = Router()\n",
+        "if __name__:\n    from modulith import listener as on\n"
+        "    @on\n    async def handle(event: Run): ...\n",
+        "from fastapi import APIRouter as Router\n"
+        "try:\n    if __name__:\n        router = Router()\nfinally:\n    pass\n",
+        "from modulith import listener\nasync def handle(event: Run): ...\n"
+        "if __name__:\n    listener(handle)\n",
     ],
 )
 def test_production_tests_package_with_aliased_registration(
     make_fake_app, tmp_path: Path, registration: str
 ) -> None:
-    from modulith.builtin.discovery import modulith_discover_modules
+    from modulith.builtin.discovery import _import_failures, modulith_discover_modules
 
     pkg = make_fake_app(
-        {"orders": "_store = {}\n", "tests": "from ..orders import _store\n" + registration},
+        {
+            "orders": "_store = {}\n",
+            "tests": "from ..orders import _store\nclass Run: ...\n" + registration,
+        },
         extra_files={
             "tests/test_business.py": "from ..orders import _store\n",
             "tests/conftest.py": "from ..orders import _store\n",
@@ -221,11 +230,40 @@ def test_production_tests_package_with_aliased_registration(
 
     modules = modulith_discover_modules(pkg)
     assert [m.name for m in modules] == ["orders", "tests"]
+    assert not _import_failures
     violations = verifier.modulith_verify_module(modules[1], modules)
     assert [(v.rule, v.location) for v in violations] == [
         ("no-internal-imports", "fakeapp/tests/__init__.py:1")
     ]
     assert audit_codebase(tmp_path / pkg).flagged_imports == {("tests", "orders"): 1}
+
+
+def test_inactive_test_registrations_do_not_make_a_production_package(
+    make_fake_app, tmp_path: Path
+) -> None:
+    from modulith.builtin.discovery import modulith_discover_modules
+
+    pkg = make_fake_app(
+        {
+            "orders": "",
+            "tests": """
+                from typing import TYPE_CHECKING as checking
+                if checking:
+                    router = APIRouter()
+                def fixture():
+                    @listener
+                    def capture(event): ...
+                raise AssertionError("test helpers must not be imported")
+            """,
+        },
+        extra_files={
+            "tests/test_business.py": "if True:\n    router = APIRouter()\n",
+            "tests/tests/test_fixtures.py": "",
+            "tests/tests/helpers.py": "if True:\n    router = APIRouter()\n",
+        },
+    )
+    assert [m.name for m in modulith_discover_modules(pkg)] == ["orders"]
+    assert set(audit_codebase(tmp_path / pkg).proposed_modules) == {"orders"}
 
 
 def test_audit_cli_warns_when_only_root_files_were_found(tmp_path: Path) -> None:
@@ -1020,6 +1058,44 @@ def test_getattr_follows_a_module_default_only_for_a_missing_attribute(
     assert [(v.rule, v.location) for v in violations] == expected
 
 
+@pytest.mark.parametrize(
+    "access",
+    [
+        'getattr(fakeapp, "gone", inventory)._private',
+        'getattr(fakeapp, "gone", inventory).models._hidden',
+        'getattr(getattr(fakeapp, "gone", inventory), "_private")',
+        'getattr(fakeapp, "gone", fakeapp.inventory)._private',
+        'stock: object = getattr(fakeapp, "gone", inventory)\nstock._private',
+        'stock = getattr(fakeapp, "gone", inventory).models\nstock._hidden',
+    ],
+)
+@pytest.mark.parametrize("present", [False, True])
+def test_getattr_fallback_retains_the_remaining_path(
+    make_fake_app, tmp_path: Path, access: str, present: bool
+) -> None:
+    violations = _orders_violations(
+        make_fake_app,
+        "import fakeapp\nfrom fakeapp import inventory\n" + access,
+        extra_files={"__init__.py": "gone = object()\n" if present else ""},
+    )
+    assert [v.rule for v in violations] == ([] if present else ["no-internal-imports"])
+    assert not any(verifier.refuses_start(v) for v in violations)
+    result = audit_codebase(tmp_path / "fakeapp")
+    assert result.flagged_imports == {("orders", "inventory"): int(not present)}
+
+
+def test_annotated_module_alias_preserves_private_uses(make_fake_app) -> None:
+    found = _verify_orders(
+        make_fake_app,
+        """
+        from fakeapp import inventory
+        stock: object = inventory
+        stock._private
+        """,
+    )
+    assert found == [("no-internal-imports", "4")]
+
+
 def test_nested_getattr_defaults_are_scanned_as_separate_expressions(make_fake_app) -> None:
     found = _verify_orders(
         make_fake_app,
@@ -1047,6 +1123,9 @@ def test_a_shadowed_getattr_with_a_default_only_reads_its_arguments(make_fake_ap
 
         def g(getattr):
             return getattr(fakeapp, "inventory", fakeapp.inventory._fallback)._cache
+
+        def h(getattr):
+            return getattr(fakeapp, "gone", fakeapp.inventory)._cache
         """,
         deny_all=True,
     )
@@ -1111,6 +1190,29 @@ def test_audit_preserves_each_module_binding_and_its_uses(make_fake_app, tmp_pat
     result = audit_codebase(tmp_path / "fakeapp")
 
     assert [edge[:3] for edge in result.cross_module_imports] == [("orders", "inventory", 3)]
+    assert result.flagged_imports == {("orders", "inventory"): 2}
+
+
+@pytest.mark.parametrize("alias", ["stock", "other"])
+@pytest.mark.parametrize("private", ["_store", "_cache"])
+def test_audit_counts_each_lexical_import_site(
+    make_fake_app, tmp_path: Path, alias: str, private: str
+) -> None:
+    violations = _orders_violations(
+        make_fake_app,
+        f"""
+        def first():
+            import fakeapp.inventory as stock
+            return stock._store
+
+        def second():
+            from fakeapp import inventory as {alias}
+            return {alias}.{private}
+        """,
+    )
+    assert [v.rule for v in violations] == ["no-internal-imports"] * 2
+    result = audit_codebase(tmp_path / "fakeapp")
+    assert [edge[:3] for edge in result.cross_module_imports] == [("orders", "inventory", 2)]
     assert result.flagged_imports == {("orders", "inventory"): 2}
 
 
@@ -1329,6 +1431,56 @@ def test_fastapi_providers_match_the_dependency_graph(make_fake_app, typing_modu
     assert [dep.call for dep in graph.dependencies] == [orders.Item] + [orders.provider] * 3
     assert _flagged_types(violations) == "Note, Stock, Tool"
     assert _flagged_types([v for v in violations if verifier.refuses_start(v)]) == "Tool"
+
+
+@pytest.mark.parametrize(
+    "alias",
+    [
+        "import typing\nAnnotated = typing.Annotated",
+        "import typing\nt = typing\nAnnotated = t.Annotated",
+        "import typing_extensions as t\nA = t.Annotated\nAnnotated: object = A",
+        "from .markers import A as Annotated",
+    ],
+)
+def test_assigned_annotated_matches_fastapi_at_strict_startup(make_fake_app, alias: str) -> None:
+    from importlib import import_module
+
+    from fastapi.dependencies.utils import get_dependant
+
+    from modulith.runtime import _runtime
+
+    violations = _orders_violations(
+        make_fake_app,
+        f"{alias}\n"
+        "from fastapi import Depends\n"
+        "from fakeapp.inventory.models import Item\n"
+        "def handler(item: Annotated[Item, Depends()]): ...\n",
+        extra_files={"orders/markers.py": "import typing\nA = typing.Annotated\n"},
+    )
+    orders = import_module("fakeapp.orders")
+    graph = get_dependant(path="/", call=orders.handler)
+    assert [dep.call for dep in graph.dependencies] == [orders.Item]
+    assert not violations
+    _runtime.configure(package="fakeapp", strict_boundaries=True)
+    _runtime.ensure_bootstrapped()
+
+
+def test_assigned_annotated_requires_a_unique_binding_and_a_class_dependency(make_fake_app) -> None:
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        import typing
+        from fastapi import Depends
+        from fakeapp.inventory.models import Item, Note, Stock
+        A = typing.Annotated
+        B = typing.Annotated
+        B = tuple
+        def handler(item: A[Item, Depends(provider)], stock: B[Stock, Depends()]): ...
+        def make(A):
+            def handler(note: A[Note, Depends()]): ...
+        """,
+    )
+    assert _flagged_types(violations) == "Item, Note, Stock"
 
 
 def test_fastapi_follows_an_annotated_reexport_and_literal_keyword_arguments(make_fake_app) -> None:
