@@ -2661,6 +2661,7 @@ def extract(
     """
     from .builtin import verifier
     from .extract import (
+        app_listener_inventory,
         extraction_blockers,
         import_closure,
         installed_copy_location,
@@ -2726,6 +2727,10 @@ def extract(
 
     notes = blockers if (blockers and force) else []
     try:
+        if main := _find_app(cfg.package):
+            # Discovery and the running app may register the same handler.
+            # Require the larger count for each binding, without double counting.
+            expected_listeners |= app_listener_inventory(cfg.package, target.package, main)
         written = write_extraction(
             cfg=cfg,
             module=module,

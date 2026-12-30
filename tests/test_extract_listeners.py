@@ -36,6 +36,41 @@ listener(notify)
 
 
 @pytest.mark.parametrize("flags", [[], ["--force"]])
+@pytest.mark.parametrize("factory", [False, True], ids=["router", "routerless-factory"])
+def test_extract_checks_listeners_imported_only_by_the_app_entry_point(
+    flags, factory, make_fake_app, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    if factory:
+        mail = ""
+        main = "def app():\n    import fakeapp.mail.handlers\n    return FastAPI()\n"
+    else:
+        mail = "from fastapi import APIRouter\nrouter = APIRouter()\n"
+        main = (
+            "from fakeapp.mail import router, handlers\n"
+            "app = FastAPI()\napp.include_router(router)\n"
+        )
+    make_fake_app(
+        {"mail": mail},
+        extra_files={
+            "contracts.py": _CONTRACTS,
+            "mail/handlers.py": _LISTENER,
+            "main.py": "from fastapi import FastAPI\n" + main,
+        },
+    )
+    output = tmp_path / "services" / "mail-service"
+
+    result = runner.invoke(app, ["extract", "mail", "--output", str(output), *flags])
+
+    assert result.exit_code == 1, result.output
+    assert "missing listener registration" in result.stderr
+    assert "fakeapp.mail.handlers.notify for fakeapp.contracts.Notice" in result.stderr
+    assert "fakeapp.main" not in sys.modules
+    assert "fakeapp.mail.handlers" not in sys.modules
+    assert not output.parent.exists()
+
+
+@pytest.mark.parametrize("flags", [[], ["--force"]])
 def test_extract_refuses_to_lose_a_listener_only_a_sibling_imported(
     flags, make_fake_app, monkeypatch, tmp_path
 ):

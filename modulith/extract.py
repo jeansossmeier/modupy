@@ -24,6 +24,7 @@ import sys
 import tempfile
 import tomllib
 from collections import Counter
+from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -33,6 +34,8 @@ from .k8s import single_host_broker
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
+
+    from packaging.requirements import Requirement
 
     from .config import Configuration
     from .runtime import Runtime
@@ -251,6 +254,7 @@ if app_package:
     module = dotted.removeprefix(app_package + ".")
     from modulith import runtime
     from modulith._worker import _bootstrap_worker, _load_worker_modules
+    from modulith.config import _broker_url_in_secret
     from modulith.extract import _uncovered_plugins, listener_inventory
     from modulith.runtime import _inspection_bootstrap, _runtime
 
@@ -269,14 +273,7 @@ if app_package:
             setattr(manager.hook, name, hook)
         return manager
 
-    # The CLI already handled verification (including --force) in the source.
-    token = _inspection_bootstrap.set(True)
-    runtime.create_plugin_manager = import_only_manager
-    try:
-        _bootstrap_worker(app_package)
-    finally:
-        runtime.create_plugin_manager = create_manager
-        _inspection_bootstrap.reset(token)
+# Start before plugins can populate sys.modules or import application code.
 loaded_before = set(sys.modules)
 # Top-level packages each top-level package imports, recorded also when the
 # imported module is already loaded. An import neither hook sees, such as one
@@ -304,6 +301,17 @@ def recording_import_module(name, package=None):
 
 builtins.__import__, importlib.import_module = recording_import, recording_import_module
 if app_package:
+    # The CLI already handled verification (including --force) in the source.
+    # The operator supplies the broker URL when the real worker starts.
+    token = _inspection_bootstrap.set(True)
+    deferred_url = _broker_url_in_secret.set(True)
+    runtime.create_plugin_manager = import_only_manager
+    try:
+        _bootstrap_worker(app_package)
+    finally:
+        runtime.create_plugin_manager = create_manager
+        _broker_url_in_secret.reset(deferred_url)
+        _inspection_bootstrap.reset(token)
     _load_worker_modules(app_package, [module])
     listeners = listener_inventory(_runtime, dotted)
 else:
@@ -431,6 +439,69 @@ def _last_frame(stderr_lines: list[str], gate_root: Path) -> str | None:
     return None
 
 
+def _run_import_check(
+    command: Sequence[str], *, cwd: Path, env: dict[str, str] | None, failure: str
+) -> dict[str, Any]:
+    # Descendants can hold a pipe open past the child's exit. Capture only
+    # stderr, in a file, so even an import that starts a process is bounded.
+    with tempfile.TemporaryFile() as stderr_file:
+        try:
+            returncode = subprocess.run(
+                [sys.executable, "-B", "-c", *command],
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_file,
+                timeout=_IMPORT_CHECK_TIMEOUT,
+            ).returncode
+        except subprocess.TimeoutExpired:
+            raise ValueError(f"{failure}: import timed out") from None
+        stderr_file.seek(0)
+        lines = stderr_file.read().decode(errors="replace").strip().splitlines()
+    if returncode != 0:
+        reason = lines[-1] if lines else f"exit code {returncode}"
+        frame = _last_frame(lines, cwd)
+        where = f" (at {frame})" if frame else ""
+        raise ValueError(f"{failure}: {reason}{where}")
+    for line in reversed(lines):
+        if line.startswith(_IMPORT_REPORT):
+            report: dict[str, Any] = json.loads(line.removeprefix(_IMPORT_REPORT))
+            return report
+    raise ValueError(f"{failure}: import check exited without a report")
+
+
+def _inspect_source(package: str, dotted: str, main: str) -> None:
+    """Run only in the child. Let the app configure itself before discovery."""
+    from ._inspect import _load_app
+    from .runtime import _inspection_bootstrap, _runtime
+
+    _inspection_bootstrap.set(True)
+    _runtime.configure(package=package)
+    entry = importlib.import_module(main)
+    if callable(getattr(entry, "app", None)):
+        _load_app(f"{main}:app")  # includes application factories
+    _runtime.ensure_bootstrapped()
+    report = {"listeners": listener_inventory(_runtime, dotted)}
+    print(f"\n{_IMPORT_REPORT}{json.dumps(report)}", file=sys.stderr, flush=True)
+
+
+def app_listener_inventory(package: str, dotted: str, main: str) -> Counter[str]:
+    """Include listeners only the source entry point imports, even without an HTTP router."""
+    report = _run_import_check(
+        [
+            "import sys; from modulith.extract import _inspect_source; _inspect_source(*sys.argv[1:])",
+            package,
+            dotted,
+            main,
+        ],
+        cwd=Path.cwd(),
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)},
+        failure=f"cannot inspect listener registrations in {main}",
+    )
+    return Counter(report["listeners"])
+
+
 def _worker_environment(root: Path) -> dict[str, str]:
     """Use the generated worker settings, without the monolith's environment overrides."""
     env = {
@@ -479,83 +550,56 @@ def _check_imports(
     Runs the extracted module's code, which is acceptable because extract is
     a trusted-source tool that already imports the app to discover modules.
     The child runs on a throw-away copy of *root*, so files that import writes
-    never reach the published output. Its stderr goes to a temporary file and
-    its stdout nowhere: ``subprocess.run`` waits for a pipe's EOF, which a
-    descendant the import leaves running would hold open past the child's exit.
+    never reach the published output.
     """
     with tempfile.TemporaryDirectory(prefix=f".{root.name}.gate.", dir=root.parent) as scratch:
         gate_root = Path(scratch) / root.name
         shutil.copytree(root, gate_root)
-        with tempfile.TemporaryFile() as stderr_file:
-            try:
-                returncode = subprocess.run(
-                    [
-                        sys.executable,
-                        "-B",
-                        "-c",
-                        _IMPORT_CHECK,
-                        str(gate_root),
-                        dotted,
-                        str(source),
-                        json.dumps(sorted(declared)),
-                        json.dumps(sorted(covered)),
-                        worker[0] if worker is not None else "",
-                        *also,
-                    ],
-                    cwd=gate_root,
-                    env=_worker_environment(gate_root) if worker is not None else None,
-                    stdout=subprocess.DEVNULL,
-                    stderr=stderr_file,
-                    timeout=_IMPORT_CHECK_TIMEOUT,
-                ).returncode
-            except subprocess.TimeoutExpired:
-                raise ValueError(f"importing {dotted} from the extracted tree timed out") from None
-            stderr_file.seek(0)
-            lines = stderr_file.read().decode(errors="replace").strip().splitlines()
-    if returncode != 0:
-        reason = lines[-1] if lines else f"exit code {returncode}"
-        frame = _last_frame(lines, gate_root)
-        where = f" (at {frame})" if frame else ""
-        raise ValueError(f"the extracted service cannot import {dotted}: {reason}{where}")
-    for line in reversed(lines):
-        if line.startswith(_IMPORT_REPORT):
-            report = json.loads(line.removeprefix(_IMPORT_REPORT))
-            distributions: list[str] = report["distributions"]
-            if worker is not None and (missing := worker[1] - Counter(report["listeners"])):
-                raise ValueError(
-                    f"the extracted worker for {dotted} is missing listener registration(s): "
-                    f"{', '.join(sorted(missing.elements()))}. Import the listeners from "
-                    f"{dotted} itself so they register without its siblings."
-                )
-            return distributions
-    raise ValueError(f"the import check for {dotted} exited without a report")
+        report = _run_import_check(
+            [
+                _IMPORT_CHECK,
+                str(gate_root),
+                dotted,
+                str(source),
+                json.dumps(sorted(declared)),
+                json.dumps(sorted(covered)),
+                worker[0] if worker is not None else "",
+                *also,
+            ],
+            cwd=gate_root,
+            env=_worker_environment(gate_root) if worker is not None else None,
+            failure=f"the extracted service cannot import {dotted}",
+        )
+    if worker is not None and (missing := worker[1] - Counter(report["listeners"])):
+        raise ValueError(
+            f"the extracted worker for {dotted} is missing listener registration(s): "
+            f"{', '.join(sorted(missing.elements()))}. Import the listeners from "
+            f"{dotted} itself so they register without its siblings or the app entry point."
+        )
+    distributions: list[str] = report["distributions"]
+    return distributions
 
 
 def _canonical_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-_EXTRA_MARKER = re.compile(r"""extra\s*==\s*['"]([^'"]+)['"]""")
+def _applies(requirement: Requirement, extras: Collection[str] = ()) -> bool:
+    marker = requirement.marker
+    return marker is None or any(marker.evaluate({"extra": extra}) for extra in extras or ("",))
 
 
 def _declared_distributions(dependencies: list[str]) -> set[str]:
-    """Canonical names of the distributions installing *dependencies* brings in, transitively.
+    """Follow active dependency edges in the extracting environment's metadata."""
+    from packaging.requirements import Requirement
 
-    Reads the extracting environment's metadata. A requirement gated on an
-    extra counts only when that extra is requested; other environment
-    markers are ignored, so the result can overstate what a platform installs.
-    """
     declared: set[str] = set()
     seen: set[tuple[str, frozenset[str]]] = set()
-    pending = list(dependencies)
+    pending = [req for req in map(Requirement, dependencies) if _applies(req)]
     while pending:
-        match = _REQUIREMENT_HEAD.match(pending.pop())
-        if match is None:
-            continue
-        name = _canonical_name(match.group(1))
-        extras = frozenset(
-            _canonical_name(extra) for extra in (match.group(2) or "").split(",") if extra.strip()
-        )
+        req = pending.pop()
+        name = _canonical_name(req.name)
+        extras = frozenset(map(_canonical_name, req.extras))
         if (name, extras) in seen:
             continue
         seen.add((name, extras))
@@ -564,10 +608,9 @@ def _declared_distributions(dependencies: list[str]) -> set[str]:
             requires = importlib.metadata.requires(name) or []
         except importlib.metadata.PackageNotFoundError:
             continue
-        for requirement in requires:
-            gates = {_canonical_name(extra) for extra in _EXTRA_MARKER.findall(requirement)}
-            if not gates or gates & extras:
-                pending.append(requirement)
+        for child in map(Requirement, requires):
+            if _applies(child, extras):
+                pending.append(child)
     return declared
 
 
@@ -608,46 +651,39 @@ def _toml_scalar(value: Any) -> str:
     return json.dumps(value)
 
 
-_REQUIREMENT_HEAD = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[([^\]]*)\])?")
-
-
-def _is_modupy_requirement(dep: str) -> bool:
-    match = _REQUIREMENT_HEAD.match(dep)
-    return match is not None and _canonical_name(match.group(1)) == "modupy"
-
-
-def _extract_modupy_extras(source_deps: list[str]) -> set[str]:
-    for dep in source_deps:
-        match = _REQUIREMENT_HEAD.match(dep)
-        if match and _is_modupy_requirement(dep):
-            return {extra.strip() for extra in (match.group(2) or "").split(",") if extra.strip()}
-    return set()
-
-
 def _dependencies(cfg: Configuration, source_deps: list[str]) -> list[str]:
-    extras = ["fastapi", "cli"]
-    if cfg.broker == "redis-streams":
-        extras.append("redis")
-    elif cfg.broker == "database":
-        extras.append("database")
-    if cfg.outbox == "postgres" and "database" not in extras:
-        extras.append("database")
-    if cfg.outbox == "postgres":
-        extras.append("postgres")
-
-    source_extras = _extract_modupy_extras(source_deps)
-    merged_extras = sorted(set(extras) | source_extras)
+    from packaging.requirements import Requirement
 
     from . import __version__
 
-    dependencies = [f"modupy[{','.join(merged_extras)}]=={__version__}"]
-    dependencies.extend(dep for dep in source_deps if not _is_modupy_requirement(dep))
+    extras = {"fastapi", "cli"}
+    if cfg.broker == "redis-streams":
+        extras.add("redis")
+    if cfg.broker == "database" or cfg.outbox == "postgres":
+        extras.add("database")
+    if cfg.outbox == "postgres":
+        extras.add("postgres")
+
+    others = []
+    has_psycopg = False
+    for dep in source_deps:
+        req = Requirement(dep)
+        name = _canonical_name(req.name)
+        if name == "modupy":
+            if _applies(req):
+                extras.update(map(_canonical_name, req.extras))
+        else:
+            others.append(dep)
+            if name == "psycopg" and _applies(req):
+                has_psycopg = True
+
+    dependencies = [f"modupy[{','.join(sorted(extras))}]=={__version__}", *others]
     broker_url = _configured_broker_url(cfg.broker_options)
     if (
         cfg.broker == "database"
         and isinstance(broker_url, str)
         and broker_url.startswith(("postgres://", "postgresql"))
-        and not any(dep.lower().startswith("psycopg") for dep in dependencies)
+        and not has_psycopg
     ):
         dependencies.append("psycopg[binary]>=3.1,<4.0")
     return dependencies
@@ -714,13 +750,18 @@ def _render_pyproject(
     dependencies = _dependencies(cfg, source_deps)
     assert cfg.package is not None
     root_package = cfg.package.split(".", 1)[0]
+    # Distribution names must start with an ASCII letter or digit. Keep the
+    # actual Python package name intact for imports and worker selection.
+    distribution = module
+    if not module.isascii() or module.startswith("_"):
+        distribution = "modupy-" + module.encode("punycode").decode("ascii").rstrip("-")
     lines = [
         "[build-system]",
         'requires = ["hatchling>=1.27"]',
         'build-backend = "hatchling.build"',
         "",
         "[project]",
-        f"name = {_toml_scalar(f'{module}-service')}",
+        f"name = {_toml_scalar(f'{distribution}-service')}",
         'version = "0.1.0"',
         f"requires-python = {_toml_scalar(requires_python or f'>={_image_python(None)}')}",
         f"dependencies = {_toml_scalar(dependencies)}",
@@ -1203,9 +1244,14 @@ def write_extraction(
     if resolved_output == source_root or resolved_output.is_relative_to(source_root):
         raise ValueError(f"--output {output} is inside source package {source_root}")
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
+    created_parents = []
+    staging = None
     try:
+        for parent in reversed(output.parents):
+            if not parent.is_dir():
+                parent.mkdir()
+                created_parents.append(parent)
+        staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
         written = _populate_extraction(
             cfg=cfg,
             module=module,
@@ -1279,7 +1325,11 @@ def write_extraction(
             output.rmdir()
         staging.replace(output)
     except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+        for parent in reversed(created_parents):
+            with suppress(OSError):  # Never remove files added by another writer.
+                parent.rmdir()
         raise
     return written
 

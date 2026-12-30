@@ -196,12 +196,13 @@ def test_extract_interrupt_removes_the_staging_directory(make_fake_app, monkeypa
     assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith(".")) == []
 
 
-def test_extract_generated_project_builds_a_wheel(make_fake_app, monkeypatch, tmp_path):
+@pytest.mark.parametrize("module", ["orders", "cobrança"])
+def test_extract_generated_project_builds_a_wheel(module, make_fake_app, monkeypatch, tmp_path):
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
-    make_fake_app({"orders": ""}, extra_files={"contracts/__init__.py": ""})
-    out_dir = tmp_path / "orders-service"
+    make_fake_app({module: ""}, extra_files={"contracts/__init__.py": ""})
+    out_dir = tmp_path / f"{module}-service"
 
-    result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
+    result = runner.invoke(app, ["extract", module, "--output", str(out_dir)])
     assert result.exit_code == 0, result.output
 
     dist_dir = tmp_path / "dist"
@@ -408,14 +409,16 @@ def test_extract_refuses_an_impossible_python_image_even_with_force(
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     make_fake_app({"orders": ""})
     (tmp_path / "pyproject.toml").write_text(f'[project]\nrequires-python = "{requires}"\n')
-    output = tmp_path / "orders-service"
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    output = existing / "new" / "services" / "orders-service"
 
     result = runner.invoke(app, ["extract", "orders", "--output", str(output), "--force"])
 
     assert result.exit_code == 1, result.output
     assert "requires-python" in result.stderr
     assert requires in result.stderr
-    assert not output.exists()
+    assert list(existing.iterdir()) == []
 
 
 def test_the_image_does_not_run_as_root_and_owns_what_the_service_writes(
@@ -665,6 +668,87 @@ def test_database_broker_postgres_migration_has_sync_driver_and_packaged_config(
     assert "MODULITH_OUTBOX_URL=... modulith migrate" in readme
     assert "schema=orders" not in readme  # the service's outbox store reads the default schema
     assert "PostgreSQL requires `psycopg[binary]`" in readme
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_extracted_worker_can_run_a_handler_requiring_a_repeated_modupy_extra(
+    reverse, make_fake_app, tmp_path
+):
+    make_fake_app(
+        {
+            "orders": "from modulith import listener\n"
+            "from fakeapp.contracts import Notice\n"
+            "@listener\nasync def handle(event: Notice):\n"
+            "    from sqlalchemy import text\n"
+            "    return str(text('SELECT 1'))\n"
+        },
+        extra_files={"contracts.py": "class Notice: pass\n"},
+    )
+    deps = ["modupy[cli]", "Modupy[database]", 'modupy[otel]; python_version < "3"']
+    if reverse:
+        deps.reverse()
+    (tmp_path / "pyproject.toml").write_text(
+        f"[project]\ndependencies = {deps!r}\n[tool.modulith]\npackage = 'fakeapp'\n"
+    )
+    output = tmp_path / "orders-service"
+
+    result = runner.invoke(app, ["extract", "orders", "--output", str(output)])
+
+    assert result.exit_code == 0, result.output
+    project = tomllib.loads((output / "pyproject.toml").read_text())["project"]
+    assert project["dependencies"] == [f"modupy[cli,database,fastapi]=={__version__}"]
+    worker = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import asyncio\n"
+            "from modulith._worker import create_app\n"
+            "from modulith.runtime import _runtime\n"
+            "create_app()\n"
+            "from fakeapp.contracts import Notice\n"
+            "handler, = _runtime.event_bus.listeners_for(Notice)\n"
+            "print(asyncio.run(handler(Notice())))\n",
+        ],
+        cwd=output,
+        env=extract._worker_environment(output),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (worker.returncode, worker.stdout.strip()) == (0, "SELECT 1"), worker.stderr
+
+
+@pytest.mark.parametrize("flags", [[], ["--force"]])
+def test_production_database_worker_requires_the_url_only_at_startup(
+    flags, make_fake_app, monkeypatch, tmp_path
+):
+    make_fake_app({"orders": ""})
+    monkeypatch.delenv("MODULITH_BROKER_URL", raising=False)
+    url = "postgresql+asyncpg://db/production_orders"
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\ntopology = "processes"\n'
+        'production = true\nbroker = "database"\noutbox = "memory"\n'
+        f'[tool.modulith.broker_options]\nurl = "{url}"\n'
+    )
+    output = tmp_path / "orders-service"
+
+    result = runner.invoke(app, ["extract", "orders", "--output", str(output), *flags])
+
+    assert result.exit_code == 0, result.output
+    assert all(url not in path.read_text() for path in output.rglob("*") if path.is_file())
+    settings = extract._worker_environment(output)
+    assert settings["MODULITH_BROKER_URL"] == ""
+    command = [sys.executable, "-c", "from modulith._worker import create_app; create_app()"]
+    missing = subprocess.run(
+        command, cwd=output, env=settings, capture_output=True, text=True, timeout=60
+    )
+    assert missing.returncode != 0
+    assert "MODULITH_BROKER_URL" in missing.stderr
+    settings["MODULITH_BROKER_URL"] = url
+    configured = subprocess.run(
+        command, cwd=output, env=settings, capture_output=True, text=True, timeout=60
+    )
+    assert configured.returncode == 0, configured.stderr
 
 
 def test_render_pyproject_preserves_modupy_extras_from_source():
@@ -1081,6 +1165,28 @@ def test_extract_nonempty_output_dir_blocks_even_with_force(make_fake_app, monke
     result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir), "--force"])
 
     assert result.exit_code == 1, result.output
+
+
+def test_failed_extraction_keeps_a_file_added_to_a_new_parent(make_fake_app, monkeypatch, tmp_path):
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    shared = tmp_path / "shared"
+    output = shared / "nested" / "orders-service"
+    make_fake_app(
+        {
+            "orders": _IN_GATE
+            + "from pathlib import Path\n"
+            + "if IN_GATE:\n"
+            + f"    Path({str(shared / 'other')!r}).write_text('keep')\n"
+            + "    raise RuntimeError('staging failed')\n"
+        }
+    )
+
+    result = runner.invoke(app, ["extract", "orders", "--force", "--output", str(output)])
+
+    assert result.exit_code == 1, result.output
+    assert "staging failed" in result.stderr
+    assert not output.parent.exists()
+    assert (shared / "other").read_text() == "keep"
 
 
 def test_extract_preserves_support_for_existing_empty_output(make_fake_app, monkeypatch, tmp_path):
@@ -1969,6 +2075,101 @@ def test_extract_notes_a_distribution_the_module_imports_after_a_dependency_load
     listed = [line for line in notes.splitlines() if line.startswith("- ")]
     assert listed == ["- `optlib`"], notes
     assert "optlib" in result.stderr
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_extract_reports_an_app_import_cached_by_plugin_bootstrap(
+    direct, make_fake_app, monkeypatch, tmp_path, tmp_path_factory, request
+):
+    libs = tmp_path_factory.mktemp("plugins")
+    _dependency_with_an_optional_import(monkeypatch, tmp_path, libs, "import optlib")
+    (libs / "hostlib-1.0.dist-info/entry_points.txt").write_text("[modulith]\nhost = hostlib\n")
+    for name in ("hostlib", "optlib"):
+        request.addfinalizer(lambda name=name: sys.modules.pop(name, None))
+    make_fake_app({"orders": "import optlib\n" if direct else ""})
+    output = tmp_path / "orders-service"
+
+    result = runner.invoke(app, ["extract", "orders", "--output", str(output)])
+
+    assert result.exit_code == 0, result.output
+    assert ("optlib" in result.stderr) is direct
+    assert ("- `optlib`" in (output / "README.md").read_text()) is direct
+
+
+@pytest.mark.parametrize(
+    ("dependency", "requires", "installed"),
+    [
+        ("mail-plugin; sys_platform == 'never'", "", False),
+        ("bundle[mail]", "mail-plugin; extra == 'mail' and sys_platform == 'never'", False),
+        ("bundle[other]", "mail-plugin; extra == 'mail'", False),
+        ("bundle[mail]", "mail-plugin; extra == 'mail' and sys_platform != 'never'", True),
+    ],
+)
+def test_extract_only_counts_plugins_installed_by_applicable_requirements(
+    dependency, requires, installed, make_fake_app, monkeypatch, tmp_path, tmp_path_factory, request
+):
+    libs = tmp_path_factory.mktemp("plugins")
+    _installed_sibling(libs, "mailplugin", "mail-plugin")
+    _installed_sibling(libs, "bundle", "bundle")
+    if requires:
+        with (libs / "bundle-1.0.dist-info/METADATA").open("a") as metadata:
+            metadata.write(f"Requires-Dist: {requires}\n")
+    (libs / "mail_plugin-1.0.dist-info/entry_points.txt").write_text(
+        "[modulith]\nmailplugin = mailplugin\n"
+    )
+    (libs / "mailplugin/__init__.py").write_text(
+        "from modulith import hookimpl\n"
+        "@hookimpl\n"
+        "def modulith_after_module_load(module):\n"
+        "    if module.name == 'mail':\n"
+        "        import fakeapp.mail.handlers\n"
+    )
+    request.addfinalizer(lambda: sys.modules.pop("mailplugin", None))
+    monkeypatch.syspath_prepend(str(libs))
+    monkeypatch.setenv(
+        "PYTHONPATH", os.pathsep.join(filter(None, [str(libs), os.environ.get("PYTHONPATH")]))
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\ndependencies = ["{dependency}"]\n[tool.modulith]\npackage = "fakeapp"\n'
+    )
+    make_fake_app(
+        {"mail": ""},
+        extra_files={
+            "contracts.py": "class Notice: pass\n",
+            "mail/handlers.py": "from modulith import listener\n"
+            "from fakeapp.contracts import Notice\n"
+            "@listener\nasync def notify(event: Notice): pass\n",
+        },
+    )
+    output = tmp_path / "mail-service"
+
+    result = runner.invoke(app, ["extract", "mail", "--force", "--output", str(output)])
+
+    if not installed:
+        assert result.exit_code == 1, result.output
+        assert "missing listener registration" in result.stderr
+        assert "fakeapp.mail.handlers.notify" in result.stderr
+        assert not output.exists()
+        return
+
+    assert result.exit_code == 0, result.output
+    worker = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from modulith._worker import create_app\n"
+            "from modulith.runtime import _runtime\n"
+            "create_app()\n"
+            "from fakeapp.contracts import Notice\n"
+            "print([h.__name__ for h in _runtime.event_bus.listeners_for(Notice)])",
+        ],
+        cwd=output,
+        env=extract._worker_environment(output),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (worker.returncode, worker.stdout.strip()) == (0, "['notify']"), worker.stderr
 
 
 def test_extract_does_not_start_plugin_transports_in_the_staged_worker(
