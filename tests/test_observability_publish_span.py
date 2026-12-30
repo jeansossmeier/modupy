@@ -23,6 +23,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from opentelemetry import trace
 from opentelemetry.sdk.trace import Span, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -299,6 +300,125 @@ class PendingStore(FailingStore):
 
     async def mark_complete(self, publication_id: UUID) -> None:
         self.pending.completed_at = datetime.now(UTC)
+
+
+def _pending_retry(listener: Any) -> EventPublication:
+    serializer = JsonEventSerializer(allowed_event_types=[RetriedEvt])
+    pending = EventPublication(
+        id=uuid4(),
+        payload=serializer.serialize(RetriedEvt(1)),
+        event_type=f"{RetriedEvt.__module__}.{RetriedEvt.__qualname__}",
+        listener=outbox._listener_id(listener),
+        published_at=datetime.now(UTC),
+    )
+    outbox.configure(PendingStore(pending), serializer, start_loop=False)
+    return pending
+
+
+@pytest.mark.parametrize("via_outbox", [False, True], ids=["direct", "force-retry"])
+@pytest.mark.parametrize("cancel_at", ["dispatch", "completion"])
+async def test_cancelled_nested_dispatch_does_not_finish_the_outer_listener(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    via_outbox: bool,
+    cancel_at: str,
+) -> None:
+    error = ValueError("outer listener failed")
+    seen: list[int] = []
+
+    class Observer:
+        @hookimpl(wrapper=True)
+        def modulith_on_listener_dispatch(self, event: Any) -> Iterator[None]:
+            if cancel_at == "dispatch" and isinstance(event, RetriedEvt):
+                raise asyncio.CancelledError
+            yield
+
+        @hookimpl(wrapper=True)
+        def modulith_on_listener_complete(self, event: Any) -> Iterator[None]:
+            if cancel_at == "completion" and isinstance(event, RetriedEvt):
+                raise asyncio.CancelledError
+            yield
+
+    async def inner(evt: RetriedEvt) -> None:
+        seen.append(evt.x)
+
+    async def outer(evt: DurableEvt) -> None:
+        span = trace.get_current_span()
+        if via_outbox:
+            assert await outbox.force_retry(_pending_retry(inner).id) == "retried"
+        else:
+            await _runtime.publish(RetriedEvt(1))
+        assert trace.get_current_span() is span
+        assert span.is_recording()
+        raise error
+
+    monkeypatch.setenv("MODULITH_DEV_EVENTS", "1")
+    configure(package="modulith_w3r4obs_metatest", auto_discover=False)
+    _runtime._extra_plugins.append(Observer())
+    _runtime.register_listener(DurableEvt, outer)
+    _runtime.register_listener(RetriedEvt, inner)
+    with pytest.raises(ValueError) as caught:
+        await _runtime.publish(DurableEvt(0))
+    assert caught.value is error
+    assert seen == [1]
+    *nested, dispatch = _dispatch_spans(span_exporter)
+    assert dispatch.status.status_code is StatusCode.ERROR
+    assert dispatch.status.description == str(error)
+    outer_line, *below = capsys.readouterr().out.splitlines()
+    assert "outer FAILED" in outer_line
+    assert "inner " not in outer_line
+    if cancel_at == "completion":
+        (child,) = nested
+        assert child.status.status_code is StatusCode.UNSET
+        assert "inner " in below[0]
+    else:
+        assert not nested
+
+
+@pytest.mark.parametrize("via_outbox", [False, True], ids=["direct", "force-retry"])
+async def test_cancelled_completion_closes_dispatch_before_the_next_publish(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    via_outbox: bool,
+) -> None:
+    error = ValueError("listener failed")
+
+    class Observer:
+        @hookimpl(wrapper=True)
+        def modulith_on_listener_complete(self, event: Any) -> Iterator[None]:
+            if isinstance(event, RetriedEvt):
+                raise asyncio.CancelledError
+            yield
+
+    async def listener(evt: RetriedEvt) -> None:
+        if not via_outbox:
+            raise error
+
+    monkeypatch.setenv("MODULITH_DEV_EVENTS", "1")
+    configure(package="modulith_w3r4obs_metatest", auto_discover=False)
+    _runtime._extra_plugins.append(Observer())
+    _runtime.register_listener(RetriedEvt, listener)
+    _runtime.ensure_bootstrapped()
+    before = trace.get_current_span()
+    if via_outbox:
+        assert await outbox.force_retry(_pending_retry(listener).id) == "retried"
+    else:
+        with pytest.raises(ValueError) as caught:
+            await _runtime.publish(RetriedEvt(1))
+        assert caught.value is error
+    output = capsys.readouterr().out
+    await _runtime.publish(DurableEvt(2))
+    assert "DurableEvt → nobody listens" in capsys.readouterr().out
+    assert trace.get_current_span() is before
+    (dispatch,) = _dispatch_spans(span_exporter)
+    if via_outbox:
+        assert dispatch.status.status_code is StatusCode.UNSET
+        assert "RetriedEvt from the outbox" in output
+    else:
+        assert dispatch.status.status_code is StatusCode.ERROR
+        assert "listener FAILED" in output
 
 
 async def test_retry_loop_dispatch_span_has_no_parent_from_the_creating_publish(

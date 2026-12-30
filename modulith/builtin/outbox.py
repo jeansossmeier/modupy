@@ -1428,17 +1428,18 @@ async def _dispatch_publication(publication: EventPublication) -> None:
             return
         pm = _rt._runtime.plugin_manager
 
-        outcome: BaseException | None = None
-        try:
+        with _rt._runtime._listener_scope(event, publication) as outcome:
             in_listener = _rt._in_listener.set(True)
             try:
                 if pm is not None:
                     pm.hook.modulith_on_listener_dispatch(
                         event=event, listener_name=publication.listener, publication=publication
                     )
-                await invoke_listener(handler, event)
+                # Isolate current_task().cancel() inside the listener. A stop
+                # of this delivery still propagates through the direct await.
+                await asyncio.create_task(invoke_listener(handler, event))
             except (Exception, asyncio.CancelledError) as exc:
-                outcome = exc
+                outcome.exception = exc
                 if isinstance(exc, asyncio.CancelledError) and _being_cancelled():
                     raise
                 # The traceback once: a retry fails the same way, up to ten times.
@@ -1483,17 +1484,6 @@ async def _dispatch_publication(publication: EventPublication) -> None:
                     publication.id,
                 )
                 await _record_failure(publication, exc)
-        finally:
-            # Fires on every exit, a stop's cancel or a failing store write
-            # included, so the dispatch span always ends. It reports the
-            # listener's own outcome, not the completion write's.
-            if pm is not None:
-                pm.hook.modulith_on_listener_complete(
-                    event=event,
-                    listener_name=publication.listener,
-                    publication=publication,
-                    exception=outcome,
-                )
     finally:
         with _inflight_lock:
             _inflight_ids.discard(publication.id)
@@ -2334,6 +2324,25 @@ async def _dispose_owned_resources(
     )
 
 
+async def _wait_for_cancellation(task: asyncio.Task[None], what: str) -> None:
+    """Wait for cleanup once the owner loop has processed a cancellation.
+
+    A stopped loop or a blocked thread cannot act on a queued cancel. Bound
+    the wait for it to start, but let a running task finish releasing its row.
+    """
+    deadline = time.monotonic() + _shutdown_grace_seconds
+    while not task.done() and task.get_loop().is_running():
+        await asyncio.sleep(0.01)
+        if not task.cancelling() and time.monotonic() >= deadline:
+            break
+    if not task.done():
+        logger.warning(
+            "%s is still pending. Its event loop stopped or has not processed the "
+            "cancellation request",
+            what,
+        )
+
+
 async def _stop_retry_loop() -> asyncio.AbstractEventLoop | None:
     """Stop the retry loop and wait for it to finish. Idempotent.
 
@@ -2379,21 +2388,12 @@ async def _stop_retry_loop() -> asyncio.AbstractEventLoop | None:
             )
         elif _on_task_loop(task, lambda: _request_stop(task)):
             deadline = time.monotonic() + _shutdown_grace_seconds
-            cancelled = False
-            while not task.done() and task.get_loop().is_running():
-                if not cancelled and time.monotonic() >= deadline:
-                    cancelled = True
-                    logger.warning(
-                        "outbox retry loop did not stop within %.1f s; cancelling it",
-                        _shutdown_grace_seconds,
-                    )
-                    _on_task_loop(task, task.cancel)
+            while not task.done() and task.get_loop().is_running() and time.monotonic() < deadline:
                 await asyncio.sleep(0.01)
             if not task.done():
-                logger.warning(
-                    "outbox retry task's event loop stopped running; clearing the task "
-                    "without waiting for it, and it stops if that loop runs again"
-                )
+                logger.warning("outbox retry loop has not stopped. Requesting cancellation")
+                _on_task_loop(task, task.cancel)
+                await _wait_for_cancellation(task, "outbox retry task")
     with _retry_task_lock:
         # Clear the slot only if no concurrent configure()/_ensure_retry_loop()
         # installed a fresh task while we awaited the cancellation.

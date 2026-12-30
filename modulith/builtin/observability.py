@@ -59,6 +59,7 @@ import logging
 import time
 from collections.abc import Iterator
 from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from types import FrameType
 from typing import Any
 
@@ -96,10 +97,8 @@ except ImportError:
 # Per-publication / per-dispatch span context
 # ---------------------------------------------------------------------------
 
-# The active publish span, so the listener-dispatch hook can parent its span
-# to it. Each listener runs in its own copied context (asyncio.gather wraps
-# each coroutine in a Task), so the dispatch span set here is isolated per
-# listener and pairs cleanly with the completion hook in the same context.
+# A nested publish inherits the outer listener's context. A forced outbox
+# retry can even run in the same task. Each dispatch owns only its own span.
 _publish_span: ContextVar[Any] = ContextVar("_modulith_publish_span", default=None)
 _publish_start: ContextVar[float] = ContextVar("_modulith_publish_start", default=0.0)
 _dispatch_span: ContextVar[Any] = ContextVar("_modulith_dispatch_span", default=None)
@@ -128,6 +127,32 @@ def _publish_scope() -> Iterator[None]:
         finally:
             _publish_start.reset(start)
             _publish_span.reset(span)
+
+
+@dataclass
+class _ListenerOutcome:
+    exception: BaseException | None = None
+
+
+@contextlib.contextmanager
+def _dispatch_scope() -> Iterator[_ListenerOutcome]:
+    """Keep skipped dispatch or completion hooks from touching the caller's span."""
+    outcome = _ListenerOutcome()
+    span = _dispatch_span.set(None)
+    token = _dispatch_token.set(None)
+    try:
+        yield outcome
+    finally:
+        try:
+            _end_dispatch_span(outcome.exception)
+        except (Exception, asyncio.CancelledError):
+            logger.warning("could not end the dispatch span", exc_info=True)
+        finally:
+            # The exception's traceback reaches the dispatch frame, which
+            # holds this outcome and the event until we break the cycle.
+            outcome.exception = None
+            _dispatch_token.reset(token)
+            _dispatch_span.reset(span)
 
 
 # ---------------------------------------------------------------------------
@@ -258,19 +283,24 @@ def modulith_on_listener_complete(
     Detaches the context ``modulith_on_listener_dispatch`` attached, whether
     the listener returned or raised.
     """
-    if not _OTEL_AVAILABLE:
-        return
-    token = _dispatch_token.get()
-    _dispatch_token.set(None)
-    if token is not None:
-        otel_context.detach(token)
+    _end_dispatch_span(exception)
+
+
+def _end_dispatch_span(exception: BaseException | None) -> None:
+    """Claim the span once, whether the completion hook or its fallback runs first."""
     span = _dispatch_span.get()
     if span is None:
         return
     _dispatch_span.set(None)
-    if exception is not None:
-        _mark_error(span, exception)
-    span.end()
+    token = _dispatch_token.get()
+    _dispatch_token.set(None)
+    try:
+        if token is not None:
+            otel_context.detach(token)
+        if exception is not None:
+            _mark_error(span, exception)
+    finally:
+        span.end()
 
 
 # ---------------------------------------------------------------------------

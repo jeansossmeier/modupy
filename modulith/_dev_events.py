@@ -27,8 +27,8 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Coroutine, Generator
-from contextlib import suppress
+from collections.abc import Coroutine, Generator, Iterator
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,7 +39,7 @@ import typer
 from . import event_bus, sync
 from ._claims import BROKER_ROUTE_LISTENER_PREFIX
 from ._terminal import make_printable
-from .builtin.observability import _detect_calling_module
+from .builtin.observability import _detect_calling_module, _ListenerOutcome
 from .markers import hookimpl
 from .types import EventPublication, EventPublishReceipt
 
@@ -194,6 +194,23 @@ def sent(event: Any, target: str) -> None:
     entry.outcomes.append(text)
 
 
+@contextmanager
+def listener_scope(listener_name: str, outcome: _ListenerOutcome) -> Iterator[None]:
+    """Keep the enclosing event for indentation, but never borrow its listener."""
+    parent = _current.get()
+    run = _run.set(None)
+    try:
+        yield
+    finally:
+        try:
+            # A pluggy wrapper may have skipped the completion hook entirely.
+            with suppress(Exception, asyncio.CancelledError):
+                _complete_listener(listener_name, outcome.exception)
+        finally:
+            _run.reset(run)
+            _current.set(parent)
+
+
 @hookimpl(trylast=True)
 def modulith_on_listener_dispatch(event: Any, publication: EventPublication) -> None:
     from .builtin import outbox
@@ -208,6 +225,10 @@ def modulith_on_listener_dispatch(event: Any, publication: EventPublication) -> 
 
 @hookimpl(tryfirst=True)
 def modulith_on_listener_complete(listener_name: str, exception: BaseException | None) -> None:
+    _complete_listener(listener_name, exception)
+
+
+def _complete_listener(listener_name: str, exception: BaseException | None) -> None:
     run = _run.get()
     if run is None:
         return

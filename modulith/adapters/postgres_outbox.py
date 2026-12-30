@@ -2985,7 +2985,7 @@ class PostgresPublicationStore:
         whatever loop is running at commit time, which can be sync.py's
         persistent daemon-thread loop. Handing such a task to
         ``asyncio.gather()`` raises ("Task ... attached to a different
-        loop"), so a same-loop task is gathered normally and a foreign-loop
+        loop"), so a same-loop task is awaited locally and a foreign-loop
         one is drained by polling ``task.done()`` instead — the same
         technique ``modulith.builtin.outbox.shutdown()`` uses for the retry
         task.
@@ -2997,8 +2997,14 @@ class PostgresPublicationStore:
         without letting the loop run it. A task on a closed loop never
         finishes; it is dropped with a WARNING, as ``outbox.shutdown()`` drops
         a stranded retry task, and the retry sweep delivers its publication.
+        Cancelling the wait, including at the runtime's shutdown deadline,
+        requests cancellation on each delivery's loop and waits for cleanup.
         """
+        await self._drain(timeout=None)
+
+    async def _wait_for_dispatch(self, *, stopping: bool = False) -> None:
         await asyncio.sleep(0)  # deliveries a thread handed to this loop start here
+        requested: set[asyncio.Task[None]] = set()
         while True:
             try:
                 running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
@@ -3007,6 +3013,11 @@ class PostgresPublicationStore:
             pending = []
             for task in list(self._inflight):
                 if not task.done() and not task.get_loop().is_closed():
+                    if stopping:
+                        if task in requested:
+                            continue  # already reported as still pending
+                        requested.add(task)
+                        _cancel_task_threadsafe(task)
                     pending.append(task)
                     continue
                 self._inflight.discard(task)
@@ -3022,24 +3033,32 @@ class PostgresPublicationStore:
             foreign_loop = [task for task in pending if task.get_loop() is not running]
             awaitables: list[Any] = []
             if same_loop:
-                awaitables.append(asyncio.gather(*same_loop, return_exceptions=True))
-            awaitables.extend(_poll_until_done(task) for task in foreign_loop)
+                # A cancelled gather would cancel the local deliveries first
+                # and wait for them before we could stop the foreign ones.
+                awaitables.append(asyncio.wait(same_loop))
+            for task in foreign_loop:
+                if stopping:
+                    name = f"after-commit dispatch task {task.get_name()}"
+                    awaitables.append(outbox._wait_for_cancellation(task, name))
+                else:
+                    awaitables.append(_poll_until_done(task))
             await asyncio.gather(*awaitables)
 
-    async def _drain(self, timeout: float) -> None:
-        """``wait_for_dispatch``, cancelling what still runs after ``timeout`` seconds."""
-        drain = asyncio.ensure_future(self.wait_for_dispatch())
-        finished, _ = await asyncio.wait([drain], timeout=timeout)
-        stuck = [task for task in self._inflight if not task.done()]
-        if stuck and not finished:
-            logger.warning(
-                "%d after-commit delivery(ies) did not finish before the outbox had to stop; "
-                "cancelling them. Their events stay saved and are delivered again",
-                len(stuck),
-            )
-            for task in stuck:
-                _cancel_task_threadsafe(task)
-        await drain
+    async def _drain(self, timeout: float | None) -> None:
+        """Stop deliveries together on expiry or cancellation of the wait."""
+        try:
+            async with asyncio.timeout(timeout):
+                await self._wait_for_dispatch()
+        except asyncio.CancelledError:
+            await self._wait_for_dispatch(stopping=True)
+            raise
+        except TimeoutError:
+            if any(not task.done() for task in list(self._inflight)):
+                logger.warning(
+                    "after-commit deliveries did not finish before the outbox had to stop. "
+                    "Requesting cancellation. Incomplete events stay saved to be delivered again"
+                )
+            await self._wait_for_dispatch(stopping=True)
 
     async def dispose(self, *, timeout: float = 10.0) -> None:
         """Drain in-flight dispatches and deactivate this store.

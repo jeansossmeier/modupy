@@ -21,7 +21,7 @@ import pkgutil
 import re
 import sys
 import threading
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import fields, replace
 from datetime import UTC, datetime
@@ -63,6 +63,7 @@ from .manager import create_plugin_manager
 from .types import EventPublication, EventPublishReceipt, ModuleInfo, Violation
 
 if TYPE_CHECKING:
+    from .builtin.observability import _ListenerOutcome
     from .serializers import JsonEventSerializer
 
 logger = logging.getLogger("modulith")
@@ -1612,6 +1613,34 @@ class Runtime:
         if failed:
             raise failed[0][1]
 
+    @contextlib.contextmanager
+    def _listener_scope(
+        self, event: Any, publication: EventPublication
+    ) -> Iterator[_ListenerOutcome]:
+        """Bracket the hooks even when a wrapper skips a built-in observer."""
+        from .builtin.observability import _dispatch_scope
+
+        pm = self._plugin_manager
+        name = publication.listener
+        with _dispatch_scope() as outcome:
+            log = (
+                self._dev_events.listener_scope(name, outcome)
+                if self._dev_events is not None
+                else contextlib.nullcontext()
+            )
+            with log:
+                try:
+                    yield outcome
+                finally:
+                    # A failed store write must not replace the listener's outcome.
+                    if pm is not None:
+                        pm.hook.modulith_on_listener_complete(
+                            event=event,
+                            listener_name=name,
+                            publication=publication,
+                            exception=outcome.exception,
+                        )
+
     async def _run_listeners(
         self,
         event: Any,
@@ -1649,21 +1678,19 @@ class Runtime:
                 published_at=datetime.now(UTC),
                 trace_context=trace_context,
             )
-            pm.hook.modulith_on_listener_dispatch(event=event, listener_name=name, publication=pub)
-            _in_listener.set(True)  # gather() runs this in a task of its own
-            try:
-                await invoke_listener(handler, event)
-            except BaseException as exc:
-                pm.hook.modulith_on_listener_error(
-                    event=event, listener_name=name, publication=pub, exception=exc
+            with self._listener_scope(event, pub) as outcome:
+                pm.hook.modulith_on_listener_dispatch(
+                    event=event, listener_name=name, publication=pub
                 )
-                pm.hook.modulith_on_listener_complete(
-                    event=event, listener_name=name, publication=pub, exception=exc
-                )
-                raise
-            pm.hook.modulith_on_listener_complete(
-                event=event, listener_name=name, publication=pub, exception=None
-            )
+                _in_listener.set(True)  # gather() runs this in a task of its own
+                try:
+                    await invoke_listener(handler, event)
+                except BaseException as exc:
+                    outcome.exception = exc
+                    pm.hook.modulith_on_listener_error(
+                        event=event, listener_name=name, publication=pub, exception=exc
+                    )
+                    raise
 
         results = await asyncio.gather(*(_run_one(h) for h in handlers), return_exceptions=True)
 
@@ -2619,8 +2646,8 @@ class Runtime:
                             store_timeout = error
                 except TimeoutError:
                     logger.warning(
-                        "after-commit deliveries did not finish before the outbox had to stop "
-                        "and were cancelled. Their events stay saved and are delivered again"
+                        "after-commit deliveries did not finish within the shutdown grace "
+                        "period. Incomplete events stay saved to be delivered again"
                     )
                 if store_timeout is not None:
                     raise store_timeout
