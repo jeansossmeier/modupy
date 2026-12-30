@@ -299,8 +299,10 @@ def renew_claims(
         return 0
     renewed = 0
     started = ", dispatch_started=1" if start_dispatch else ""
-    with immediate_transaction(conn):
-        # The wait for SQLite's writer can outlast the lease being renewed.
+    # With a rollback journal even a reader can block COMMIT past expiry.
+    # Wait for it before stamping the lease. In WAL this is like IMMEDIATE.
+    with conn:
+        conn.execute("BEGIN EXCLUSIVE")
         now = time.time()
         for token in tokens:
             cursor = conn.execute(

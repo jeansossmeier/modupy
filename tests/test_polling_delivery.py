@@ -11,11 +11,13 @@ import contextlib
 import logging
 import sqlite3
 import sys
+import threading
 import time
 import traceback
 import types
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,7 +25,7 @@ from typing import Any
 import pytest
 from sqlalchemy import event as sa_event
 from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
+from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool, StaticPool
 
 from modulith import configure, event
 from modulith.adapters import _delivery_dispatch, db_broker
@@ -780,6 +782,179 @@ async def test_a_consumer_never_runs_a_row_beside_itself_after_a_peer_charge(bro
     assert most_running == 1
 
 
+async def _trace_sqlite(broker: Any, trace: Callable[[str], None]) -> None:
+    if isinstance(broker, ShmBroker):
+        cold = broker._cold
+        assert cold._store is not None
+        await asyncio.get_running_loop().run_in_executor(
+            cold._executor, cold._store._conn.set_trace_callback, trace
+        )
+    else:
+        async with broker.engine.connect() as conn:
+            raw = await conn.get_raw_connection()
+            await raw.driver_connection.set_trace_callback(trace)
+
+
+@contextlib.asynccontextmanager
+async def _pause_sqlite(
+    broker: Any, statement: str, *, at_commit: bool = True
+) -> AsyncIterator[asyncio.Event]:
+    """Hold the driver thread inside one statement or its transaction's COMMIT."""
+    loop = asyncio.get_running_loop()
+    reached = asyncio.Event()
+    resume = threading.Event()
+    matched = False
+
+    def trace(sql: str) -> None:
+        nonlocal matched
+        if resume.is_set():
+            return
+        if statement in sql:
+            matched = True
+        if matched and (not at_commit or sql == "COMMIT"):
+            loop.call_soon_threadsafe(reached.set)
+            resume.wait(10)
+
+    await _trace_sqlite(broker, trace)
+    try:
+        yield reached
+    finally:
+        resume.set()
+
+
+@pytest.mark.parametrize(
+    ("memory", "at_commit"),
+    [(False, True), (True, True), (True, False)],
+    ids=["file-commit", "static-pool-commit", "static-pool-select"],
+)
+async def test_stop_during_sqlite_claim_returns_the_row_and_allows_restart(
+    tmp_path: Path, memory: bool, at_commit: bool
+) -> None:
+    engine = (
+        create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+        if memory
+        else create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'claim.db'}",
+            poolclass=AsyncAdaptedQueuePool,
+            pool_size=1,
+            max_overflow=0,
+        )
+    )
+    broker = _CrashableDatabase(engine=engine)
+    delivered: list[str] = []
+
+    async def deliver(ticket: Ticket) -> None:
+        delivered.append(ticket.name)
+
+    bus = InMemoryEventBus()
+    bus.register(Ticket, deliver)
+    consumer = _consumer(broker, bus, "worker")
+    try:
+        await broker.subscribe([TARGET], GROUP)
+        await _publish(broker, "queued")
+        consumer._stop_drain_grace_s = 0
+        async with _pause_sqlite(
+            broker, "ORDER BY broker_message.available_at", at_commit=at_commit
+        ) as reached:
+            await consumer.start()
+            await asyncio.wait_for(reached.wait(), 5)
+            poll = consumer._task
+            assert poll is not None
+            stop = asyncio.create_task(consumer.stop())
+            await _until(lambda: poll.cancelling() > 0, timeout=5)
+            poll.cancel()
+            await asyncio.sleep(0)
+            assert not stop.done()
+        await asyncio.wait_for(stop, 5)
+        assert poll.cancelled()
+        assert delivered == []
+        [row] = await broker.claim_batch(
+            GROUP, batch_size=1, consumer_name="peer", reclaim_stale_seconds=3600
+        )
+        assert row["attempts"] == 0
+        assert await broker.release_claims([row["id"]], consumer_name="peer") == 1
+        consumer._stop_drain_grace_s = 1
+        await consumer.start()
+        await _until(lambda: broker.acked == 1, timeout=5)
+        assert delivered == ["queued"]
+    finally:
+        await consumer.stop()
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("broker", ["single_connection"], indirect=True)
+async def test_claim_can_be_cancelled_while_waiting_for_the_only_connection(broker: Any) -> None:
+    await broker.subscribe([TARGET], GROUP)
+    await _publish(broker, "queued")
+    async with broker.engine.connect():
+        claim = asyncio.create_task(broker.claim_batch(GROUP, batch_size=1, consumer_name="a"))
+        done, _ = await asyncio.wait({claim}, timeout=0.05)
+        assert not done
+        claim.cancel()
+        done, _ = await asyncio.wait({claim}, timeout=1)
+        assert done and claim.cancelled()
+    [row] = await broker.claim_batch(GROUP, batch_size=1, consumer_name="peer")
+    assert row["attempts"] == 0
+
+
+@pytest.mark.parametrize("broker", ["shm", "single_connection"], indirect=True)
+async def test_stop_during_heartbeat_cleanup_returns_the_waiting_retry(
+    broker: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Another module's exclusive retry blocks admission, even on a different store.
+    monkeypatch.setattr(_delivery_dispatch, "_MAX_HOLD_S", 0.01)
+    other = DatabaseBroker("sqlite+aiosqlite://")
+    running, finish = asyncio.Event(), asyncio.Event()
+    delivered: list[str] = []
+
+    async def block(ticket: Ticket) -> None:
+        running.set()
+        await finish.wait()
+
+    async def deliver(ticket: Ticket) -> None:
+        delivered.append(ticket.name)
+
+    first, second = InMemoryEventBus(), InMemoryEventBus()
+    first.register(Ticket, block)
+    second.register(Ticket, deliver)
+    blocker = _consumer(other, first, "other", max_attempts=2)
+    consumer = _consumer(broker, second, "worker", max_attempts=2, reclaim_stale_seconds=0.6)
+    consumer._poll_interval_s = 10
+    try:
+        for store in (broker, other):
+            await store.subscribe([TARGET], GROUP)
+            await _publish(store, "retry")
+            [row] = await store.claim_batch(GROUP, batch_size=1, consumer_name="lost")
+            await store.renew_claims([row["id"]], consumer_name="lost", start_dispatch=True)
+            await store.claim_batch(
+                GROUP, batch_size=1, consumer_name="peer", reclaim_stale_seconds=0
+            )
+        await blocker.start()
+        await asyncio.wait_for(running.wait(), 5)
+        async with _pause_sqlite(broker, "SET claimed_at=") as renewing:
+            await consumer.start()
+            await asyncio.wait_for(renewing.wait(), 5)
+            [batch] = consumer._batches
+            stop = asyncio.create_task(consumer.stop())
+            await _until(lambda: consumer._stopping, timeout=5)
+            finish.set()
+            await _until(lambda: not consumer._gate.row_ids(), timeout=5)
+            assert not batch.cancelling()
+            await _until(lambda: batch.cancelling() > 0, timeout=5)
+        await asyncio.wait_for(stop, 5)
+        assert batch.cancelled()
+        assert delivered == []
+        [retry] = await broker.claim_batch(
+            GROUP, batch_size=1, consumer_name="peer", reclaim_stale_seconds=3600
+        )
+        assert (retry["attempts"], retry["last_error"]) == (1, RECLAIMED_MID_DISPATCH)
+    finally:
+        finish.set()
+        await consumer.stop()
+        await blocker.stop()
+        await other.close()
+
+
 @pytest.mark.parametrize("broker", ["shm", "single_connection"], indirect=True)
 async def test_stop_waits_for_unstarted_claim_release_after_drain_grace(
     broker: Any, monkeypatch: pytest.MonkeyPatch
@@ -904,6 +1079,45 @@ async def test_a_stop_hands_back_uncharged_every_row_no_listener_failed(
     assert delivered == delivered_before_stop
 
 
+@pytest.mark.parametrize("broker", ["shm", "single_connection"], indirect=True)
+@pytest.mark.parametrize("start_dispatch", [True, False], ids=["start", "heartbeat"])
+async def test_renewal_waits_for_rollback_journal_readers_before_stamping_the_lease(
+    broker: Any, tmp_path: Path, start_dispatch: bool
+) -> None:
+    await broker.subscribe([TARGET], GROUP)
+    await _publish(broker, "work")
+    [row] = await broker.claim_batch(GROUP, batch_size=1, consumer_name="a")
+    if not start_dispatch:
+        await broker.renew_claims([row["id"]], consumer_name="a", start_dispatch=True)
+
+    loop = asyncio.get_running_loop()
+    if isinstance(broker, ShmBroker):
+        path = tmp_path / "shm.db"
+        cold = broker._cold
+        assert cold._store is not None
+        conn = cold._store._conn
+        mode = await loop.run_in_executor(
+            cold._executor, lambda: conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+        )
+    else:
+        path = tmp_path / "broker.db"
+        async with broker.engine.connect() as connection:
+            await connection.exec_driver_sql("PRAGMA busy_timeout=5000")
+            mode = (await connection.exec_driver_sql("PRAGMA journal_mode=DELETE")).scalar()
+    assert mode == "delete"
+    waiting = asyncio.Event()
+
+    def trace(sql: str) -> None:
+        if sql.startswith("BEGIN"):
+            loop.call_soon_threadsafe(waiting.set)
+
+    await _trace_sqlite(broker, trace)
+    with contextlib.closing(sqlite3.connect(path)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        await _check_renewal_after_lock(broker, row["id"], start_dispatch, reader, waiting)
+
+
 @pytest.mark.parametrize("start_dispatch", [True, False], ids=["start", "heartbeat"])
 async def test_renewal_lease_begins_after_the_sqlite_writer_releases_its_lock(
     broker: Any, tmp_path: Path, start_dispatch: bool
@@ -918,14 +1132,12 @@ async def test_renewal_lease_begins_after_the_sqlite_writer_releases_its_lock(
     waiting = asyncio.Event()
     if isinstance(broker, ShmBroker):
         path = tmp_path / "shm.db"
-        cold = broker._cold
-        assert cold._store is not None
 
         def trace(sql: str) -> None:
-            if sql == "BEGIN IMMEDIATE":
+            if sql.startswith("BEGIN"):
                 loop.call_soon_threadsafe(waiting.set)
 
-        await loop.run_in_executor(cold._executor, cold._store._conn.set_trace_callback, trace)
+        await _trace_sqlite(broker, trace)
     else:
         path = tmp_path / "broker.db"
         # Force the heartbeat through the busy retry path before the longer wait.
@@ -942,7 +1154,7 @@ async def test_renewal_lease_begins_after_the_sqlite_writer_releases_its_lock(
         @sa_event.listens_for(broker.engine.sync_engine, "before_cursor_execute")
         def observe(conn: Any, cursor: Any, sql: str, *args: Any) -> None:
             nonlocal retry
-            if sql.startswith(("BEGIN IMMEDIATE", "UPDATE")):
+            if sql.startswith(("BEGIN", "UPDATE")):
                 if retry:
                     retry = False
                 else:
@@ -950,26 +1162,46 @@ async def test_renewal_lease_begins_after_the_sqlite_writer_releases_its_lock(
 
     with contextlib.closing(sqlite3.connect(path)) as writer:
         writer.execute("BEGIN IMMEDIATE")
-        renewal = asyncio.create_task(
-            broker.renew_claims([row["id"]], consumer_name="a", start_dispatch=start_dispatch)
-        )
-        try:
-            await asyncio.wait_for(waiting.wait(), 5)
-            await asyncio.sleep(0.35)
-            assert not renewal.done()
-        finally:
-            writer.rollback()
-            count = await renewal
-        assert count == 1
+        await _check_renewal_after_lock(broker, row["id"], start_dispatch, writer, waiting)
+
+
+async def _check_renewal_after_lock(
+    broker: Any,
+    row_id: str,
+    start_dispatch: bool,
+    blocker: sqlite3.Connection,
+    waiting: asyncio.Event,
+) -> None:
+    lease_s = 1.0
+    renewal = asyncio.create_task(
+        broker.renew_claims([row_id], consumer_name="a", start_dispatch=start_dispatch)
+    )
+    try:
+        await asyncio.wait_for(waiting.wait(), 5)
+        await asyncio.sleep(lease_s + 0.2)
+        assert not renewal.done()
+    finally:
+        unlocked_at = time.time()
+        blocker.rollback()
+        count = await asyncio.wait_for(renewal, 5)
+    assert count == 1
+
+    # Check the committed stamp from another connection before the peer polls.
+    table = "shm_delivery" if isinstance(broker, ShmBroker) else "broker_message"
+    stamp, started = blocker.execute(f"SELECT claimed_at, dispatch_started FROM {table}").fetchone()
+    assert started
+    if isinstance(stamp, str):
+        stamp = datetime.fromisoformat(stamp).replace(tzinfo=UTC).timestamp()
+    assert stamp >= unlocked_at - 0.001  # SQLite's server clock has millisecond precision.
 
     assert (
         await broker.claim_batch(
-            GROUP, batch_size=1, consumer_name="peer", reclaim_stale_seconds=0.25, max_attempts=1
+            GROUP, batch_size=1, consumer_name="peer", reclaim_stale_seconds=lease_s, max_attempts=1
         )
         == []
     )
     assert await broker.list_dead_letters() == []
-    assert await broker.renew_claims([row["id"]], consumer_name="a") == 1
+    assert await broker.renew_claims([row_id], consumer_name="a") == 1
 
 
 async def test_a_charged_reclaim_waits_out_the_failure_backoff(tmp_path: Path) -> None:

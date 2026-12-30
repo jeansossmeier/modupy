@@ -295,6 +295,21 @@ class _InterruptedClaimReleaser(Protocol):
     ) -> int: ...
 
 
+async def _wait_for_store_task(
+    task: asyncio.Task[Any], *, can_cancel: Callable[[], bool] | None = None
+) -> asyncio.CancelledError | None:
+    """Defer caller cancellation until the write settles and its result can be reconciled."""
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+            if can_cancel is not None and can_cancel():
+                task.cancel()
+    return cancelled
+
+
 def _row_headers(row: dict[str, Any]) -> dict[str, str]:
     """The claimed row's string headers; the database broker stores them as a JSON text blob."""
     headers = row.get("headers")
@@ -450,14 +465,17 @@ class DeliveryDispatch:
             # A dispatch cancelled before its first step never reached its own cleanup.
             for admission in admissions:
                 self._gate.leave(admission)
-            await self._cancel(renewer, "claim-renewal")
             unstarted = [
                 cast(str, admission.row["id"])
                 for admission in admissions
                 if not admission.dispatch_started
             ]
-            if unstarted:
-                await self._release_unstarted(unstarted)
+            try:
+                await self._cancel(renewer, "claim-renewal")
+            finally:
+                # Drain grace can expire while the heartbeat finishes a write.
+                if unstarted:
+                    await self._release_unstarted(unstarted)
 
     async def _release_unstarted(self, row_ids: list[str]) -> None:
         """Hand rows a stop kept from their listeners back to the group at once,
@@ -470,12 +488,7 @@ class DeliveryDispatch:
         release = asyncio.create_task(
             self._broker.release_claims(row_ids, consumer_name=self._consumer_name)
         )
-        cancelled = None
-        while not release.done():
-            try:
-                await asyncio.wait({release})
-            except asyncio.CancelledError as exc:
-                cancelled = exc
+        cancelled = await _wait_for_store_task(release)
         try:
             release.result()
         except Exception:

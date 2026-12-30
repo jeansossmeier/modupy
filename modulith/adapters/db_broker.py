@@ -193,6 +193,7 @@ from ._consumer_protocol import (
     log_dead_letter,
 )
 from ._dead_letter import DeadLetter
+from ._delivery_dispatch import _wait_for_store_task
 from ._polling_consumer import PollingConsumer
 from ._state_path import default_state_directory, resolve_state_file
 
@@ -3008,14 +3009,64 @@ class DatabaseBroker:
         started_at = loop.time()
         limit = max(self._call_timeout_s, reclaim_stale_seconds)
         try:
-            async with self._answer_within(limit * self._claim_patience):
-                rows: list[dict[str, Any]] = await self._write(op, on_commit=log_charges)
+            rows = await self._write_claim(
+                op, log_charges, consumer_name, limit * self._claim_patience
+            )
         except TimeoutError:
             self._claim_patience = min(self._claim_patience * 2, _CLAIM_TIMEOUT_FACTOR)
             raise
         if loop.time() - started_at < limit:
             self._claim_patience = 1.0
         return rows
+
+    async def _write_claim(
+        self,
+        operation: Callable[[Any], Awaitable[list[dict[str, Any]]]],
+        on_commit: Callable[[], None],
+        consumer_name: str,
+        timeout_s: float,
+    ) -> list[dict[str, Any]]:
+        """Let a submitted commit finish, then return claims the caller never received."""
+        from sqlalchemy.pool import StaticPool
+
+        protected = False
+
+        async def tracked(conn: Any) -> list[dict[str, Any]]:
+            nonlocal protected
+            # Cancelling a statement invalidates the connection. On an injected
+            # SQLite StaticPool that connection can hold the entire database.
+            protected = self._is_sqlite and isinstance(
+                getattr(self._engine, "pool", None), StaticPool
+            )
+            rows = await operation(conn)
+            protected = True
+            return rows
+
+        async def write() -> list[dict[str, Any]]:
+            # Keep the server deadline on the transaction, even during shutdown.
+            async with self._answer_within(timeout_s):
+                rows: list[dict[str, Any]] = await self._write(tracked, on_commit=on_commit)
+                return rows
+
+        claim = asyncio.create_task(write())
+        cancelled = await _wait_for_store_task(claim, can_cancel=lambda: not protected)
+        if cancelled is None:
+            return claim.result()
+        if not claim.cancelled() and claim.exception() is None and (rows := claim.result()):
+            release = asyncio.create_task(
+                self.release_claims([row["id"] for row in rows], consumer_name=consumer_name)
+            )
+            await _wait_for_store_task(release)
+            try:
+                release.result()
+            except Exception:
+                logger.warning(
+                    "could not release %d rows from a cancelled claim; "
+                    "another consumer can reclaim them when their leases expire",
+                    len(rows),
+                    exc_info=True,
+                )
+        raise cancelled
 
     @_on_owning_loop
     async def renew_claims(
@@ -3053,10 +3104,11 @@ class DatabaseBroker:
         )
 
         async def op(conn: Any) -> int:
-            # Take the write lock on every attempt before reading the clock.
-            # A wait longer than the lease would otherwise expire it on arrival.
+            # Wait for every conflicting lock before reading the clock. In
+            # rollback-journal mode IMMEDIATE still lets a reader block COMMIT
+            # for longer than the lease. In WAL mode the two locks are equivalent.
             if self._is_sqlite:
-                await conn.exec_driver_sql("BEGIN IMMEDIATE")
+                await conn.exec_driver_sql("BEGIN EXCLUSIVE")
             else:
                 await conn.execute(select(message.c.id).where(*owned).with_for_update())
             # Read server time in the UPDATE itself. PostgreSQL now() is
