@@ -177,7 +177,10 @@ async def test_retry_repeats_hook_registration_but_keeps_cached_imports(make_fak
     assert calls == ["o-retry"]
 
 
-async def test_retry_keeps_guarded_hooks_and_replaces_repeated_registrations(make_fake_app) -> None:
+@pytest.mark.parametrize("registration", ["separate", "loop", "retained"])
+async def test_retry_keeps_guarded_hooks_and_replaces_repeated_registrations(
+    make_fake_app, registration: str
+) -> None:
     """A later hook fails twice. The guarded hook installs once, the other on every run."""
     calls: list[str] = []
 
@@ -191,6 +194,8 @@ async def test_retry_keeps_guarded_hooks_and_replaces_repeated_registrations(mak
     class Plugin:
         installed = False
         attempts = 0
+        always = Recorder("always")
+        once = Recorder("once")
 
         @hookimpl
         def modulith_register_brokers(self, registry: Any) -> None:
@@ -199,10 +204,17 @@ async def test_retry_keeps_guarded_hooks_and_replaces_repeated_registrations(mak
             def install(source: str) -> None:
                 _runtime.register_listener(OrderCreated, Recorder(source).record)
 
-            install("always")
-            if not self.installed:
-                self.installed = True
-                install("once")
+            if registration == "loop":
+                for source in ["always"] if self.installed else ["always", "once"]:
+                    install(source)
+            elif registration == "retained":
+                for recorder in [self.always] if self.installed else [self.once, self.always]:
+                    _runtime.register_listener(OrderCreated, recorder.record)
+            else:
+                install("always")
+                if not self.installed:
+                    install("once")
+            self.installed = True
 
         @hookimpl
         def modulith_after_module_load(self, module: Any) -> None:

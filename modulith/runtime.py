@@ -338,6 +338,22 @@ class _HookRegistration(NamedTuple):
     site: tuple[tuple[CodeType, int], ...]
 
 
+def _prior_registration(previous: list[Callable[..., Any]], handler: Callable[..., Any]) -> int:
+    """Match one registration when a hook installs several listeners in a loop."""
+    target = getattr(handler, "__modulith_sync_wrapped__", handler)
+    for index, prior in enumerate(previous):
+        original = getattr(prior, "__modulith_sync_wrapped__", prior)
+        if original is target or (
+            inspect.ismethod(original)
+            and inspect.ismethod(target)
+            and original.__self__ is target.__self__
+            and original.__func__ is target.__func__
+        ):
+            return index
+    # Fresh closures have no stable identity. Match them in registration order.
+    return 0
+
+
 def _hook_site() -> tuple[tuple[CodeType, int], ...]:
     """The calls from the hook through any helpers that registered a listener.
 
@@ -738,7 +754,7 @@ class Runtime:
                         application, self._after_discovery, event_type, _hook_site()
                     )
                     if previous := self._retry_hooks.get(key):
-                        previous.pop()
+                        previous.pop(_prior_registration(previous, handler))
                     self._hook_registrations[index] = key
                     importing = ()
             owner = self._owning_module_package(importing)
