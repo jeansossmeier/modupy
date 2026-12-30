@@ -24,6 +24,7 @@ focused on sync behavior rather than annotation resolution.
 import argparse
 import asyncio
 import contextvars
+import gc
 import json
 import os
 import signal
@@ -32,6 +33,7 @@ import sys
 import threading
 import time
 import warnings
+import weakref
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -938,6 +940,231 @@ def test_nested_async_offload_with_one_default_worker(
             publish_sync(Outer(), timeout=5)
             assert done.is_set()
             assert loops == [loop, loop]
+
+
+@event
+@dataclass(frozen=True)
+class NestedStep:
+    number: int
+
+
+def test_stopping_the_daemon_loop_releases_its_workers() -> None:
+    configure(package="synctest", auto_discover=False)
+    threads: set[threading.Thread] = set()
+    delivered: list[int] = []
+
+    def next_step() -> None:
+        threads.add(threading.current_thread())
+        publish_sync(NestedStep(2), timeout=3)
+
+    @listener
+    async def handle(evt: NestedStep) -> None:
+        if evt.number == 1:
+            threads.add(threading.current_thread())
+            await asyncio.to_thread(next_step)
+        else:
+            threads.add(await asyncio.to_thread(threading.current_thread))
+
+    @listener
+    def record(evt: NestedStep) -> None:
+        if evt.number == 2:
+            threads.add(threading.current_thread())
+            delivered.append(evt.number)
+
+    publish_sync(NestedStep(1), timeout=5)
+    loop = sync_module._get_or_create_loop()
+    loop.call_soon_threadsafe(loop.stop)
+    for thread in threads:
+        thread.join(3)
+        assert not thread.is_alive()
+    assert loop.is_closed()
+    publish_sync(NestedStep(1), timeout=5)
+    assert delivered == [2, 2]
+
+
+@pytest.mark.parametrize("clear_context", [False, True])
+def test_nested_executor_rejects_unbounded_recursion(clear_context: bool) -> None:
+    configure(package="synctest", auto_discover=False)
+    request = contextvars.ContextVar("request", default="missing")
+    dispatched: list[int] = []
+    seen: list[str] = []
+
+    def recurse() -> None:
+        seen.append(request.get())
+        if clear_context:
+            contextvars.Context().run(publish_sync, NestedStep(3), timeout=None)
+        else:
+            publish_sync(NestedStep(3), timeout=None)
+
+    @listener
+    async def handle(evt: NestedStep) -> None:
+        dispatched.append(evt.number)
+        loop = asyncio.get_running_loop()
+        async with asyncio.timeout(3):
+            if evt.number == 1:
+                await loop.run_in_executor(None, partial(publish_sync, NestedStep(2), timeout=None))
+            elif evt.number == 2:
+                request.set("nested")
+                await loop.run_in_executor(None, recurse)
+            # A regression reaches step 3. Let it finish so no worker is stranded.
+
+    with pytest.raises(RuntimeError, match="await publish"):
+        publish_sync(NestedStep(1), timeout=5)
+    assert dispatched == [1, 2]
+    assert seen == ["nested"]
+
+
+def test_an_unrelated_sync_listener_can_release_nested_offloads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configure(package="synctest", auto_discover=False)
+
+    @event
+    @dataclass(frozen=True)
+    class Work:
+        nested: bool
+
+    @event
+    @dataclass(frozen=True)
+    class Release:
+        pass
+
+    waiting = threading.Event()
+    released = threading.Event()
+    results: list[bool] = []
+
+    def wait_for_listener() -> None:
+        waiting.set()
+        results.append(released.wait(3))
+
+    @listener
+    async def work(evt: Work) -> None:
+        if evt.nested:
+            await asyncio.to_thread(wait_for_listener)
+        else:
+            await asyncio.to_thread(publish_sync, Work(True), timeout=5)
+
+    @listener
+    def release(evt: Release) -> None:
+        released.set()
+
+    sync_module._get_or_create_loop()
+    with ThreadPoolExecutor(1) as listeners, ThreadPoolExecutor(1) as caller:
+        monkeypatch.setattr(sync_module, "_listener_executor", listeners)
+        outer = caller.submit(publish_sync, Work(False), timeout=7)
+        try:
+            assert waiting.wait(3)
+            publish_sync(Release(), timeout=2)
+            outer.result(timeout=3)
+            assert results == [True]
+        finally:
+            released.set()
+
+
+@pytest.mark.parametrize("delay", ["creation", "first_step"])
+def test_timed_out_nested_publish_never_starts(monkeypatch: pytest.MonkeyPatch, delay: str) -> None:
+    configure(package="synctest", auto_discover=False)
+    sync_module._get_or_create_loop()
+
+    resume = threading.Event()
+    threads: list[threading.Thread] = []
+    effects: list[int] = []
+    new_loop = asyncio.new_event_loop
+
+    def delayed_loop() -> asyncio.AbstractEventLoop:
+        threads.append(threading.current_thread())
+        loop = new_loop()
+        if delay == "creation":
+            assert resume.wait(3)
+        else:
+            run = loop.run_forever
+
+            def delayed_run() -> None:
+                assert resume.wait(3)
+                run()
+
+            monkeypatch.setattr(loop, "run_forever", delayed_run)
+        return loop
+
+    @listener
+    def handle(evt: NestedStep) -> None:
+        effects.append(evt.number)
+        if evt.number == 1:
+            try:
+                with pytest.raises(sync_module.PublishSyncTimeout):
+                    publish_sync(NestedStep(2), timeout=0.1)
+            finally:
+                resume.set()
+
+    monkeypatch.setattr(asyncio, "new_event_loop", delayed_loop)
+    publish_sync(NestedStep(1), timeout=5)
+    assert len(threads) == 1
+    threads[0].join(3)
+    assert not threads[0].is_alive()
+    assert effects == [1]
+
+
+def test_nested_loop_startup_and_dispatch_share_one_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    new_loop = asyncio.new_event_loop
+    cancelled = threading.Event()
+
+    def delayed_loop() -> asyncio.AbstractEventLoop:
+        time.sleep(0.3)
+        return new_loop()
+
+    async def dispatch() -> None:
+        try:
+            await asyncio.sleep(0.4)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(asyncio, "new_event_loop", delayed_loop)
+    with pytest.raises(sync_module.PublishSyncTimeout):
+        sync_module._run_nested_dispatch(dispatch(), object(), timeout=0.5)
+    assert cancelled.wait(3)
+
+
+def test_nested_transaction_releases_request_while_outbox_is_running() -> None:
+    from modulith.builtin import outbox
+    from modulith.serializers import JsonEventSerializer
+
+    request: contextvars.ContextVar[NestedStep] = contextvars.ContextVar("request")
+    saved: list[weakref.ReferenceType[NestedStep]] = []
+
+    class Store:
+        async def save(self, publication: Any) -> None:
+            saved.append(weakref.ref(request.get()))
+
+        async def find_incomplete(self, older_than: Any) -> list[Any]:
+            return []
+
+    @listener
+    def handle(evt: NestedStep) -> None:
+        assert evt.number == 1, "the nested publish must use the bound session"
+        token = request.set(NestedStep(42))
+        session = outbox.bind_session(object())
+        try:
+            publish_sync(NestedStep(2), timeout=3)
+        finally:
+            outbox.unbind_session(session)
+            request.reset(token)
+
+    configure(package="synctest", auto_discover=False, observability=False)
+    outbox.configure(Store(), JsonEventSerializer())
+    try:
+        publish_sync(NestedStep(1), timeout=5)
+        retry = outbox._retry_task
+        assert retry is not None
+        # Let the callback that completed the publish unwind before collecting.
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), retry.get_loop()).result(3)
+        gc.collect()
+        assert not retry.done()
+        assert len(saved) == 1 and saved[0]() is None
+    finally:
+        asyncio.run(asyncio.wait_for(outbox.shutdown(), timeout=5))
 
 
 def test_background_work_started_under_a_nested_publish_finishes() -> None:
