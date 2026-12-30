@@ -529,11 +529,15 @@ def listener(
         caller = sys._getframe(2 if func is not None else 1)
         site = f"{caller.f_code.co_filename}:{caller.f_lineno}"
         local = getattr(handler, "__module__", None) == caller.f_globals.get("__name__")
+        # Keep the identity of a first bare async partial. Subsequent uses
+        # carry their own registration metadata, just like imported functions.
+        bare_partial = (
+            isinstance(handler, functools.partial) and not normalized_targets and seconds is None
+        )
         if (
             target_is_async
             and inspect.iscoroutinefunction(handler)
-            and isinstance(handler, types.FunctionType)
-            and local
+            and ((isinstance(handler, types.FunctionType) and local) or bare_partial)
             and not hasattr(handler, "__modulith_broker_targets__")
         ):
             registered = handler

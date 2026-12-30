@@ -279,6 +279,43 @@ async def test_reusing_a_helper_keeps_each_binding_and_targets(
     assert seen == (["plain"] if helper == "notify" else ["partial"]) * 2
 
 
+async def test_bare_partial_keeps_its_identity_when_a_sibling_adds_targets(make_fake_app) -> None:
+    make_fake_app(
+        {
+            "contracts": _CONTRACTS,
+            "orders": """
+                from fakeapp.contracts import bound
+                from modulith import listener
+                listener(bound)
+            """,
+            "billing": """
+                from fakeapp.contracts import bound
+                from modulith import listener
+                listener(broker_targets=["testbroker:billing"])(bound)
+            """,
+        }
+    )
+    configure(package="fakeapp", broker="testbroker", subscription_source="listener")
+    _worker("orders", "billing")
+    from fakeapp.contracts import Placed, bound, seen
+
+    bus = _runtime.event_bus
+    cfg = _runtime.config
+    assert bus and cfg
+    orders = _runtime.module_bus(bus, "fakeapp.orders")
+    billing = _runtime.module_bus(bus, "fakeapp.billing")
+    (first,) = orders.listeners_for(Placed)
+    (second,) = billing.listeners_for(Placed)
+    assert first is bound and second is not first
+    assert set(consumer_targets(orders, cfg, "orders")) == {"fakeapp.contracts.Placed"}
+    assert set(consumer_targets(billing, cfg, "billing")) == {"fakeapp.contracts.Placed", "billing"}
+    assert outbox._listener_id(first) == "fakeapp.orders:fakeapp.contracts.notify"
+    assert outbox._listener_id(second) == "fakeapp.billing:fakeapp.contracts.notify"
+    await first(Placed())
+    await second(Placed())
+    assert seen == ["partial", "partial"]
+
+
 @pytest.mark.parametrize("method", [False, True])
 async def test_shared_instance_is_one_registration_across_workers(make_fake_app, method) -> None:
     make_fake_app(
