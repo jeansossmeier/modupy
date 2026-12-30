@@ -2761,35 +2761,61 @@ async def test_renewal_that_keeps_raising_stops_at_the_lease_deadline(
 
 
 @pytest.mark.asyncio
-async def test_dispatch_with_lease_renewal_propagates_outer_cancellation() -> None:
-    """A cancellation landing on the ENCLOSING task while it is suspended at
-    the finally's ``await renew_task`` must propagate, matching
-    ``_polling_consumer.PollingConsumer._cancel``'s ``cancelling() > 0``
-    re-raise — not be swallowed as if it were merely the renew task's own
-    expected exit. Otherwise ``outbox.shutdown()``'s single cancellation is
-    discarded here and its busy-poll spins forever.
+@pytest.mark.parametrize("cancel_outer", [False, True])
+async def test_dispatch_with_lease_renewal_propagates_outer_cancellation(
+    cancel_outer: bool,
+) -> None:
+    """Only a cancellation of the dispatch itself should escape the renewal join."""
+    renewing = asyncio.Event()
+    cleaning_up = asyncio.Event()
+    finish = asyncio.Event()
 
-    None of the stub store/handler calls in this dispatch path perform a
-    real suspension, so the enclosing task's first genuine await is the
-    finally's ``await renew_task`` — a single ``asyncio.sleep(0)`` runs the
-    whole dispatch synchronously up to exactly that point.
-    """
-    store = ClaimingStubStore()
-    outbox.configure(store, JsonEventSerializer(), claim_strategy="lease", start_loop=False)
-    _bootstrap_with_listener(record)
-    publication = _make_pub(record, value=99)
+    class SlowRenewalStore(ClaimingStubStore):
+        async def renew_claim(self, publication_id: UUID, token: str, lease_seconds: float) -> bool:
+            renewing.set()
+            try:
+                return await asyncio.Future[bool]()
+            finally:
+                cleaning_up.set()
+                await finish.wait()
+
+    async def wait_for_renewal(event: OutboxEvent) -> None:
+        await renewing.wait()
+        received.append(event.value)
+
+    store = SlowRenewalStore()
+    outbox.configure(
+        store,
+        JsonEventSerializer(),
+        claim_strategy="lease",
+        claim_lease_seconds=0.3,
+        start_loop=False,
+    )
+    _bootstrap_with_listener(wait_for_renewal)
+    publication = _make_pub(wait_for_renewal, value=99)
     await store.save(publication)
     (claimed,) = await store.claim_batch(
         owner="worker", batch_size=1, lease_seconds=60, older_than=timedelta(0)
     )
 
     outer = asyncio.create_task(outbox._dispatch_with_lease_renewal(claimed))
-    await asyncio.sleep(0)
-    outer.cancel()
-
-    with pytest.raises(asyncio.CancelledError):
-        await outer
-    assert outer.cancelled()
+    try:
+        await asyncio.wait_for(cleaning_up.wait(), timeout=10)
+        assert received == [99]
+        assert store.rows[claimed.id].completed_at is not None
+        assert not outer.done()
+        if cancel_outer:
+            outer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(outer, timeout=10)
+        else:
+            finish.set()
+            await asyncio.wait_for(outer, timeout=10)
+        assert outer.cancelled() is cancel_outer
+    finally:
+        finish.set()
+        outer.cancel()
+        await asyncio.gather(outer, return_exceptions=True)
 
 
 @pytest.mark.asyncio
